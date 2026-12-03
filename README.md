@@ -66,6 +66,25 @@ await c.send('add', { n: 2 });
 const n: number = await c.update('get', {});
 ```
 
+## The Python client
+
+A PyO3 binding over the same Rust client (transport, retries while the server
+restarts, idempotency keys; the GIL is released while it waits):
+
+```python
+from durable_reducer import Client, UpdateRejected
+
+bot = Client("http://127.0.0.1:7233").entity("bot", "gabriel")
+bot.send("userMessage", {"text": "hello"}, idempotency_key="msg-1")
+status = bot.update("status", {})                       # the handler's result
+bot.update("approve", {"approved": True}, update_id="a1")  # same id, same one result
+```
+
+`AsyncClient` is the same API for asyncio; `DevServer.start(dir)` runs a
+server in-process for tests. Build it with
+`cd packages/python && maturin develop --uv -r`. Its tests drive the
+TypeScript Vibebot worker from Python, including a worker `kill -9` mid-turn.
+
 More in [examples/vibebot](examples/vibebot/src/bot.ts): a Vibebot-like bot
 (LLM and tool calls as effects, approvals as updates, routines as timers).
 
@@ -77,6 +96,7 @@ More in [examples/vibebot](examples/vibebot/src/bot.ts): a Vibebot-like bot
 | `crates/server` | the HTTP server and the `durable-server` binary |
 | `crates/client` | the Rust client (retries, idempotency) |
 | `crates/node` | the napi-rs binding: the client, the outcome hash, an embedded dev server |
+| `crates/python` + `packages/python` | the PyO3 binding and the Python client (sync and asyncio), with an embedded dev server |
 | `packages/durable-reducer` | the TypeScript SDK |
 | `examples/vibebot` | the bot, a worker process, a demo that kills the worker and the server |
 
@@ -107,6 +127,8 @@ cd examples/vibebot && pnpm install && pnpm build && pnpm demo
   end tests of the SDK against the embedded server.
 - `examples/vibebot`: the demo kills a worker mid LLM call and the server mid
   tool call, then checks the conversation.
+- `packages/python/tests`: the Python client alone, and against the TypeScript
+  worker (a Python client, a TS reducer, a worker kill -9 mid-turn).
 
 Cargo note: the company crates mirror marks every `pin-project-lite` version as
 yanked; `Cargo.toml` patches it from its git tag.
