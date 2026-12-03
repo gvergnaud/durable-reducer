@@ -4,7 +4,9 @@
 //! Python API. Every call releases the GIL while it waits on the network.
 
 use durable_client::{Client, ClientError};
-use durable_engine::{Action, CommitRequest, Config, EffectResult, EntityKey, InboxPoll, WalConfig};
+use durable_engine::{
+    Action, CommitRequest, Config, EffectResult, EntityKey, InboxPoll, WalConfig,
+};
 use durable_server::{Running, ServerConfig};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
@@ -13,7 +15,12 @@ use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-create_exception!(_native, DurableError, PyException, "A server or client error: args are (code, message).");
+create_exception!(
+    _native,
+    DurableError,
+    PyException,
+    "A server or client error: args are (code, message)."
+);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -49,28 +56,51 @@ impl NativeClient {
     #[new]
     #[pyo3(signature = (url, retry_for_ms = 30_000))]
     fn new(url: String, retry_for_ms: u64) -> Self {
-        Self { inner: Client::new(url).with_retry_for(Duration::from_millis(retry_for_ms)) }
+        Self {
+            inner: Client::new(url).with_retry_for(Duration::from_millis(retry_for_ms)),
+        }
     }
 
     fn health(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| runtime().block_on(self.inner.health())).map(|v| to_json(&v)).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.health()))
+            .map(|v| to_json(&v))
+            .map_err(err)
     }
 
     /// Returns `SendReply` JSON.
     #[pyo3(signature = (ty, id, action, idempotency_key = None))]
-    fn send(&self, py: Python<'_>, ty: String, id: String, action: &str, idempotency_key: Option<String>) -> PyResult<String> {
+    fn send(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        action: &str,
+        idempotency_key: Option<String>,
+    ) -> PyResult<String> {
         let action: Action = parse("action", action)?;
         let key = EntityKey::new(ty, id);
-        let r = py.detach(|| runtime().block_on(self.inner.send(&key, action, idempotency_key))).map_err(err)?;
+        let r = py
+            .detach(|| runtime().block_on(self.inner.send(&key, action, idempotency_key)))
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
     /// Registers the update and waits up to `wait_ms`. Returns `UpdateReply` JSON.
-    fn update_once(&self, py: Python<'_>, ty: String, id: String, action: &str, update_id: String, wait_ms: u64) -> PyResult<String> {
+    fn update_once(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        action: &str,
+        update_id: String,
+        wait_ms: u64,
+    ) -> PyResult<String> {
         let action: Action = parse("action", action)?;
         let key = EntityKey::new(ty, id);
         let r = py
-            .detach(|| runtime().block_on(self.inner.update_once(&key, &action, &update_id, wait_ms)))
+            .detach(|| {
+                runtime().block_on(self.inner.update_once(&key, &action, &update_id, wait_ms))
+            })
             .map_err(err)?;
         Ok(to_json(&r))
     }
@@ -78,25 +108,36 @@ impl NativeClient {
     /// Returns `EntityView` JSON, or None for an unknown entity.
     fn entity(&self, py: Python<'_>, ty: String, id: String) -> PyResult<Option<String>> {
         let key = EntityKey::new(ty, id);
-        let r = py.detach(|| runtime().block_on(self.inner.entity(&key))).map_err(err)?;
+        let r = py
+            .detach(|| runtime().block_on(self.inner.entity(&key)))
+            .map_err(err)?;
         Ok(r.map(|v| to_json(&v)))
     }
 
     fn journal(&self, py: Python<'_>, ty: String, id: String) -> PyResult<String> {
         let key = EntityKey::new(ty, id);
-        let r = py.detach(|| runtime().block_on(self.inner.journal(&key))).map_err(err)?;
+        let r = py
+            .detach(|| runtime().block_on(self.inner.journal(&key)))
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
     fn unblock(&self, py: Python<'_>, ty: String, id: String) -> PyResult<()> {
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.unblock(&key))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.unblock(&key)))
+            .map_err(err)
     }
 
     // --- worker side ------------------------------------------------------
 
     /// Returns `Activation` JSON, or None when the long poll timed out.
-    fn poll_activation(&self, py: Python<'_>, worker: String, types: Vec<String>, wait_ms: u64) -> PyResult<Option<String>> {
+    fn poll_activation(
+        &self,
+        py: Python<'_>,
+        worker: String,
+        types: Vec<String>,
+        wait_ms: u64,
+    ) -> PyResult<Option<String>> {
         let r = py
             .detach(|| runtime().block_on(self.inner.poll_activation(&worker, &types, wait_ms)))
             .map_err(err)?;
@@ -105,30 +146,50 @@ impl NativeClient {
 
     fn rehydrate(&self, py: Python<'_>, ty: String, id: String) -> PyResult<String> {
         let key = EntityKey::new(ty, id);
-        let r = py.detach(|| runtime().block_on(self.inner.rehydrate(&key))).map_err(err)?;
+        let r = py
+            .detach(|| runtime().block_on(self.inner.rehydrate(&key)))
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
     /// `request` is `CommitRequest` JSON. Returns `CommitReply` JSON.
     fn commit(&self, py: Python<'_>, request: &str) -> PyResult<String> {
         let req: CommitRequest = parse("commit", request)?;
-        let r = py.detach(|| runtime().block_on(self.inner.commit(&req))).map_err(err)?;
+        let r = py
+            .detach(|| runtime().block_on(self.inner.commit(&req)))
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
-    fn snapshot(&self, py: Python<'_>, ty: String, id: String, version: u64, schema: u32, state: &str) -> PyResult<bool> {
+    fn snapshot(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        version: u64,
+        schema: u32,
+        state: &str,
+    ) -> PyResult<bool> {
         let state = parse("state", state)?;
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.snapshot(&key, version, schema, state))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.snapshot(&key, version, schema, state)))
+            .map_err(err)
     }
 
     fn block(&self, py: Python<'_>, ty: String, id: String, reason: String) -> PyResult<()> {
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.block(&key, &reason))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.block(&key, &reason)))
+            .map_err(err)
     }
 
     /// Returns `EffectTask` JSON, or None when the long poll timed out.
-    fn poll_effect(&self, py: Python<'_>, worker: String, types: Vec<String>, wait_ms: u64) -> PyResult<Option<String>> {
+    fn poll_effect(
+        &self,
+        py: Python<'_>,
+        worker: String,
+        types: Vec<String>,
+        wait_ms: u64,
+    ) -> PyResult<Option<String>> {
         let r = py
             .detach(|| runtime().block_on(self.inner.poll_effect(&worker, &types, wait_ms)))
             .map_err(err)?;
@@ -136,71 +197,130 @@ impl NativeClient {
     }
 
     /// `result` is `EffectResult` JSON.
-    fn complete_effect(&self, py: Python<'_>, effect_id: String, attempt: u32, result: &str) -> PyResult<bool> {
+    fn complete_effect(
+        &self,
+        py: Python<'_>,
+        effect_id: String,
+        attempt: u32,
+        result: &str,
+    ) -> PyResult<bool> {
         let result: EffectResult = parse("result", result)?;
         py.detach(|| runtime().block_on(self.inner.complete_effect(&effect_id, attempt, &result)))
             .map_err(err)
     }
 
     fn heartbeat_effect(&self, py: Python<'_>, effect_id: String, attempt: u32) -> PyResult<bool> {
-        py.detach(|| runtime().block_on(self.inner.heartbeat_effect(&effect_id, attempt))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.heartbeat_effect(&effect_id, attempt)))
+            .map_err(err)
     }
 
     // --- hosted entities --------------------------------------------------
 
     /// Returns `Activation` JSON (a hosted lease), or None when the long poll timed out.
-    fn poll_hosted_activation(&self, py: Python<'_>, worker: String, types: Vec<String>, wait_ms: u64) -> PyResult<Option<String>> {
+    fn poll_hosted_activation(
+        &self,
+        py: Python<'_>,
+        worker: String,
+        types: Vec<String>,
+        wait_ms: u64,
+    ) -> PyResult<Option<String>> {
         let r = py
-            .detach(|| runtime().block_on(self.inner.poll_hosted_activation(&worker, &types, wait_ms)))
+            .detach(|| {
+                runtime().block_on(self.inner.poll_hosted_activation(&worker, &types, wait_ms))
+            })
             .map_err(err)?;
         Ok(r.map(|a| to_json(&a)))
     }
 
     /// Renews the lease and waits up to `wait_ms` for items after `after_seq`.
     /// Returns `InboxBatch` JSON.
-    fn poll_inbox(&self, py: Python<'_>, ty: String, id: String, token: u64, after_seq: u64, wait_ms: u64) -> PyResult<String> {
-        let poll = InboxPoll { entity: EntityKey::new(ty, id), token, after_seq };
-        let r = py.detach(|| runtime().block_on(self.inner.poll_inbox(&poll, wait_ms))).map_err(err)?;
+    fn poll_inbox(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        token: u64,
+        after_seq: u64,
+        wait_ms: u64,
+    ) -> PyResult<String> {
+        let poll = InboxPoll {
+            entity: EntityKey::new(ty, id),
+            token,
+            after_seq,
+        };
+        let r = py
+            .detach(|| runtime().block_on(self.inner.poll_inbox(&poll, wait_ms)))
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
     fn release(&self, py: Python<'_>, ty: String, id: String, token: u64) -> PyResult<bool> {
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.release(&key, token))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.release(&key, token)))
+            .map_err(err)
     }
 
     /// `data` is JSON. Returns the event's cursor.
-    fn publish_ephemeral(&self, py: Python<'_>, ty: String, id: String, token: u64, data: &str) -> PyResult<u64> {
+    fn publish_ephemeral(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        token: u64,
+        data: &str,
+    ) -> PyResult<u64> {
         let data = parse("data", data)?;
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.publish_ephemeral(&key, token, &data))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.publish_ephemeral(&key, token, &data)))
+            .map_err(err)
     }
 
     fn terminate(&self, py: Python<'_>, ty: String, id: String, reason: String) -> PyResult<()> {
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.terminate(&key, &reason))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.terminate(&key, &reason)))
+            .map_err(err)
     }
 
     /// Returns `EntityStatus` JSON, or None for an unknown entity.
     fn status(&self, py: Python<'_>, ty: String, id: String) -> PyResult<Option<String>> {
         let key = EntityKey::new(ty, id);
-        let r = py.detach(|| runtime().block_on(self.inner.status(&key))).map_err(err)?;
+        let r = py
+            .detach(|| runtime().block_on(self.inner.status(&key)))
+            .map_err(err)?;
         Ok(r.map(|v| to_json(&v)))
     }
 
     /// Returns `EventsPage` JSON.
     #[pyo3(signature = (ty, id, after, include_ephemeral = false, limit = 1000, wait_ms = 0))]
-    fn read_events(&self, py: Python<'_>, ty: String, id: String, after: u64, include_ephemeral: bool, limit: usize, wait_ms: u64) -> PyResult<String> {
+    fn read_events(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        after: u64,
+        include_ephemeral: bool,
+        limit: usize,
+        wait_ms: u64,
+    ) -> PyResult<String> {
         let key = EntityKey::new(ty, id);
         let r = py
-            .detach(|| runtime().block_on(self.inner.read_events(&key, after, include_ephemeral, limit, wait_ms)))
+            .detach(|| {
+                runtime().block_on(self.inner.read_events(
+                    &key,
+                    after,
+                    include_ephemeral,
+                    limit,
+                    wait_ms,
+                ))
+            })
             .map_err(err)?;
         Ok(to_json(&r))
     }
 
     fn trim_events(&self, py: Python<'_>, ty: String, id: String, upto: u64) -> PyResult<()> {
         let key = EntityKey::new(ty, id);
-        py.detach(|| runtime().block_on(self.inner.trim_events(&key, upto))).map_err(err)
+        py.detach(|| runtime().block_on(self.inner.trim_events(&key, upto)))
+            .map_err(err)
     }
 }
 
@@ -248,7 +368,8 @@ impl NativeDevServer {
             ..d
         };
         let wal = WalConfig {
-            checkpoint_every_records: checkpoint_every.unwrap_or(WalConfig::default().checkpoint_every_records),
+            checkpoint_every_records: checkpoint_every
+                .unwrap_or(WalConfig::default().checkpoint_every_records),
             ..WalConfig::default()
         };
         let cfg = ServerConfig {

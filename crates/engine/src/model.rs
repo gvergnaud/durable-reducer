@@ -19,7 +19,10 @@ pub struct EntityKey {
 
 impl EntityKey {
     pub fn new(ty: impl Into<String>, id: impl Into<String>) -> Self {
-        Self { ty: ty.into(), id: id.into() }
+        Self {
+            ty: ty.into(),
+            id: id.into(),
+        }
     }
 }
 
@@ -67,7 +70,11 @@ pub struct RetryPolicy {
 
 impl Default for RetryPolicy {
     fn default() -> Self {
-        Self { max_attempts: 5, initial_backoff_ms: 200, max_backoff_ms: 30_000 }
+        Self {
+            max_attempts: 5,
+            initial_backoff_ms: 200,
+            max_backoff_ms: 30_000,
+        }
     }
 }
 
@@ -75,7 +82,9 @@ impl RetryPolicy {
     /// Delay before attempt `failed + 1`, after `failed` failed attempts.
     pub fn backoff(&self, failed: u32) -> Millis {
         let exp = failed.saturating_sub(1).min(32);
-        self.initial_backoff_ms.saturating_mul(1u64 << exp).min(self.max_backoff_ms)
+        self.initial_backoff_ms
+            .saturating_mul(1u64 << exp)
+            .min(self.max_backoff_ms)
     }
 }
 
@@ -300,7 +309,10 @@ pub struct Timer {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UpdateStatus {
     Pending,
-    Done { outcome: UpdateOutcome, version: u64 },
+    Done {
+        outcome: UpdateOutcome,
+        version: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -336,7 +348,10 @@ mod as_values {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
 
-    pub fn serialize<S: Serializer, K, V: Serialize>(map: &BTreeMap<K, V>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer, K, V: Serialize>(
+        map: &BTreeMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         s.collect_seq(map.values())
     }
 
@@ -345,7 +360,10 @@ mod as_values {
         D: Deserializer<'de>,
         V: Deserialize<'de> + Keyed,
     {
-        Ok(Vec::<V>::deserialize(d)?.into_iter().map(|v| (v.key(), v)).collect())
+        Ok(Vec::<V>::deserialize(d)?
+            .into_iter()
+            .map(|v| (v.key(), v))
+            .collect())
     }
 }
 
@@ -372,7 +390,9 @@ pub struct Durable {
 #[serde(tag = "r", rename_all = "snake_case")]
 pub enum Record {
     /// Written at every start: fencing tokens embed the epoch.
-    Epoch { epoch: u32 },
+    Epoch {
+        epoch: u32,
+    },
     /// A client action or update entered an inbox.
     Enqueued {
         entity: EntityKey,
@@ -397,11 +417,26 @@ pub enum Record {
         hosted: bool,
     },
     /// Ended from outside: pending updates fail, the owner loses its lease.
-    Terminated { entity: EntityKey, at: Millis, reason: String },
+    Terminated {
+        entity: EntityKey,
+        at: Millis,
+        reason: String,
+    },
     /// A consumer read the events through `upto`: they may be dropped.
-    EventsTrimmed { entity: EntityKey, upto: u64 },
-    Snapshotted { entity: EntityKey, at: Millis, snapshot: Snapshot },
-    EffectCompleted { effect_id: String, at: Millis, output: Json },
+    EventsTrimmed {
+        entity: EntityKey,
+        upto: u64,
+    },
+    Snapshotted {
+        entity: EntityKey,
+        at: Millis,
+        snapshot: Snapshot,
+    },
+    EffectCompleted {
+        effect_id: String,
+        at: Millis,
+        output: Json,
+    },
     /// `next_ready_at: None` means the effect gave up.
     EffectFailed {
         effect_id: String,
@@ -409,9 +444,20 @@ pub enum Record {
         error: String,
         next_ready_at: Option<Millis>,
     },
-    TimerFired { entity: EntityKey, key: String, at: Millis },
-    Blocked { entity: EntityKey, at: Millis, reason: String },
-    Unblocked { entity: EntityKey, at: Millis },
+    TimerFired {
+        entity: EntityKey,
+        key: String,
+        at: Millis,
+    },
+    Blocked {
+        entity: EntityKey,
+        at: Millis,
+        reason: String,
+    },
+    Unblocked {
+        entity: EntityKey,
+        at: Millis,
+    },
 }
 
 // ---------------------------------------------------------------------------

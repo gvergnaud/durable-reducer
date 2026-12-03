@@ -48,7 +48,9 @@ impl NativeClient {
     #[napi(constructor)]
     pub fn new(url: String, retry_for_ms: Option<u32>) -> Self {
         let retry = Duration::from_millis(u64::from(retry_for_ms.unwrap_or(30_000)));
-        Self { inner: Client::new(url).with_retry_for(retry) }
+        Self {
+            inner: Client::new(url).with_retry_for(retry),
+        }
     }
 
     #[napi]
@@ -66,7 +68,11 @@ impl NativeClient {
         idempotency_key: Option<String>,
     ) -> Result<String> {
         let action: Action = parse("action", &action)?;
-        let r = self.inner.send(&EntityKey::new(ty, id), action, idempotency_key).await.map_err(err)?;
+        let r = self
+            .inner
+            .send(&EntityKey::new(ty, id), action, idempotency_key)
+            .await
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
@@ -84,7 +90,12 @@ impl NativeClient {
         let action: Action = parse("action", &action)?;
         let r = self
             .inner
-            .update_once(&EntityKey::new(ty, id), &action, &update_id, u64::from(wait_ms))
+            .update_once(
+                &EntityKey::new(ty, id),
+                &action,
+                &update_id,
+                u64::from(wait_ms),
+            )
             .await
             .map_err(err)?;
         Ok(to_json(&r))
@@ -98,13 +109,21 @@ impl NativeClient {
         types: Vec<String>,
         wait_ms: u32,
     ) -> Result<Option<String>> {
-        let r = self.inner.poll_activation(&worker, &types, u64::from(wait_ms)).await.map_err(err)?;
+        let r = self
+            .inner
+            .poll_activation(&worker, &types, u64::from(wait_ms))
+            .await
+            .map_err(err)?;
         Ok(r.map(|a| to_json(&a)))
     }
 
     #[napi]
     pub async fn rehydrate(&self, ty: String, id: String) -> Result<String> {
-        let r = self.inner.rehydrate(&EntityKey::new(ty, id)).await.map_err(err)?;
+        let r = self
+            .inner
+            .rehydrate(&EntityKey::new(ty, id))
+            .await
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 
@@ -134,12 +153,18 @@ impl NativeClient {
 
     #[napi]
     pub async fn block(&self, ty: String, id: String, reason: String) -> Result<()> {
-        self.inner.block(&EntityKey::new(ty, id), &reason).await.map_err(err)
+        self.inner
+            .block(&EntityKey::new(ty, id), &reason)
+            .await
+            .map_err(err)
     }
 
     #[napi]
     pub async fn unblock(&self, ty: String, id: String) -> Result<()> {
-        self.inner.unblock(&EntityKey::new(ty, id)).await.map_err(err)
+        self.inner
+            .unblock(&EntityKey::new(ty, id))
+            .await
+            .map_err(err)
     }
 
     /// Returns `EffectTask` JSON, or null when the long poll timed out.
@@ -150,32 +175,55 @@ impl NativeClient {
         types: Vec<String>,
         wait_ms: u32,
     ) -> Result<Option<String>> {
-        let r = self.inner.poll_effect(&worker, &types, u64::from(wait_ms)).await.map_err(err)?;
+        let r = self
+            .inner
+            .poll_effect(&worker, &types, u64::from(wait_ms))
+            .await
+            .map_err(err)?;
         Ok(r.map(|t| to_json(&t)))
     }
 
     /// `result` is `EffectResult` JSON.
     #[napi]
-    pub async fn complete_effect(&self, effect_id: String, attempt: u32, result: String) -> Result<bool> {
+    pub async fn complete_effect(
+        &self,
+        effect_id: String,
+        attempt: u32,
+        result: String,
+    ) -> Result<bool> {
         let result: EffectResult = parse("result", &result)?;
-        self.inner.complete_effect(&effect_id, attempt, &result).await.map_err(err)
+        self.inner
+            .complete_effect(&effect_id, attempt, &result)
+            .await
+            .map_err(err)
     }
 
     #[napi]
     pub async fn heartbeat_effect(&self, effect_id: String, attempt: u32) -> Result<bool> {
-        self.inner.heartbeat_effect(&effect_id, attempt).await.map_err(err)
+        self.inner
+            .heartbeat_effect(&effect_id, attempt)
+            .await
+            .map_err(err)
     }
 
     /// Returns `EntityView` JSON, or null for an unknown entity.
     #[napi]
     pub async fn entity(&self, ty: String, id: String) -> Result<Option<String>> {
-        let r = self.inner.entity(&EntityKey::new(ty, id)).await.map_err(err)?;
+        let r = self
+            .inner
+            .entity(&EntityKey::new(ty, id))
+            .await
+            .map_err(err)?;
         Ok(r.map(|v| to_json(&v)))
     }
 
     #[napi]
     pub async fn journal(&self, ty: String, id: String) -> Result<String> {
-        let r = self.inner.journal(&EntityKey::new(ty, id)).await.map_err(err)?;
+        let r = self
+            .inner
+            .journal(&EntityKey::new(ty, id))
+            .await
+            .map_err(err)?;
         Ok(to_json(&r))
     }
 }

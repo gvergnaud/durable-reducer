@@ -82,7 +82,10 @@ pub struct Plan<R> {
 
 impl<R> Plan<R> {
     fn reply(reply: R) -> Self {
-        Self { records: Vec::new(), reply }
+        Self {
+            records: Vec::new(),
+            reply,
+        }
     }
     fn with(records: Vec<Record>, reply: R) -> Self {
         Self { records, reply }
@@ -109,8 +112,13 @@ pub struct InFlight {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UpdateReply {
-    Pending { seq: u64 },
-    Done { outcome: UpdateOutcome, version: u64 },
+    Pending {
+        seq: u64,
+    },
+    Done {
+        outcome: UpdateOutcome,
+        version: u64,
+    },
 }
 
 pub struct Engine {
@@ -158,7 +166,9 @@ impl Engine {
             engine.effect_queue.insert((e.ready_at, e.id.clone()));
         }
         for t in engine.d.timers.values() {
-            engine.timer_index.insert((t.fire_at, t.entity.clone(), t.key.clone()));
+            engine
+                .timer_index
+                .insert((t.fire_at, t.entity.clone(), t.key.clone()));
         }
         engine
     }
@@ -188,14 +198,30 @@ impl Engine {
         self.refuse_ended(entity)?;
         if let (Some(k), Some(e)) = (&dedup_key, self.d.entities.get(entity)) {
             if let Some(seq) = e.dedup.get(k) {
-                return Ok(Plan::reply(SendReply { seq: *seq, duplicate: true }));
+                return Ok(Plan::reply(SendReply {
+                    seq: *seq,
+                    duplicate: true,
+                }));
             }
         }
         let seq = self.next_seq(entity);
-        let item = Item { seq, action, update_id: None, source: Source::Client };
+        let item = Item {
+            seq,
+            action,
+            update_id: None,
+            source: Source::Client,
+        };
         Ok(Plan::with(
-            vec![Record::Enqueued { entity: entity.clone(), at: now, item, dedup_key }],
-            SendReply { seq, duplicate: false },
+            vec![Record::Enqueued {
+                entity: entity.clone(),
+                at: now,
+                item,
+                dedup_key,
+            }],
+            SendReply {
+                seq,
+                duplicate: false,
+            },
         ))
     }
 
@@ -222,16 +248,28 @@ impl Engine {
         }
         self.refuse_ended(entity)?;
         let seq = self.next_seq(entity);
-        let item = Item { seq, action, update_id: Some(update_id), source: Source::Client };
+        let item = Item {
+            seq,
+            action,
+            update_id: Some(update_id),
+            source: Source::Client,
+        };
         Ok(Plan::with(
-            vec![Record::Enqueued { entity: entity.clone(), at: now, item, dedup_key: None }],
+            vec![Record::Enqueued {
+                entity: entity.clone(),
+                at: now,
+                item,
+                dedup_key: None,
+            }],
             UpdateReply::Pending { seq },
         ))
     }
 
     fn refuse_ended(&self, entity: &EntityKey) -> Result<(), EngineError> {
         match self.d.entities.get(entity).and_then(|e| e.ended.as_ref()) {
-            Some(ended) => Err(EngineError::Ended(format!("{entity} is {:?}", ended.status).to_lowercase())),
+            Some(ended) => Err(EngineError::Ended(
+                format!("{entity} is {:?}", ended.status).to_lowercase(),
+            )),
             None => Ok(()),
         }
     }
@@ -245,13 +283,9 @@ impl Engine {
     // ------------------------------------------------------------------
 
     fn eligible(&self, key: &EntityKey) -> bool {
-        self.d
-            .entities
-            .get(key)
-            .is_some_and(|e| {
-                (!e.inbox.is_empty() || e.active) && e.blocked.is_none() && e.ended.is_none()
-            })
-            && !self.leases.contains_key(key)
+        self.d.entities.get(key).is_some_and(|e| {
+            (!e.inbox.is_empty() || e.active) && e.blocked.is_none() && e.ended.is_none()
+        }) && !self.leases.contains_key(key)
     }
 
     fn mark_ready(&mut self, key: &EntityKey) {
@@ -296,7 +330,13 @@ impl Engine {
         self.poll(now, worker, types, true)
     }
 
-    fn poll(&mut self, now: Millis, worker: &str, types: &[String], hosted: bool) -> Option<Activation> {
+    fn poll(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        hosted: bool,
+    ) -> Option<Activation> {
         self.expire_leases(now);
         let mut i = 0;
         let key = loop {
@@ -314,7 +354,10 @@ impl Engine {
             }
             i += 1;
         };
-        self.token_counter = self.token_counter.checked_add(1).expect("token space exhausted");
+        self.token_counter = self
+            .token_counter
+            .checked_add(1)
+            .expect("token space exhausted");
         let token = (u64::from(self.d.epoch) << 32) | u64::from(self.token_counter);
         let e = &self.d.entities[&key];
         let items: Vec<Item> = e.inbox.iter().take(self.cfg.max_batch).cloned().collect();
@@ -338,7 +381,13 @@ impl Engine {
         };
         self.leases.insert(
             key,
-            Lease { token, worker: worker.to_string(), expires_at, through_seq, hosted },
+            Lease {
+                token,
+                worker: worker.to_string(),
+                expires_at,
+                through_seq,
+                hosted,
+            },
         );
         Some(activation)
     }
@@ -355,7 +404,12 @@ impl Engine {
                 snapshot: e.snapshot.clone(),
                 log: e.log.clone(),
             },
-            None => Rehydration { entity: key.clone(), version: 0, snapshot: None, log: vec![] },
+            None => Rehydration {
+                entity: key.clone(),
+                version: 0,
+                snapshot: None,
+                log: vec![],
+            },
         }
     }
 
@@ -371,27 +425,40 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(req.entity.to_string()))?;
         // A retry of a commit that already landed (its reply was lost).
         if e.last_commit_token == Some(req.token) && e.version == req.base_version + 1 {
-            return Ok(Plan::reply(CommitReply { version: e.version, duplicate: true }));
+            return Ok(Plan::reply(CommitReply {
+                version: e.version,
+                duplicate: true,
+            }));
         }
         if let Some(reason) = &e.blocked {
             return Err(EngineError::Blocked(reason.clone()));
         }
         self.refuse_ended(&req.entity)?;
-        let lease = self.leases.get(&req.entity).ok_or(EngineError::StaleLease)?;
+        let lease = self
+            .leases
+            .get(&req.entity)
+            .ok_or(EngineError::StaleLease)?;
         if lease.token != req.token {
             return Err(EngineError::StaleLease);
         }
         if req.hosted != lease.hosted {
-            return Err(EngineError::Invalid("a hosted lease takes hosted commits only".into()));
+            return Err(EngineError::Invalid(
+                "a hosted lease takes hosted commits only".into(),
+            ));
         }
         if req.hosted {
             return self.decide_hosted_commit(now, e, lease, req);
         }
         if req.outcome.active.is_some() || !req.outcome.events.is_empty() {
-            return Err(EngineError::Invalid("events and active are for hosted commits".into()));
+            return Err(EngineError::Invalid(
+                "events and active are for hosted commits".into(),
+            ));
         }
         if req.base_version != e.version {
-            return Err(EngineError::VersionConflict { current: e.version, base: req.base_version });
+            return Err(EngineError::VersionConflict {
+                current: e.version,
+                base: req.base_version,
+            });
         }
         if req.through_seq != lease.through_seq {
             return Err(EngineError::Invalid(format!(
@@ -399,11 +466,21 @@ impl Engine {
                 req.through_seq, lease.through_seq
             )));
         }
-        let batch: Vec<&Item> = e.inbox.iter().take_while(|i| i.seq <= req.through_seq).collect();
-        let expected: BTreeSet<&str> =
-            batch.iter().filter_map(|i| i.update_id.as_deref()).collect();
-        let answered: Vec<&str> =
-            req.outcome.update_results.iter().map(|r| r.update_id.as_str()).collect();
+        let batch: Vec<&Item> = e
+            .inbox
+            .iter()
+            .take_while(|i| i.seq <= req.through_seq)
+            .collect();
+        let expected: BTreeSet<&str> = batch
+            .iter()
+            .filter_map(|i| i.update_id.as_deref())
+            .collect();
+        let answered: Vec<&str> = req
+            .outcome
+            .update_results
+            .iter()
+            .map(|r| r.update_id.as_str())
+            .collect();
         let answered_set: BTreeSet<&str> = answered.iter().copied().collect();
         if answered.len() != answered_set.len() || answered_set != expected {
             return Err(EngineError::Invalid(
@@ -412,14 +489,21 @@ impl Engine {
         }
         let seqs: BTreeSet<u64> = batch.iter().map(|i| i.seq).collect();
         if let Some(r) = req.outcome.rejected.iter().find(|r| !seqs.contains(&r.seq)) {
-            return Err(EngineError::Invalid(format!("rejected seq {} is not in the batch", r.seq)));
+            return Err(EngineError::Invalid(format!(
+                "rejected seq {} is not in the batch",
+                r.seq
+            )));
         }
         if req.outcome.effects.len() > self.cfg.max_effects_per_commit {
-            return Err(EngineError::TooLarge("too many effects in one commit".into()));
+            return Err(EngineError::TooLarge(
+                "too many effects in one commit".into(),
+            ));
         }
         for fx in &req.outcome.effects {
             if fx.name.is_empty() || fx.retry.max_attempts == 0 {
-                return Err(EngineError::Invalid("effect needs a name and max_attempts >= 1".into()));
+                return Err(EngineError::Invalid(
+                    "effect needs a name and max_attempts >= 1".into(),
+                ));
             }
         }
         for s in &req.outcome.sends {
@@ -432,11 +516,17 @@ impl Engine {
         let version = e.version + 1;
         let snapshot = match req.state {
             Some(blob) => {
-                let size = serde_json::to_vec(&blob.state).map(|v| v.len()).unwrap_or(usize::MAX);
+                let size = serde_json::to_vec(&blob.state)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
                 if size > self.cfg.max_state_bytes {
                     return Err(EngineError::TooLarge(format!("state is {size} bytes")));
                 }
-                Some(Snapshot { version, schema: blob.schema, state: blob.state })
+                Some(Snapshot {
+                    version,
+                    schema: blob.schema,
+                    state: blob.state,
+                })
             }
             None => None,
         };
@@ -452,7 +542,10 @@ impl Engine {
                 snapshot,
                 hosted: false,
             }],
-            CommitReply { version, duplicate: false },
+            CommitReply {
+                version,
+                duplicate: false,
+            },
         ))
     }
 
@@ -467,7 +560,10 @@ impl Engine {
         req: CommitRequest,
     ) -> Result<Plan<CommitReply>, EngineError> {
         if req.base_version != e.version {
-            return Err(EngineError::VersionConflict { current: e.version, base: req.base_version });
+            return Err(EngineError::VersionConflict {
+                current: e.version,
+                base: req.base_version,
+            });
         }
         let consumed = e.inbox.front().map_or(e.next_seq, |i| i.seq) - 1;
         if req.through_seq < consumed || req.through_seq > lease.through_seq {
@@ -490,10 +586,22 @@ impl Engine {
                 )));
             }
         }
-        let delivered: BTreeSet<u64> =
-            e.inbox.iter().map(|i| i.seq).filter(|s| *s <= lease.through_seq).collect();
-        if let Some(r) = req.outcome.rejected.iter().find(|r| !delivered.contains(&r.seq)) {
-            return Err(EngineError::Invalid(format!("rejected seq {} was not delivered", r.seq)));
+        let delivered: BTreeSet<u64> = e
+            .inbox
+            .iter()
+            .map(|i| i.seq)
+            .filter(|s| *s <= lease.through_seq)
+            .collect();
+        if let Some(r) = req
+            .outcome
+            .rejected
+            .iter()
+            .find(|r| !delivered.contains(&r.seq))
+        {
+            return Err(EngineError::Invalid(format!(
+                "rejected seq {} was not delivered",
+                r.seq
+            )));
         }
         self.validate_outcome(&req.outcome)?;
         let version = e.version + 1;
@@ -510,17 +618,24 @@ impl Engine {
                 snapshot,
                 hosted: true,
             }],
-            CommitReply { version, duplicate: false },
+            CommitReply {
+                version,
+                duplicate: false,
+            },
         ))
     }
 
     fn validate_outcome(&self, outcome: &Outcome) -> Result<(), EngineError> {
         if outcome.effects.len() > self.cfg.max_effects_per_commit {
-            return Err(EngineError::TooLarge("too many effects in one commit".into()));
+            return Err(EngineError::TooLarge(
+                "too many effects in one commit".into(),
+            ));
         }
         for fx in &outcome.effects {
             if fx.name.is_empty() || fx.retry.max_attempts == 0 {
-                return Err(EngineError::Invalid("effect needs a name and max_attempts >= 1".into()));
+                return Err(EngineError::Invalid(
+                    "effect needs a name and max_attempts >= 1".into(),
+                ));
             }
         }
         for s in &outcome.sends {
@@ -530,20 +645,38 @@ impl Engine {
         for t in &outcome.timers {
             validate_action(&t.action)?;
         }
-        if matches!(outcome.end, Some(EndSpec { status: EndStatus::Terminated, .. })) {
-            return Err(EngineError::Invalid("an entity cannot terminate itself: end it".into()));
+        if matches!(
+            outcome.end,
+            Some(EndSpec {
+                status: EndStatus::Terminated,
+                ..
+            })
+        ) {
+            return Err(EngineError::Invalid(
+                "an entity cannot terminate itself: end it".into(),
+            ));
         }
         Ok(())
     }
 
-    fn snapshot_of(&self, version: u64, state: Option<StateBlob>) -> Result<Option<Snapshot>, EngineError> {
+    fn snapshot_of(
+        &self,
+        version: u64,
+        state: Option<StateBlob>,
+    ) -> Result<Option<Snapshot>, EngineError> {
         match state {
             Some(blob) => {
-                let size = serde_json::to_vec(&blob.state).map(|v| v.len()).unwrap_or(usize::MAX);
+                let size = serde_json::to_vec(&blob.state)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
                 if size > self.cfg.max_state_bytes {
                     return Err(EngineError::TooLarge(format!("state is {size} bytes")));
                 }
-                Ok(Some(Snapshot { version, schema: blob.schema, state: blob.state }))
+                Ok(Some(Snapshot {
+                    version,
+                    schema: blob.schema,
+                    state: blob.state,
+                }))
             }
             None => Ok(None),
         }
@@ -552,7 +685,11 @@ impl Engine {
     /// The owner's next items (after `after_seq`), renewing its lease.
     pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Result<InboxBatch, EngineError> {
         self.refuse_ended(&req.entity)?;
-        let e = self.d.entities.get(&req.entity).ok_or_else(|| EngineError::NotFound(req.entity.to_string()))?;
+        let e = self
+            .d
+            .entities
+            .get(&req.entity)
+            .ok_or_else(|| EngineError::NotFound(req.entity.to_string()))?;
         let lease = match self.leases.get_mut(&req.entity) {
             Some(l) if l.token == req.token && l.hosted && l.expires_at > now => l,
             _ => return Err(EngineError::StaleLease),
@@ -568,7 +705,10 @@ impl Engine {
             lease.through_seq = lease.through_seq.max(last.seq);
         }
         lease.expires_at = now + self.cfg.lease_ttl_ms;
-        Ok(InboxBatch { items, lease_expires_at: lease.expires_at })
+        Ok(InboxBatch {
+            items,
+            lease_expires_at: lease.expires_at,
+        })
     }
 
     /// The owner lets the entity go (it is idle, or the worker stops).
@@ -591,7 +731,14 @@ impl Engine {
             return Err(EngineError::NotFound(entity.to_string()));
         }
         self.refuse_ended(entity)?;
-        Ok(Plan::with(vec![Record::Terminated { entity: entity.clone(), at: now, reason }], ()))
+        Ok(Plan::with(
+            vec![Record::Terminated {
+                entity: entity.clone(),
+                at: now,
+                reason,
+            }],
+            (),
+        ))
     }
 
     /// An event that is not stored: a reader tailing the entity sees it, in
@@ -603,7 +750,11 @@ impl Engine {
         token: u64,
         data: Json,
     ) -> Result<u64, EngineError> {
-        if !self.leases.get(entity).is_some_and(|l| l.token == token && l.hosted) {
+        if !self
+            .leases
+            .get(entity)
+            .is_some_and(|l| l.token == token && l.hosted)
+        {
             return Err(EngineError::StaleLease);
         }
         let e = &self.d.entities[entity];
@@ -615,9 +766,16 @@ impl Engine {
             _ => base + 1,
         };
         if cursor & EPHEMERAL_MASK == 0 {
-            return Err(EngineError::TooLarge("too many ephemeral events since the last durable one".into()));
+            return Err(EngineError::TooLarge(
+                "too many ephemeral events since the last durable one".into(),
+            ));
         }
-        ring.push_back(EventRead { cursor, durable: false, at: now, data });
+        ring.push_back(EventRead {
+            cursor,
+            durable: false,
+            at: now,
+            data,
+        });
         while ring.len() > cap {
             ring.pop_front();
         }
@@ -632,14 +790,23 @@ impl Engine {
         include_ephemeral: bool,
         limit: usize,
     ) -> Result<EventsPage, EngineError> {
-        let e = self.d.entities.get(entity).ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
+        let e = self
+            .d
+            .entities
+            .get(entity)
+            .ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
         let first_seq = e.events.front().map_or(e.next_event_seq, |ev| ev.seq);
         let after_seq = after >> EPHEMERAL_BITS;
         let durable = e
             .events
             .iter()
             .skip_while(|ev| ev.seq <= after_seq)
-            .map(|ev| EventRead { cursor: ev.seq << EPHEMERAL_BITS, durable: true, at: ev.at, data: ev.data.clone() });
+            .map(|ev| EventRead {
+                cursor: ev.seq << EPHEMERAL_BITS,
+                durable: true,
+                at: ev.at,
+                data: ev.data.clone(),
+            });
         let mut events: Vec<EventRead> = match (include_ephemeral, self.ephemeral.get(entity)) {
             (true, Some(ring)) => {
                 let mut all: Vec<EventRead> = durable.collect();
@@ -660,13 +827,27 @@ impl Engine {
         })
     }
 
-    pub fn decide_trim_events(&self, entity: &EntityKey, upto: u64) -> Result<Plan<()>, EngineError> {
-        let e = self.d.entities.get(entity).ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
+    pub fn decide_trim_events(
+        &self,
+        entity: &EntityKey,
+        upto: u64,
+    ) -> Result<Plan<()>, EngineError> {
+        let e = self
+            .d
+            .entities
+            .get(entity)
+            .ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
         let upto_seq = upto >> EPHEMERAL_BITS;
         if e.events.front().is_none_or(|ev| ev.seq > upto_seq) {
             return Ok(Plan::reply(()));
         }
-        Ok(Plan::with(vec![Record::EventsTrimmed { entity: entity.clone(), upto: upto_seq }], ()))
+        Ok(Plan::with(
+            vec![Record::EventsTrimmed {
+                entity: entity.clone(),
+                upto: upto_seq,
+            }],
+            (),
+        ))
     }
 
     pub fn status(&self, entity: &EntityKey) -> Option<EntityStatus> {
@@ -696,12 +877,17 @@ impl Engine {
             .get(entity)
             .ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
         if version != e.version {
-            return Err(EngineError::VersionConflict { current: e.version, base: version });
+            return Err(EngineError::VersionConflict {
+                current: e.version,
+                base: version,
+            });
         }
         if e.snapshot.as_ref().is_some_and(|s| s.version >= version) || version == 0 {
             return Ok(Plan::reply(false));
         }
-        let size = serde_json::to_vec(&blob.state).map(|v| v.len()).unwrap_or(usize::MAX);
+        let size = serde_json::to_vec(&blob.state)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
         if size > self.cfg.max_state_bytes {
             return Err(EngineError::TooLarge(format!("state is {size} bytes")));
         }
@@ -709,7 +895,11 @@ impl Engine {
             vec![Record::Snapshotted {
                 entity: entity.clone(),
                 at: now,
-                snapshot: Snapshot { version, schema: blob.schema, state: blob.state },
+                snapshot: Snapshot {
+                    version,
+                    schema: blob.schema,
+                    state: blob.state,
+                },
             }],
             true,
         ))
@@ -724,14 +914,27 @@ impl Engine {
         if !self.d.entities.contains_key(entity) {
             return Err(EngineError::NotFound(entity.to_string()));
         }
-        Ok(Plan::with(vec![Record::Blocked { entity: entity.clone(), at: now, reason }], ()))
+        Ok(Plan::with(
+            vec![Record::Blocked {
+                entity: entity.clone(),
+                at: now,
+                reason,
+            }],
+            (),
+        ))
     }
 
     pub fn decide_unblock(&self, now: Millis, entity: &EntityKey) -> Result<Plan<()>, EngineError> {
         match self.d.entities.get(entity) {
             None => Err(EngineError::NotFound(entity.to_string())),
             Some(e) if e.blocked.is_none() => Ok(Plan::reply(())),
-            Some(_) => Ok(Plan::with(vec![Record::Unblocked { entity: entity.clone(), at: now }], ())),
+            Some(_) => Ok(Plan::with(
+                vec![Record::Unblocked {
+                    entity: entity.clone(),
+                    at: now,
+                }],
+                (),
+            )),
         }
     }
 
@@ -739,7 +942,12 @@ impl Engine {
     // Effects
     // ------------------------------------------------------------------
 
-    pub fn poll_effect(&mut self, now: Millis, worker: &str, types: &[String]) -> Option<EffectTask> {
+    pub fn poll_effect(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+    ) -> Option<EffectTask> {
         let (ready_at, id) = self
             .effect_queue
             .iter()
@@ -750,8 +958,14 @@ impl Engine {
         let fx = &self.d.effects[&id];
         let attempt = fx.failures + 1;
         let deadline = now + fx.spec.timeout_ms;
-        self.in_flight
-            .insert(id.clone(), InFlight { attempt, worker: worker.to_string(), deadline });
+        self.in_flight.insert(
+            id.clone(),
+            InFlight {
+                attempt,
+                worker: worker.to_string(),
+                deadline,
+            },
+        );
         Some(EffectTask {
             effect_id: id,
             entity: fx.entity.clone(),
@@ -763,7 +977,9 @@ impl Engine {
     }
 
     pub fn heartbeat_effect(&mut self, now: Millis, effect_id: &str, attempt: u32) -> bool {
-        let Some(fx) = self.d.effects.get(effect_id) else { return false };
+        let Some(fx) = self.d.effects.get(effect_id) else {
+            return false;
+        };
         let timeout = fx.spec.timeout_ms;
         match self.in_flight.get_mut(effect_id) {
             Some(f) if f.attempt == attempt => {
@@ -778,7 +994,12 @@ impl Engine {
         let failures = fx.failures + 1;
         let next_ready_at = (retryable && failures < fx.spec.retry.max_attempts)
             .then(|| now + fx.spec.retry.backoff(failures));
-        Record::EffectFailed { effect_id: fx.id.clone(), at: now, error, next_ready_at }
+        Record::EffectFailed {
+            effect_id: fx.id.clone(),
+            at: now,
+            error,
+            next_ready_at,
+        }
     }
 
     /// The first completion wins. A success from any attempt is accepted (the
@@ -791,10 +1012,16 @@ impl Engine {
         attempt: u32,
         result: EffectResult,
     ) -> Plan<bool> {
-        let Some(fx) = self.d.effects.get(effect_id) else { return Plan::reply(false) };
+        let Some(fx) = self.d.effects.get(effect_id) else {
+            return Plan::reply(false);
+        };
         match result {
             EffectResult::Ok { output } => Plan::with(
-                vec![Record::EffectCompleted { effect_id: effect_id.to_string(), at: now, output }],
+                vec![Record::EffectCompleted {
+                    effect_id: effect_id.to_string(),
+                    at: now,
+                    output,
+                }],
                 true,
             ),
             EffectResult::Err { error, retryable } => {
@@ -817,7 +1044,11 @@ impl Engine {
             if *fire_at > now {
                 break;
             }
-            records.push(Record::TimerFired { entity: entity.clone(), key: key.clone(), at: now });
+            records.push(Record::TimerFired {
+                entity: entity.clone(),
+                key: key.clone(),
+                at: now,
+            });
         }
         for (id, f) in &self.in_flight {
             if f.deadline <= now {
@@ -825,7 +1056,10 @@ impl Engine {
                 records.push(self.failure_record(
                     now,
                     fx,
-                    format!("timed out after {} ms (attempt {})", fx.spec.timeout_ms, f.attempt),
+                    format!(
+                        "timed out after {} ms (attempt {})",
+                        fx.spec.timeout_ms, f.attempt
+                    ),
                     true,
                 ));
             }
@@ -839,7 +1073,10 @@ impl Engine {
         let effects = self.effect_queue.first().map(|(at, _)| *at);
         let deadlines = self.in_flight.values().map(|f| f.deadline).min();
         let leases = self.leases.values().map(|l| l.expires_at).min();
-        [timers, effects, deadlines, leases].into_iter().flatten().min()
+        [timers, effects, deadlines, leases]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     // ------------------------------------------------------------------
@@ -848,18 +1085,36 @@ impl Engine {
 
     fn journal(&mut self, key: &EntityKey, at: Millis, event: &str, detail: Json) {
         let cap = self.cfg.journal_cap;
-        let e = self.d.entities.get_mut(key).expect("journal on a known entity");
-        e.journal.push_back(JournalEntry { at, version: e.version, event: event.into(), detail });
+        let e = self
+            .d
+            .entities
+            .get_mut(key)
+            .expect("journal on a known entity");
+        e.journal.push_back(JournalEntry {
+            at,
+            version: e.version,
+            event: event.into(),
+            detail,
+        });
         while e.journal.len() > cap {
             e.journal.pop_front();
         }
     }
 
     fn push_item(&mut self, key: &EntityKey, action: Action, source: Source) -> u64 {
-        let e = self.d.entities.entry(key.clone()).or_insert_with(|| Entity::new(key.clone()));
+        let e = self
+            .d
+            .entities
+            .entry(key.clone())
+            .or_insert_with(|| Entity::new(key.clone()));
         let seq = e.next_seq;
         e.next_seq += 1;
-        e.inbox.push_back(Item { seq, action, update_id: None, source });
+        e.inbox.push_back(Item {
+            seq,
+            action,
+            update_id: None,
+            source,
+        });
         self.mark_ready(key);
         seq
     }
@@ -878,7 +1133,8 @@ impl Engine {
 
     fn remove_timer(&mut self, entity: &EntityKey, key: &str) -> Option<Timer> {
         let t = self.d.timers.remove(&(entity.clone(), key.to_string()))?;
-        self.timer_index.remove(&(t.fire_at, t.entity.clone(), t.key.clone()));
+        self.timer_index
+            .remove(&(t.fire_at, t.entity.clone(), t.key.clone()));
         Some(t)
     }
 
@@ -890,7 +1146,12 @@ impl Engine {
                 self.token_counter = 0;
                 self.leases.clear();
             }
-            Record::Enqueued { entity, at, item, dedup_key } => {
+            Record::Enqueued {
+                entity,
+                at,
+                item,
+                dedup_key,
+            } => {
                 let cap = self.cfg.dedup_cap;
                 let e = self
                     .d
@@ -911,11 +1172,20 @@ impl Engine {
                 if let Some(id) = &item.update_id {
                     self.d.updates.insert(
                         id.clone(),
-                        UpdateRecord { entity: entity.clone(), seq: item.seq, status: UpdateStatus::Pending },
+                        UpdateRecord {
+                            entity: entity.clone(),
+                            seq: item.seq,
+                            status: UpdateStatus::Pending,
+                        },
                     );
                 }
                 let detail = json!({ "seq": item.seq, "action": item.action.ty, "update_id": item.update_id });
-                self.d.entities.get_mut(&entity).unwrap().inbox.push_back(item);
+                self.d
+                    .entities
+                    .get_mut(&entity)
+                    .unwrap()
+                    .inbox
+                    .push_back(item);
                 self.journal(&entity, at, "enqueued", detail);
                 self.mark_ready(&entity);
             }
@@ -931,48 +1201,107 @@ impl Engine {
                 hosted,
             } => {
                 if hosted {
-                    self.apply_hosted_commit(entity, at, token, version, through_seq, outcome, snapshot)
+                    self.apply_hosted_commit(
+                        entity,
+                        at,
+                        token,
+                        version,
+                        through_seq,
+                        outcome,
+                        snapshot,
+                    )
                 } else {
-                    self.apply_commit(entity, at, token, version, through_seq, outcome, outcome_hash, snapshot)
+                    self.apply_commit(
+                        entity,
+                        at,
+                        token,
+                        version,
+                        through_seq,
+                        outcome,
+                        outcome_hash,
+                        snapshot,
+                    )
                 }
             }
             Record::Terminated { entity, at, reason } => {
                 let version = self.d.entities[&entity].version;
                 self.end(
                     &entity,
-                    Ended { status: EndStatus::Terminated, output: json!({ "reason": reason }), at, version },
+                    Ended {
+                        status: EndStatus::Terminated,
+                        output: json!({ "reason": reason }),
+                        at,
+                        version,
+                    },
                 );
                 self.journal(&entity, at, "terminated", json!({ "reason": reason }));
             }
             Record::EventsTrimmed { entity, upto } => {
-                let e = self.d.entities.get_mut(&entity).expect("trim on a known entity");
+                let e = self
+                    .d
+                    .entities
+                    .get_mut(&entity)
+                    .expect("trim on a known entity");
                 while e.events.front().is_some_and(|ev| ev.seq <= upto) {
                     e.events.pop_front();
                 }
             }
-            Record::Snapshotted { entity, at, snapshot } => {
-                let e = self.d.entities.get_mut(&entity).expect("snapshot of a known entity");
+            Record::Snapshotted {
+                entity,
+                at,
+                snapshot,
+            } => {
+                let e = self
+                    .d
+                    .entities
+                    .get_mut(&entity)
+                    .expect("snapshot of a known entity");
                 assert_eq!(snapshot.version, e.version);
                 e.log.clear();
                 e.log_bytes = 0;
                 e.snapshot = Some(snapshot);
                 self.journal(&entity, at, "snapshot", Json::Null);
             }
-            Record::EffectCompleted { effect_id, at, output } => {
-                let fx = self.d.effects.remove(&effect_id).expect("completed effect exists");
+            Record::EffectCompleted {
+                effect_id,
+                at,
+                output,
+            } => {
+                let fx = self
+                    .d
+                    .effects
+                    .remove(&effect_id)
+                    .expect("completed effect exists");
                 self.effect_queue.remove(&(fx.ready_at, effect_id.clone()));
                 self.in_flight.remove(&effect_id);
-                self.journal(&fx.entity, at, "effect_ok", json!({ "effect_id": effect_id }));
+                self.journal(
+                    &fx.entity,
+                    at,
+                    "effect_ok",
+                    json!({ "effect_id": effect_id }),
+                );
                 if let Some(ty) = fx.spec.on_ok {
                     self.push_item(
                         &fx.entity,
-                        Action { ty, payload: output },
+                        Action {
+                            ty,
+                            payload: output,
+                        },
                         Source::Effect { effect_id },
                     );
                 }
             }
-            Record::EffectFailed { effect_id, at, error, next_ready_at } => {
-                let mut fx = self.d.effects.remove(&effect_id).expect("failed effect exists");
+            Record::EffectFailed {
+                effect_id,
+                at,
+                error,
+                next_ready_at,
+            } => {
+                let mut fx = self
+                    .d
+                    .effects
+                    .remove(&effect_id)
+                    .expect("failed effect exists");
                 self.effect_queue.remove(&(fx.ready_at, effect_id.clone()));
                 self.in_flight.remove(&effect_id);
                 fx.failures += 1;
@@ -1003,13 +1332,19 @@ impl Engine {
                                 "attempts": fx.failures,
                                 "input": fx.spec.input,
                             });
-                            self.push_item(&entity, Action { ty, payload }, Source::Effect { effect_id });
+                            self.push_item(
+                                &entity,
+                                Action { ty, payload },
+                                Source::Effect { effect_id },
+                            );
                         }
                     }
                 }
             }
             Record::TimerFired { entity, key, at } => {
-                let t = self.remove_timer(&entity, &key).expect("fired timer exists");
+                let t = self
+                    .remove_timer(&entity, &key)
+                    .expect("fired timer exists");
                 assert!(at >= t.fire_at, "a timer never fires early");
                 self.journal(&entity, at, "timer_fired", json!({ "key": key }));
                 self.push_item(&entity, t.action, Source::Timer { key });
@@ -1031,15 +1366,28 @@ impl Engine {
     /// updates still pending fail, so that no caller waits forever.
     fn end(&mut self, entity: &EntityKey, ended: Ended) {
         self.leases.remove(entity);
-        let e = self.d.entities.get_mut(entity).expect("end of a known entity");
+        let e = self
+            .d
+            .entities
+            .get_mut(entity)
+            .expect("end of a known entity");
         e.active = false;
         let pending: Vec<String> = e.inbox.iter().filter_map(|i| i.update_id.clone()).collect();
         let error = format!("entity ended: {:?}", ended.status).to_lowercase();
         let version = ended.version;
         e.ended = Some(ended);
         for id in pending {
-            if matches!(self.d.updates.get(&id).map(|u| &u.status), Some(UpdateStatus::Pending)) {
-                self.finish_update(&id, UpdateOutcome::Err { error: error.clone() }, version);
+            if matches!(
+                self.d.updates.get(&id).map(|u| &u.status),
+                Some(UpdateStatus::Pending)
+            ) {
+                self.finish_update(
+                    &id,
+                    UpdateOutcome::Err {
+                        error: error.clone(),
+                    },
+                    version,
+                );
             }
         }
         self.ephemeral.remove(entity);
@@ -1057,7 +1405,11 @@ impl Engine {
         snapshot: Option<Snapshot>,
     ) {
         let retention = self.cfg.event_retention;
-        let e = self.d.entities.get_mut(&entity).expect("commit on a known entity");
+        let e = self
+            .d
+            .entities
+            .get_mut(&entity)
+            .expect("commit on a known entity");
         assert_eq!(version, e.version + 1, "versions are consecutive");
         let mut consumed = Vec::new();
         while e.inbox.front().is_some_and(|i| i.seq <= through_seq) {
@@ -1101,7 +1453,15 @@ impl Engine {
         let end = outcome.end.clone();
         self.apply_outputs(&entity, at, version, outcome);
         if let Some(spec) = end {
-            self.end(&entity, Ended { status: spec.status, output: spec.output, at, version });
+            self.end(
+                &entity,
+                Ended {
+                    status: spec.status,
+                    output: spec.output,
+                    at,
+                    version,
+                },
+            );
         }
     }
 
@@ -1118,7 +1478,11 @@ impl Engine {
         snapshot: Option<Snapshot>,
     ) {
         self.leases.remove(&entity);
-        let e = self.d.entities.get_mut(&entity).expect("commit on a known entity");
+        let e = self
+            .d
+            .entities
+            .get_mut(&entity)
+            .expect("commit on a known entity");
         assert_eq!(version, e.version + 1, "versions are consecutive");
         let mut items = Vec::new();
         while e.inbox.front().is_some_and(|i| i.seq <= through_seq) {
@@ -1135,7 +1499,11 @@ impl Engine {
             }
             None => {
                 e.log_bytes += serde_json::to_vec(&items).map_or(0, |v| v.len() as u64);
-                e.log.push(LogEntry { version, items: items.clone(), outcome_hash });
+                e.log.push(LogEntry {
+                    version,
+                    items: items.clone(),
+                    outcome_hash,
+                });
             }
         }
         let detail = json!({
@@ -1158,7 +1526,14 @@ impl Engine {
             self.effect_queue.insert((at, id.clone()));
             self.d.effects.insert(
                 id.clone(),
-                Effect { id, entity: entity.clone(), spec, failures: 0, ready_at: at, last_error: None },
+                Effect {
+                    id,
+                    entity: entity.clone(),
+                    spec,
+                    failures: 0,
+                    ready_at: at,
+                    last_error: None,
+                },
             );
         }
         for key in outcome.cancel_timers {
@@ -1167,14 +1542,26 @@ impl Engine {
         for t in outcome.timers {
             self.remove_timer(&entity, &t.key);
             let fire_at = at + t.after_ms;
-            self.timer_index.insert((fire_at, entity.clone(), t.key.clone()));
+            self.timer_index
+                .insert((fire_at, entity.clone(), t.key.clone()));
             self.d.timers.insert(
                 (entity.clone(), t.key.clone()),
-                Timer { entity: entity.clone(), key: t.key, fire_at, action: t.action },
+                Timer {
+                    entity: entity.clone(),
+                    key: t.key,
+                    fire_at,
+                    action: t.action,
+                },
             );
         }
         for s in outcome.sends {
-            self.push_item(&s.to, s.action, Source::Entity { from: entity.clone() });
+            self.push_item(
+                &s.to,
+                s.action,
+                Source::Entity {
+                    from: entity.clone(),
+                },
+            );
         }
         for r in outcome.update_results {
             self.finish_update(&r.update_id, r.outcome, version);
@@ -1195,18 +1582,37 @@ impl Engine {
             log_len: e.log.len(),
             blocked: e.blocked.clone(),
             leased: self.leases.contains_key(key),
-            effects: self.d.effects.values().filter(|f| &f.entity == key).cloned().collect(),
-            timers: self.d.timers.values().filter(|t| &t.entity == key).cloned().collect(),
+            effects: self
+                .d
+                .effects
+                .values()
+                .filter(|f| &f.entity == key)
+                .cloned()
+                .collect(),
+            timers: self
+                .d
+                .timers
+                .values()
+                .filter(|t| &t.entity == key)
+                .cloned()
+                .collect(),
         })
     }
 
     pub fn journal_of(&self, key: &EntityKey) -> Vec<JournalEntry> {
-        self.d.entities.get(key).map(|e| e.journal.iter().cloned().collect()).unwrap_or_default()
+        self.d
+            .entities
+            .get(key)
+            .map(|e| e.journal.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Nothing left to do: every inbox empty, no effect, no timer.
     pub fn is_quiescent(&self) -> bool {
-        self.d.entities.values().all(|e| e.inbox.is_empty() || e.blocked.is_some())
+        self.d
+            .entities
+            .values()
+            .all(|e| e.inbox.is_empty() || e.blocked.is_some())
             && self.d.effects.is_empty()
             && self.d.timers.is_empty()
     }
@@ -1215,9 +1621,10 @@ impl Engine {
 fn update_reply(u: &UpdateRecord) -> UpdateReply {
     match &u.status {
         UpdateStatus::Pending => UpdateReply::Pending { seq: u.seq },
-        UpdateStatus::Done { outcome, version } => {
-            UpdateReply::Done { outcome: outcome.clone(), version: *version }
-        }
+        UpdateStatus::Done { outcome, version } => UpdateReply::Done {
+            outcome: outcome.clone(),
+            version: *version,
+        },
     }
 }
 

@@ -40,12 +40,18 @@ impl FsDisk {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir, open: BTreeMap::new() })
+        Ok(Self {
+            dir,
+            open: BTreeMap::new(),
+        })
     }
 
     fn handle(&mut self, name: &str) -> io::Result<&mut File> {
         if !self.open.contains_key(name) {
-            let f = OpenOptions::new().create(true).append(true).open(self.dir.join(name))?;
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join(name))?;
             self.open.insert(name.to_string(), f);
         }
         Ok(self.open.get_mut(name).unwrap())
@@ -172,7 +178,10 @@ impl SimDisk {
 
     pub fn stats(&self) -> SimDiskStats {
         let fs = self.fs.lock().unwrap();
-        SimDiskStats { syncs: fs.syncs, fsync_failures: fs.fsync_failures }
+        SimDiskStats {
+            syncs: fs.syncs,
+            fsync_failures: fs.fsync_failures,
+        }
     }
 
     /// Power loss: every unsynced byte may or may not have reached the disk.
@@ -263,7 +272,8 @@ impl Disk for SimDisk {
                 let file = &mut fs.files[id];
                 if file.current.len() > file.durable.len() {
                     let keep = file.durable.len()
-                        + fs.rng.gen_range(0..=file.current.len() - file.durable.len());
+                        + fs.rng
+                            .gen_range(0..=file.current.len() - file.durable.len());
                     fs.files[id].current.truncate(keep);
                 }
                 return Err(io::Error::other("simulated fsync failure"));

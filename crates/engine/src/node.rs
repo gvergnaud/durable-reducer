@@ -553,7 +553,12 @@ impl<S: Store> Node<S> {
         self.exec(|c| c.release(entity, token))
     }
 
-    pub fn terminate(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Result<(), NodeError> {
+    pub fn terminate(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        reason: String,
+    ) -> Result<(), NodeError> {
         self.exec(|c| c.terminate(now, entity, reason))
     }
 
