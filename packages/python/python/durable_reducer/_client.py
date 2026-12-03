@@ -152,6 +152,30 @@ class EntityHandle:
         """Resume an entity blocked after a non-determinism was detected."""
         self._native.unblock(self.type, self.id)
 
+    # --- hosted entities ------------------------------------------------------
+
+    def status(self) -> Optional[Dict[str, Any]]:
+        """``{version, active, leased, inbox_len, ended?}``, or None if unknown.
+        ``ended``: ``{status: completed|failed|terminated, output, at, version}``."""
+        raw = self._native.status(self.type, self.id)
+        return None if raw is None else cast(Dict[str, Any], json.loads(raw))
+
+    def terminate(self, reason: str = "") -> None:
+        """End the entity from outside: its pending updates fail, its owner is fenced off."""
+        self._native.terminate(self.type, self.id, reason)
+
+    def read_events(
+        self, after: int = 0, *, include_ephemeral: bool = False, limit: int = 1000, wait_ms: int = 0
+    ) -> Dict[str, Any]:
+        """Events after cursor ``after``: ``{events: [{cursor, durable, at, data}], next,
+        first_available, ended?}``. ``wait_ms``: wait for one, or for the end."""
+        raw = self._native.read_events(self.type, self.id, after, include_ephemeral, limit, wait_ms)
+        return cast(Dict[str, Any], json.loads(raw))
+
+    def trim_events(self, upto: int) -> None:
+        """The events through cursor ``upto`` were consumed: drop them."""
+        self._native.trim_events(self.type, self.id, upto)
+
     def __repr__(self) -> str:
         return f"EntityHandle({self.type!r}, {self.id!r})"
 
@@ -200,6 +224,22 @@ class AsyncEntityHandle:
 
     async def unblock(self) -> None:
         await asyncio.to_thread(self._h.unblock)
+
+    async def status(self) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(self._h.status)
+
+    async def terminate(self, reason: str = "") -> None:
+        await asyncio.to_thread(self._h.terminate, reason)
+
+    async def read_events(
+        self, after: int = 0, *, include_ephemeral: bool = False, limit: int = 1000, wait_ms: int = 0
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._h.read_events, after, include_ephemeral=include_ephemeral, limit=limit, wait_ms=wait_ms
+        )
+
+    async def trim_events(self, upto: int) -> None:
+        await asyncio.to_thread(self._h.trim_events, upto)
 
 
 class AsyncClient:

@@ -361,4 +361,63 @@ impl Client {
         self.call("/v1/journal", &json!({ "entity": entity }), 0)
             .await
     }
+
+    // --- hosted entities --------------------------------------------------
+
+    pub async fn poll_hosted_activation(
+        &self,
+        worker: &str,
+        types: &[String],
+        wait_ms: u64,
+    ) -> Result<Option<Activation>, ClientError> {
+        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        self.call("/v1/hosted/poll", &body, wait_ms).await
+    }
+
+    pub async fn poll_inbox(&self, poll: &InboxPoll, wait_ms: u64) -> Result<InboxBatch, ClientError> {
+        let body = json!({
+            "entity": poll.entity, "token": poll.token, "after_seq": poll.after_seq, "wait_ms": wait_ms,
+        });
+        self.call("/v1/hosted/inbox", &body, wait_ms).await
+    }
+
+    pub async fn release(&self, entity: &EntityKey, token: u64) -> Result<bool, ClientError> {
+        let v: Value = self.call("/v1/hosted/release", &json!({ "entity": entity, "token": token }), 0).await?;
+        Ok(v["released"].as_bool().unwrap_or(false))
+    }
+
+    pub async fn publish_ephemeral(&self, entity: &EntityKey, token: u64, data: &Value) -> Result<u64, ClientError> {
+        let body = json!({ "entity": entity, "token": token, "data": data });
+        let v: Value = self.call("/v1/hosted/ephemeral", &body, 0).await?;
+        Ok(v["cursor"].as_u64().unwrap_or(0))
+    }
+
+    pub async fn terminate(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
+        let _: Value = self.call("/v1/terminate", &json!({ "entity": entity, "reason": reason }), 0).await?;
+        Ok(())
+    }
+
+    pub async fn status(&self, entity: &EntityKey) -> Result<Option<EntityStatus>, ClientError> {
+        self.call("/v1/status", &json!({ "entity": entity }), 0).await
+    }
+
+    pub async fn read_events(
+        &self,
+        entity: &EntityKey,
+        after: u64,
+        include_ephemeral: bool,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventsPage, ClientError> {
+        let body = json!({
+            "entity": entity, "after": after, "include_ephemeral": include_ephemeral,
+            "limit": limit, "wait_ms": wait_ms,
+        });
+        self.call("/v1/events/read", &body, wait_ms).await
+    }
+
+    pub async fn trim_events(&self, entity: &EntityKey, upto: u64) -> Result<(), ClientError> {
+        let _: Value = self.call("/v1/events/trim", &json!({ "entity": entity, "upto": upto }), 0).await?;
+        Ok(())
+    }
 }

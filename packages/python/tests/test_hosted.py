@@ -1,0 +1,167 @@
+"""Hosted entities from Python: one owner per entity, its own commits, its
+inbox as a stream, its event log, and a new owner after a loss (in-process
+cancel without release, and kill -9 of a host process)."""
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+from durable_reducer import Client, DevServer, Host, HostedContext, LeaseLost
+
+
+async def counter(ctx: HostedContext) -> None:
+    """Counts its messages; answers `get` updates with the count; ends on `end`."""
+    state: Dict[str, Any] = ctx.state or {"count": 0, "owners": 0}
+    state = {**state, "owners": state["owners"] + 1}
+    await ctx.commit(state=state, events=[{"owner": state["owners"]}])
+    async for item in ctx.items():
+        if item.type == "add":
+            state = {**state, "count": state["count"] + item.payload["n"]}
+            await ctx.commit(state=state, consume=item.seq, events=[{"count": state["count"]}], active=True)
+        elif item.type == "get":
+            assert item.update_id is not None
+            await ctx.commit(consume=item.seq, update_results={item.update_id: state["count"]})
+        elif item.type == "end":
+            await ctx.commit(consume=item.seq, end="completed", output={"count": state["count"]})
+            return
+
+
+def run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+def wait_for(pred: Any, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition not met in time")
+
+
+def test_owner_streams_inbox_commits_and_answers(server: DevServer, client: Client) -> None:
+    async def main() -> None:
+        host = Host(server.url, types=["counter"], run_entity=counter, renew_wait_ms=300, poll_wait_ms=200)
+        task = asyncio.create_task(host.run())
+        h = client.entity("counter", "c1")
+        await asyncio.to_thread(h.send, "add", {"n": 2})
+        await asyncio.to_thread(h.send, "add", {"n": 3})
+        assert await asyncio.to_thread(h.update, "get", None) == 5
+        page = await asyncio.to_thread(h.read_events, 0, wait_ms=1000)
+        assert [e["data"] for e in page["events"]] == [{"owner": 1}, {"count": 2}, {"count": 5}]
+        await asyncio.to_thread(h.send, "end", None)
+        for _ in range(100):
+            status = await asyncio.to_thread(h.status)
+            if status and status.get("ended"):
+                break
+            await asyncio.sleep(0.05)
+        assert status is not None and status["ended"]["status"] == "completed"
+        assert status["ended"]["output"] == {"count": 5}
+        await host.stop()
+        task.cancel()
+
+    run(main())
+
+
+def test_a_lost_owner_is_replaced_from_the_last_commit(server: DevServer, client: Client) -> None:
+    """The first host vanishes without releasing (as a crash would): after the
+    lease TTL (2 s here) a second host owns the entity, from the last commit."""
+
+    async def main() -> None:
+        first = Host(server.url, types=["counter"], run_entity=counter, renew_wait_ms=300, poll_wait_ms=200)
+        t1 = asyncio.create_task(first.run())
+        h = client.entity("counter", "c2")
+        await asyncio.to_thread(h.send, "add", {"n": 7})
+        assert await asyncio.to_thread(h.update, "get", None) == 7
+        await first.stop(release=False)
+        t1.cancel()
+        second = Host(server.url, types=["counter"], run_entity=counter, renew_wait_ms=300, poll_wait_ms=200)
+        t2 = asyncio.create_task(second.run())
+        # Active (it committed active=True): taken over with an empty inbox.
+        for _ in range(100):
+            if second.owned:
+                break
+            await asyncio.sleep(0.05)
+        assert second.owned == ["counter/c2"]
+        await asyncio.to_thread(h.send, "add", {"n": 1})
+        assert await asyncio.to_thread(h.update, "get", None) == 8
+        page = await asyncio.to_thread(h.read_events, 0)
+        owners = [e["data"]["owner"] for e in page["events"] if "owner" in e["data"]]
+        assert owners == [1, 2]
+        await second.stop()
+        t2.cancel()
+
+    run(main())
+
+
+def test_a_fenced_off_owner_cannot_commit(server: DevServer, client: Client) -> None:
+    async def main() -> None:
+        contexts: List[HostedContext] = []
+
+        async def keep(ctx: HostedContext) -> None:
+            contexts.append(ctx)
+            await ctx.commit(state={"n": 1}, active=True)
+            await asyncio.sleep(3600)
+
+        host = Host(server.url, types=["k"], run_entity=keep, renew_wait_ms=300, poll_wait_ms=200)
+        task = asyncio.create_task(host.run())
+        h = client.entity("k", "k1")
+        await asyncio.to_thread(h.send, "start", None)
+        for _ in range(100):
+            if contexts:
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.to_thread(h.terminate, "operator")
+        with pytest.raises(LeaseLost):
+            await contexts[0].commit(state={"n": 2})
+        await host.stop()
+        task.cancel()
+        assert (await asyncio.to_thread(h.status) or {})["ended"]["status"] == "terminated"
+
+    run(main())
+
+
+HOST_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, sys
+    sys.path.insert(0, {tests!r})
+    from test_hosted import counter
+    from durable_reducer import Host
+    asyncio.run(Host(sys.argv[1], types=["counter"], run_entity=counter, renew_wait_ms=300, poll_wait_ms=200).run())
+    """
+)
+
+
+def test_kill_9_of_the_owning_process(server: DevServer, client: Client, tmp_path: Path) -> None:
+    script = tmp_path / "host.py"
+    script.write_text(HOST_SCRIPT.format(tests=str(Path(__file__).parent)))
+    h = client.entity("counter", "c3")
+    procs = [subprocess.Popen([sys.executable, str(script), server.url])]
+    try:
+        for i in range(1, 6):
+            h.send("add", {"n": 1}, idempotency_key=f"add-{i}")
+        assert h.update("get", None, timeout_ms=10_000) == 5
+        os.kill(procs[0].pid, signal.SIGKILL)
+        procs[0].wait()
+        # Writes keep landing while nobody owns it; a new process takes over.
+        for i in range(6, 9):
+            h.send("add", {"n": 1}, idempotency_key=f"add-{i}")
+        procs.append(subprocess.Popen([sys.executable, str(script), server.url]))
+        assert h.update("get", None, timeout_ms=15_000) == 8
+        events = h.read_events(0)["events"]
+        counts = [e["data"]["count"] for e in events if "count" in e["data"]]
+        # Every add counted once, in order, across the kill.
+        assert counts == list(range(1, 9))
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()

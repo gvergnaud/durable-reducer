@@ -311,6 +311,65 @@ impl Core {
     pub fn journal(&mut self, entity: &EntityKey) -> Gated<Vec<JournalEntry>> {
         self.read(|e| e.journal_of(entity))
     }
+
+    // Hosted entities ----------------------------------------------------
+
+    pub fn poll_hosted_activation(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+    ) -> Gated<Option<Activation>> {
+        self.read(|e| e.poll_hosted_activation(now, worker, types))
+    }
+
+    pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Gated<InboxBatch> {
+        flatten(self.read(|e| e.poll_inbox(now, req)))
+    }
+
+    pub fn release(&mut self, entity: &EntityKey, token: u64) -> Gated<bool> {
+        self.read(|e| e.release(entity, token))
+    }
+
+    pub fn terminate(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Gated<()> {
+        self.run(|e| e.decide_terminate(now, entity, reason))
+    }
+
+    pub fn publish_ephemeral(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        token: u64,
+        data: serde_json::Value,
+    ) -> Gated<u64> {
+        flatten(self.read(|e| e.publish_ephemeral(now, entity, token, data)))
+    }
+
+    pub fn read_events(
+        &mut self,
+        entity: &EntityKey,
+        after: u64,
+        include_ephemeral: bool,
+        limit: usize,
+    ) -> Gated<EventsPage> {
+        flatten(self.read(|e| e.read_events(entity, after, include_ephemeral, limit)))
+    }
+
+    pub fn trim_events(&mut self, entity: &EntityKey, upto: u64) -> Gated<()> {
+        self.run(|e| e.decide_trim_events(entity, upto))
+    }
+
+    pub fn status(&mut self, entity: &EntityKey) -> Gated<Option<EntityStatus>> {
+        self.read(|e| e.status(entity))
+    }
+}
+
+/// A read whose own answer may be a refusal.
+fn flatten<T>(gated: Gated<Result<T, EngineError>>) -> Gated<T> {
+    Gated {
+        lsn: gated.lsn,
+        result: gated.result.and_then(|r| r.map_err(Into::into)),
+    }
 }
 
 /// Append what the core queued, then checkpoint if the store asks for it.
@@ -473,5 +532,56 @@ impl<S: Store> Node<S> {
     }
     pub fn journal(&mut self, entity: &EntityKey) -> Result<Vec<JournalEntry>, NodeError> {
         self.exec(|c| c.journal(entity))
+    }
+
+    // Hosted entities ----------------------------------------------------
+
+    pub fn poll_hosted_activation(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+    ) -> Result<Option<Activation>, NodeError> {
+        self.exec(|c| c.poll_hosted_activation(now, worker, types))
+    }
+
+    pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Result<InboxBatch, NodeError> {
+        self.exec(|c| c.poll_inbox(now, req))
+    }
+
+    pub fn release(&mut self, entity: &EntityKey, token: u64) -> Result<bool, NodeError> {
+        self.exec(|c| c.release(entity, token))
+    }
+
+    pub fn terminate(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Result<(), NodeError> {
+        self.exec(|c| c.terminate(now, entity, reason))
+    }
+
+    pub fn publish_ephemeral(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        token: u64,
+        data: serde_json::Value,
+    ) -> Result<u64, NodeError> {
+        self.exec(|c| c.publish_ephemeral(now, entity, token, data))
+    }
+
+    pub fn read_events(
+        &mut self,
+        entity: &EntityKey,
+        after: u64,
+        include_ephemeral: bool,
+        limit: usize,
+    ) -> Result<EventsPage, NodeError> {
+        self.exec(|c| c.read_events(entity, after, include_ephemeral, limit))
+    }
+
+    pub fn trim_events(&mut self, entity: &EntityKey, upto: u64) -> Result<(), NodeError> {
+        self.exec(|c| c.trim_events(entity, upto))
+    }
+
+    pub fn status(&mut self, entity: &EntityKey) -> Result<Option<EntityStatus>, NodeError> {
+        self.exec(|c| c.status(entity))
     }
 }

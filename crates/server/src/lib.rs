@@ -794,6 +794,14 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/effects/heartbeat", post(heartbeat_effect))
         .route("/v1/entity", post(entity))
         .route("/v1/journal", post(journal))
+        .route("/v1/hosted/poll", post(poll_hosted_activation))
+        .route("/v1/hosted/inbox", post(poll_inbox))
+        .route("/v1/hosted/release", post(release))
+        .route("/v1/hosted/ephemeral", post(publish_ephemeral))
+        .route("/v1/terminate", post(terminate))
+        .route("/v1/status", post(status))
+        .route("/v1/events/read", post(read_events))
+        .route("/v1/events/trim", post(trim_events))
         .layer(middleware::from_fn_with_state(shared.clone(), authorize))
         .with_state(shared)
 }
@@ -1046,4 +1054,131 @@ async fn journal(
     Json(b): Json<EntityBody>,
 ) -> ApiResult<Vec<JournalEntry>> {
     exec(&s, move |c, _| c.journal(&b.entity)).await.map(Json)
+}
+
+// ---------------------------------------------------------------------------
+// Hosted entities
+// ---------------------------------------------------------------------------
+
+async fn poll_hosted_activation(
+    State(s): State<Arc<Shared>>,
+    Json(b): Json<PollBody>,
+) -> ApiResult<Option<Activation>> {
+    let (worker, types) = (b.worker, b.types);
+    long_poll(&s, b.wait_ms, move |n, now| n.poll_hosted_activation(now, &worker, &types)).await.map(Json)
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct InboxBody {
+    #[serde(flatten)]
+    pub poll: InboxPoll,
+    #[serde(default)]
+    pub wait_ms: u64,
+}
+
+/// Renews the lease at once, then waits for items after `after_seq`; the
+/// last try renews it again.
+async fn poll_inbox(State(s): State<Arc<Shared>>, Json(b): Json<InboxBody>) -> ApiResult<InboxBatch> {
+    let poll = b.poll;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(b.wait_ms.min(MAX_WAIT_MS));
+    loop {
+        let notified = s.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let p = poll.clone();
+        let batch = exec(&s, move |n, now| n.poll_inbox(now, &p)).await?;
+        let now = tokio::time::Instant::now();
+        if !batch.items.is_empty() || now >= deadline {
+            return Ok(Json(batch));
+        }
+        let _ = tokio::time::timeout((deadline - now).min(RECHECK), notified).await;
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LeaseBody {
+    pub entity: EntityKey,
+    pub token: u64,
+}
+
+async fn release(State(s): State<Arc<Shared>>, Json(b): Json<LeaseBody>) -> ApiResult<Value> {
+    let released = exec(&s, move |n, _| n.release(&b.entity, b.token)).await?;
+    Ok(Json(json!({ "released": released })))
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct EphemeralBody {
+    pub entity: EntityKey,
+    pub token: u64,
+    pub data: Value,
+}
+
+async fn publish_ephemeral(State(s): State<Arc<Shared>>, Json(b): Json<EphemeralBody>) -> ApiResult<Value> {
+    let cursor = exec(&s, move |n, now| n.publish_ephemeral(now, &b.entity, b.token, b.data)).await?;
+    Ok(Json(json!({ "cursor": cursor })))
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TerminateBody {
+    pub entity: EntityKey,
+    #[serde(default)]
+    pub reason: String,
+}
+
+async fn terminate(State(s): State<Arc<Shared>>, Json(b): Json<TerminateBody>) -> ApiResult<Value> {
+    exec(&s, move |n, now| n.terminate(now, &b.entity, b.reason)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn status(State(s): State<Arc<Shared>>, Json(b): Json<EntityBody>) -> ApiResult<Option<EntityStatus>> {
+    exec(&s, move |n, _| n.status(&b.entity)).await.map(Json)
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ReadEventsBody {
+    pub entity: EntityKey,
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default)]
+    pub include_ephemeral: bool,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub wait_ms: u64,
+}
+
+fn default_limit() -> usize {
+    1000
+}
+
+/// Waits until there is an event after `after`, or the entity ended.
+async fn read_events(State(s): State<Arc<Shared>>, Json(b): Json<ReadEventsBody>) -> ApiResult<EventsPage> {
+    let (entity, after, eph, limit) = (b.entity, b.after, b.include_ephemeral, b.limit.clamp(1, 10_000));
+    let read = {
+        let entity = entity.clone();
+        move |c: &mut Core, _now: Millis| {
+            let gated = c.read_events(&entity, after, eph, limit);
+            Gated {
+                lsn: gated.lsn,
+                result: gated
+                    .result
+                    .map(|page| (!page.events.is_empty() || page.ended.is_some()).then_some(page)),
+            }
+        }
+    };
+    match long_poll(&s, b.wait_ms, read).await? {
+        Some(page) => Ok(Json(page)),
+        None => exec(&s, move |n, _| n.read_events(&entity, after, eph, limit)).await.map(Json),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TrimBody {
+    pub entity: EntityKey,
+    pub upto: u64,
+}
+
+async fn trim_events(State(s): State<Arc<Shared>>, Json(b): Json<TrimBody>) -> ApiResult<Value> {
+    exec(&s, move |n, _| n.trim_events(&b.entity, b.upto)).await?;
+    Ok(Json(json!({ "ok": true })))
 }

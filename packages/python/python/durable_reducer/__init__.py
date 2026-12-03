@@ -52,9 +52,15 @@ from ._entity import (
     apply_batch,
     outcome_json,
 )
+from ._hosted import EndStatus, Host, HostedContext, InboxItem, LeaseLost
 from ._worker import NonDeterminismError, Worker, WorkerStats
 
 __all__ = [
+    "EndStatus",
+    "Host",
+    "HostedContext",
+    "InboxItem",
+    "LeaseLost",
     "Action",
     "ActionMsg",
     "AsyncClient",
