@@ -20,9 +20,11 @@ if [ -z "${DURABLE_PG_URL:-}" ]; then
     sleep 0.5
   done
   export DURABLE_PG_URL="postgres://durable:durable@127.0.0.1:55432/durable"
+  # The failover test restarts this Postgres under load.
+  export DURABLE_PG_DOCKER=durable-pg
 fi
 
-echo "== rust: engine, WAL, simulation (${SIM_SEEDS:-150} seeds), Postgres store, kill -9"
+echo "== rust: engine, WAL, simulations (${SIM_SEEDS:-150} seeds each: one node, cluster), Postgres store, auth, kill -9, 3-node failover"
 cargo test --workspace --exclude durable-node --exclude durable-python --release
 
 echo "== typescript sdk"

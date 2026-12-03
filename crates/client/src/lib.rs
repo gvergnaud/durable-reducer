@@ -11,13 +11,19 @@ use rand::Rng;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ClientError {
     /// The server refused the request; retrying the same request won't help.
     #[error("{code}: {message}")]
-    Rejected { status: u16, code: String, message: String },
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
     /// The server stayed unreachable or down for the whole retry window.
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -38,7 +44,12 @@ impl ClientError {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    base: String,
+    /// The servers of a cluster (one for a single node).
+    endpoints: Arc<Vec<String>>,
+    /// The one we talk to now, shared by clones: a failover found by one
+    /// call is used by the others.
+    current: Arc<AtomicUsize>,
+    token: Option<String>,
     pub retry_for: Duration,
 }
 
@@ -56,16 +67,37 @@ struct ErrorBody {
 struct ErrorInner {
     code: String,
     message: String,
+    #[serde(default)]
+    leader: Option<String>,
+}
+
+fn normalize(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
 }
 
 impl Client {
+    /// `base` is one server URL, or the servers of a cluster separated by
+    /// commas (`http://a:7233,http://b:7233`): calls go to the leader and
+    /// follow it when it changes. The bearer token comes from the
+    /// `DURABLE_TOKEN` environment variable, if set (see `with_token`).
     pub fn new(base: impl Into<String>) -> Self {
+        let endpoints: Vec<String> = base
+            .into()
+            .split(',')
+            .map(normalize)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(!endpoints.is_empty(), "no server URL");
         Self {
             http: reqwest::Client::builder()
                 .pool_idle_timeout(Duration::from_secs(30))
                 .build()
                 .expect("http client"),
-            base: base.into().trim_end_matches('/').to_string(),
+            endpoints: Arc::new(endpoints),
+            current: Arc::new(AtomicUsize::new(0)),
+            token: std::env::var("DURABLE_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty()),
             retry_for: Duration::from_secs(30),
         }
     }
@@ -75,37 +107,91 @@ impl Client {
         self
     }
 
+    /// Send `Authorization: Bearer <token>` (overrides `DURABLE_TOKEN`).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token.filter(|t| !t.is_empty());
+        self
+    }
+
+    fn base(&self) -> (usize, &str) {
+        let i = self.current.load(Ordering::Relaxed) % self.endpoints.len();
+        (i, &self.endpoints[i])
+    }
+
+    /// Move off endpoint `from` (unless another call already did): to the
+    /// leader it named, if we know it, else to the next one.
+    fn fail_over(&self, from: usize, leader: Option<&str>) {
+        let to = leader
+            .and_then(|l| self.endpoints.iter().position(|e| *e == normalize(l)))
+            .unwrap_or((from + 1) % self.endpoints.len());
+        let _ = self
+            .current
+            .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     async fn call<B: Serialize, R: DeserializeOwned>(
         &self,
         path: &str,
         body: &B,
         wait_ms: u64,
     ) -> Result<R, ClientError> {
-        let url = format!("{}{}", self.base, path);
         let deadline = tokio::time::Instant::now() + self.retry_for;
         let mut backoff = Duration::from_millis(25);
         loop {
-            let res = self
+            let (i, base) = self.base();
+            let mut req = self
                 .http
-                .post(&url)
+                .post(format!("{base}{path}"))
                 .timeout(Duration::from_millis(wait_ms + 10_000))
-                .json(body)
-                .send()
-                .await;
+                .json(body);
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            let res = req.send().await;
             let last_error = match res {
                 Ok(r) if r.status().is_success() => {
-                    return r.json::<R>().await.map_err(|e| ClientError::Protocol(e.to_string()));
+                    return r
+                        .json::<R>()
+                        .await
+                        .map_err(|e| ClientError::Protocol(e.to_string()));
                 }
-                Ok(r) if r.status().as_u16() == 503 => "server down (503)".to_string(),
+                Ok(r) if r.status().as_u16() == 503 => {
+                    self.fail_over(i, None);
+                    format!("{base}: down (503)")
+                }
+                Ok(r) if r.status().as_u16() == 421 => {
+                    // Not the leader: go where it points.
+                    let leader = r
+                        .json::<ErrorBody>()
+                        .await
+                        .ok()
+                        .and_then(|b| b.error.leader);
+                    self.fail_over(i, leader.as_deref());
+                    if leader.is_some() && self.endpoints.len() > 1 {
+                        continue;
+                    }
+                    format!("{base}: not the leader")
+                }
                 Ok(r) => {
                     let status = r.status().as_u16();
                     let text = r.text().await.unwrap_or_default();
                     return Err(match serde_json::from_str::<ErrorBody>(&text) {
-                        Ok(b) => ClientError::Rejected { status, code: b.error.code, message: b.error.message },
-                        Err(_) => ClientError::Rejected { status, code: "http".into(), message: text },
+                        Ok(b) => ClientError::Rejected {
+                            status,
+                            code: b.error.code,
+                            message: b.error.message,
+                        },
+                        Err(_) => ClientError::Rejected {
+                            status,
+                            code: "http".into(),
+                            message: text,
+                        },
                     });
                 }
-                Err(e) => e.to_string(),
+                Err(e) => {
+                    self.fail_over(i, None);
+                    format!("{base}: {e}")
+                }
             };
             if tokio::time::Instant::now() + backoff > deadline {
                 return Err(ClientError::Unavailable(last_error));
@@ -116,14 +202,17 @@ impl Client {
     }
 
     pub async fn health(&self) -> Result<Value, ClientError> {
+        let (_, base) = self.base();
         let r = self
             .http
-            .get(format!("{}/v1/health", self.base))
+            .get(format!("{base}/v1/health"))
             .timeout(Duration::from_secs(5))
             .send()
             .await
             .map_err(|e| ClientError::Unavailable(e.to_string()))?;
-        r.json().await.map_err(|e| ClientError::Protocol(e.to_string()))
+        r.json()
+            .await
+            .map_err(|e| ClientError::Protocol(e.to_string()))
     }
 
     // --- client side ------------------------------------------------------
@@ -191,7 +280,8 @@ impl Client {
     }
 
     pub async fn rehydrate(&self, entity: &EntityKey) -> Result<Rehydration, ClientError> {
-        self.call("/v1/rehydrate", &json!({ "entity": entity }), 0).await
+        self.call("/v1/rehydrate", &json!({ "entity": entity }), 0)
+            .await
     }
 
     pub async fn commit(&self, req: &CommitRequest) -> Result<CommitReply, ClientError> {
@@ -205,18 +295,27 @@ impl Client {
         schema: u32,
         state: Value,
     ) -> Result<bool, ClientError> {
-        let body = json!({ "entity": entity, "version": version, "schema": schema, "state": state });
+        let body =
+            json!({ "entity": entity, "version": version, "schema": schema, "state": state });
         let v: Value = self.call("/v1/snapshot", &body, 0).await?;
         Ok(v["stored"].as_bool().unwrap_or(false))
     }
 
     pub async fn block(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
-        let _: Value = self.call("/v1/block", &json!({ "entity": entity, "reason": reason }), 0).await?;
+        let _: Value = self
+            .call(
+                "/v1/block",
+                &json!({ "entity": entity, "reason": reason }),
+                0,
+            )
+            .await?;
         Ok(())
     }
 
     pub async fn unblock(&self, entity: &EntityKey) -> Result<(), ClientError> {
-        let _: Value = self.call("/v1/unblock", &json!({ "entity": entity }), 0).await?;
+        let _: Value = self
+            .call("/v1/unblock", &json!({ "entity": entity }), 0)
+            .await?;
         Ok(())
     }
 
@@ -241,7 +340,11 @@ impl Client {
         Ok(v["accepted"].as_bool().unwrap_or(false))
     }
 
-    pub async fn heartbeat_effect(&self, effect_id: &str, attempt: u32) -> Result<bool, ClientError> {
+    pub async fn heartbeat_effect(
+        &self,
+        effect_id: &str,
+        attempt: u32,
+    ) -> Result<bool, ClientError> {
         let body = json!({ "effect_id": effect_id, "attempt": attempt });
         let v: Value = self.call("/v1/effects/heartbeat", &body, 0).await?;
         Ok(v["ok"].as_bool().unwrap_or(false))
@@ -250,10 +353,12 @@ impl Client {
     // --- visibility -------------------------------------------------------
 
     pub async fn entity(&self, entity: &EntityKey) -> Result<Option<EntityView>, ClientError> {
-        self.call("/v1/entity", &json!({ "entity": entity }), 0).await
+        self.call("/v1/entity", &json!({ "entity": entity }), 0)
+            .await
     }
 
     pub async fn journal(&self, entity: &EntityKey) -> Result<Vec<JournalEntry>, ClientError> {
-        self.call("/v1/journal", &json!({ "entity": entity }), 0).await
+        self.call("/v1/journal", &json!({ "entity": entity }), 0)
+            .await
     }
 }

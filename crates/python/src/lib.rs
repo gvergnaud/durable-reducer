@@ -200,6 +200,7 @@ impl NativeDevServer {
             engine,
             wal,
             on_down: None,
+            auth: None,
         };
         let running = py
             .detach(|| runtime().block_on(durable_server::start(cfg)))

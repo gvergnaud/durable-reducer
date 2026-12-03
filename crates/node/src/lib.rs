@@ -223,6 +223,7 @@ impl DevServer {
             engine,
             wal,
             on_down: None,
+            auth: None,
         };
         let running = durable_server::start(cfg)
             .await

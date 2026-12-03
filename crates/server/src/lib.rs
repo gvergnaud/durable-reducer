@@ -6,28 +6,45 @@
 //! the core queued, so requests that arrive during an append share the next
 //! one (group commit): one fsync, or one Postgres transaction, per batch.
 //!
-//! Long polls (activations, effects, update results) wait on a `Notify` that
-//! fires after every command, with a short re-check period so timers and
-//! lease expiry are seen too.
+//! Two ways to run:
 //!
-//! Crash-only: if an append fails, the core is down; the server answers 503
-//! to everything and calls `on_down` (the binary exits).
+//! - one node on a data dir (`start`): the file WAL. Crash-only: if an
+//!   append fails, the server answers 503 and calls `on_down` (the binary
+//!   exits; the next start recovers from the disk).
+//! - a cluster on Postgres (`start_cluster`): every node follows the log; the
+//!   one that holds the lease leads, writes its epoch at the end of the log
+//!   and serves; the others answer 421 with the leader's address. A leader
+//!   that loses its lease, or whose append is fenced or fails, drops its
+//!   memory and rejoins as a follower (crash-only, in process).
+//!
+//! A *term* is one core between two such resets. Each request binds to the
+//! term it ran in; if the term ends before its reply is durable, the reply
+//! is dropped (503) and the client retries elsewhere.
+//!
+//! Long polls (activations, effects, update results) wait on a `Notify` that
+//! fires when records are applied, with a short re-check period so timers
+//! and lease expiry are seen too.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use durable_engine::disk::FsDisk;
 use durable_engine::*;
+use durable_postgres::{PgConfig, PgStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Notify};
+
+pub use durable_postgres;
 
 pub struct ServerConfig {
     pub data_dir: PathBuf,
@@ -37,24 +54,179 @@ pub struct ServerConfig {
     /// Called once when the node goes down. The binary exits; an embedded
     /// dev server keeps answering 503.
     pub on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
+    /// Bearer tokens and their roles; `None` = no auth (local dev).
+    pub auth: Option<Auth>,
 }
 
-/// What the flusher has made durable, or why it stopped.
+pub struct ClusterConfig {
+    pub pg: PgConfig,
+    /// Unique per node.
+    pub node_id: String,
+    /// The URL clients use to reach this node (sent to them as the leader
+    /// hint).
+    pub advertise: String,
+    pub addr: SocketAddr,
+    pub engine: Config,
+    /// How long a leader's lease lasts; a dead leader is replaced after at
+    /// most this long.
+    pub lease_ms: u64,
+    pub auth: Option<Auth>,
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+/// What a token may do. Each role includes the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AuthRole {
+    /// send, update, read an update or an entity.
+    Client,
+    /// + activations, commits, snapshots, effects, block (on nondeterminism).
+    Worker,
+    /// + unblock, journal.
+    Admin,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Auth {
+    tokens: Vec<(String, AuthRole)>,
+}
+
+impl Auth {
+    /// Lines of `<role> <token>` (`client`, `worker` or `admin`); blank lines
+    /// and `#` comments are skipped.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut tokens = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (role, token) = line
+                .split_once(char::is_whitespace)
+                .ok_or(format!("line {}: <role> <token>", n + 1))?;
+            let role = match role {
+                "client" => AuthRole::Client,
+                "worker" => AuthRole::Worker,
+                "admin" => AuthRole::Admin,
+                other => return Err(format!("line {}: unknown role {other}", n + 1)),
+            };
+            let token = token.trim();
+            if token.len() < 16 {
+                return Err(format!(
+                    "line {}: a token needs at least 16 characters",
+                    n + 1
+                ));
+            }
+            tokens.push((token.to_string(), role));
+        }
+        if tokens.is_empty() {
+            return Err("no token".into());
+        }
+        Ok(Self { tokens })
+    }
+
+    fn role_of(&self, token: &str) -> Option<AuthRole> {
+        // Compare with every token, in constant time per token.
+        let mut found = None;
+        for (t, role) in &self.tokens {
+            if ct_eq(t.as_bytes(), token.as_bytes()) {
+                found = Some(*role);
+            }
+        }
+        found
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn required_role(path: &str) -> Option<AuthRole> {
+    Some(match path {
+        "/v1/health" => return None,
+        "/v1/send" | "/v1/update" | "/v1/entity" => AuthRole::Client,
+        p if p.starts_with("/v1/update/") => AuthRole::Client,
+        "/v1/unblock" | "/v1/journal" => AuthRole::Admin,
+        _ => AuthRole::Worker,
+    })
+}
+
+async fn authorize(State(s): State<Arc<Shared>>, req: Request, next: Next) -> Response {
+    let Some(auth) = &s.auth else {
+        return next.run(req).await;
+    };
+    let Some(needed) = required_role(req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let (status, code) = match token.map(|t| auth.role_of(t)) {
+        None | Some(None) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+        Some(Some(role)) if role >= needed => return next.run(req).await,
+        Some(Some(_)) => (StatusCode::FORBIDDEN, "forbidden"),
+    };
+    let message = format!("this call needs a {needed:?} token");
+    (
+        status,
+        Json(json!({ "error": { "code": code, "message": message } })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Terms, the flusher, roles
+// ---------------------------------------------------------------------------
+
+/// What the flusher of a term has made durable, or why it stopped.
 #[derive(Clone, Debug, Default)]
 struct Flushed {
     lsn: Lsn,
     down: Option<String>,
 }
 
-struct Shared {
-    core: Mutex<Core>,
-    /// Wakes the flusher.
-    kick: Mutex<std::sync::mpsc::Sender<()>>,
+struct Term {
+    id: u64,
+    core: Core,
     flushed: watch::Sender<Flushed>,
+    kick: Sender<()>,
+    /// Taken by the flusher thread when the term starts writing.
+    kicked: Option<Receiver<()>>,
+}
+
+impl Term {
+    fn new(id: u64, core: Core) -> Self {
+        let (kick, kicked) = std::sync::mpsc::channel();
+        let flushed = watch::channel(Flushed {
+            lsn: core.durable(),
+            down: None,
+        })
+        .0;
+        Self {
+            id,
+            core,
+            flushed,
+            kick,
+            kicked: Some(kicked),
+        }
+    }
+}
+
+struct Shared {
+    term: Mutex<Term>,
     changed: Notify,
     on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
     down_reported: Mutex<bool>,
     stopping: AtomicBool,
+    leader_hint: Mutex<Option<String>>,
+    auth: Option<Auth>,
 }
 
 pub fn now_ms() -> Millis {
@@ -74,7 +246,7 @@ pub struct Running {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
     shared: Arc<Shared>,
-    flusher: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Running {
@@ -84,27 +256,44 @@ impl Running {
         }
         let _ = (&mut self.task).await;
         self.shared.stopping.store(true, Ordering::SeqCst);
-        let _ = self.shared.kick.lock().unwrap().send(());
-        if let Some(f) = self.flusher.take() {
-            let _ = tokio::task::spawn_blocking(move || f.join()).await;
-        }
+        let _ = self.shared.term.lock().unwrap().kick.send(());
+        let threads = std::mem::take(&mut self.threads);
+        let _ = tokio::task::spawn_blocking(move || {
+            for t in threads {
+                let _ = t.join();
+            }
+        })
+        .await;
+    }
+
+    /// This node's role and durable LSN, for tests and health checks.
+    pub fn role(&self) -> (Role, Lsn) {
+        let t = self.shared.term.lock().unwrap();
+        (t.core.role(), t.core.durable())
     }
 }
 
-/// Recover from `data_dir`, bind, and serve in the background.
-pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
-    let disk = FsDisk::open(&cfg.data_dir).map_err(|e| format!("data dir: {e}"))?;
-    let store: Box<dyn Store> = Box::new(Wal::new(disk, cfg.wal));
-    serve(store, cfg.engine, cfg.addr, cfg.on_down).await
+fn new_shared(
+    core: Core,
+    on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
+    auth: Option<Auth>,
+) -> Arc<Shared> {
+    Arc::new(Shared {
+        term: Mutex::new(Term::new(1, core)),
+        changed: Notify::new(),
+        on_down,
+        down_reported: Mutex::new(false),
+        stopping: AtomicBool::new(false),
+        leader_hint: Mutex::new(None),
+        auth,
+    })
 }
 
-/// Recover from `store`, lead, bind, and serve in the background.
-pub async fn serve(
-    mut store: Box<dyn Store>,
-    engine: Config,
-    addr: SocketAddr,
-    on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
-) -> Result<Running, String> {
+/// One node: recover from `data_dir`, lead, bind, and serve in the background.
+pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
+    let disk = FsDisk::open(&cfg.data_dir).map_err(|e| format!("data dir: {e}"))?;
+    let mut store: Box<dyn Store> = Box::new(Wal::new(disk, cfg.wal));
+    let engine = cfg.engine;
     let (core, store, recovered_records, truncated_bytes) =
         tokio::task::spawn_blocking(move || {
             let rec = store.recover().map_err(|e| format!("recovery: {e}"))?;
@@ -116,32 +305,49 @@ pub async fn serve(
         })
         .await
         .map_err(|e| e.to_string())??;
-    let (kick, kicked) = std::sync::mpsc::channel();
-    let durable = core.durable();
-    let shared = Arc::new(Shared {
-        core: Mutex::new(core),
-        kick: Mutex::new(kick),
-        flushed: watch::channel(Flushed {
-            lsn: durable,
-            down: None,
-        })
-        .0,
-        changed: Notify::new(),
-        on_down,
-        down_reported: Mutex::new(false),
-        stopping: AtomicBool::new(false),
-    });
+    let shared = new_shared(core, cfg.on_down, cfg.auth);
+    let flusher = spawn_flusher(&shared, store)?;
+    let mut running = serve(shared, cfg.addr, vec![flusher]).await?;
+    running.recovered_records = recovered_records;
+    running.truncated_bytes = truncated_bytes;
+    Ok(running)
+}
+
+/// A node of a cluster on Postgres: recover as a follower, bind, and serve;
+/// a background thread follows the log and takes the lead when it can.
+pub async fn start_cluster(cfg: ClusterConfig) -> Result<Running, String> {
+    let mut ctl = PgStore::new(cfg.pg.clone()).map_err(|e| e.to_string())?;
+    let engine = cfg.engine.clone();
+    let (core, ctl) = tokio::task::spawn_blocking(move || {
+        let rec = ctl.recover().map_err(|e| format!("recovery: {e}"))?;
+        Ok::<_, String>((Core::recover(rec, engine), ctl))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let recovered = core.applied() as usize;
+    let shared = new_shared(core, None, cfg.auth.clone());
+    let addr = cfg.addr;
+    let roles = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name(format!("durable-roles-{}", cfg.node_id))
+            .spawn(move || role_loop(&shared, ctl, &cfg))
+            .map_err(|e| e.to_string())?
+    };
+    let mut running = serve(shared, addr, vec![roles]).await?;
+    running.recovered_records = recovered;
+    Ok(running)
+}
+
+async fn serve(
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    threads: Vec<std::thread::JoinHandle<()>>,
+) -> Result<Running, String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let flusher = {
-        let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("durable-flusher".into())
-            .spawn(move || flush_loop(&shared, store, &kicked))
-            .map_err(|e| e.to_string())?
-    };
     let app = router(shared.clone());
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let ticker = tokio::spawn(tick_loop(shared.clone()));
@@ -155,53 +361,79 @@ pub async fn serve(
     });
     Ok(Running {
         addr,
-        recovered_records,
-        truncated_bytes,
+        recovered_records: 0,
+        truncated_bytes: 0,
         shutdown: Some(tx),
         task,
         shared,
-        flusher: Some(flusher),
+        threads,
     })
 }
 
-/// The only writer of the store. Appends what the core queued, one batch
-/// at a time, and publishes the durable LSN. A checkpoint image is cloned
-/// under the core lock (with nothing pending) and written outside it.
-fn flush_loop(shared: &Shared, mut store: Box<dyn Store>, kicked: &std::sync::mpsc::Receiver<()>) {
+/// Start writing the current term: its flusher thread owns `store`.
+fn spawn_flusher(
+    shared: &Arc<Shared>,
+    store: Box<dyn Store>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let (term_id, kicked) = {
+        let mut t = shared.term.lock().unwrap();
+        (t.id, t.kicked.take().expect("one flusher per term"))
+    };
+    let shared = shared.clone();
+    std::thread::Builder::new()
+        .name(format!("durable-flusher-{term_id}"))
+        .spawn(move || flush_loop(&shared, term_id, store, &kicked))
+        .map_err(|e| e.to_string())
+}
+
+/// The only writer of the store for one term. Appends what the core queued,
+/// one batch at a time, and publishes the durable LSN. A checkpoint image is
+/// cloned under the lock (with nothing pending) and written outside it.
+/// Ends with its term.
+fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: &Receiver<()>) {
+    // Lock the term if it is still ours.
+    let ours = || {
+        let t = shared.term.lock().unwrap();
+        (t.id == term_id).then_some(t)
+    };
+    let publish = |t: &Term| {
+        let state = Flushed {
+            lsn: t.core.durable(),
+            down: t.core.is_down().map(str::to_string),
+        };
+        let down = state.down.clone();
+        t.flushed.send_replace(state);
+        down
+    };
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let _ = kicked.recv_timeout(Duration::from_millis(200));
-        while kicked.try_recv().is_ok() {}
+        match kicked.recv_timeout(Duration::from_millis(200)) {
+            Err(RecvTimeoutError::Disconnected) => return, // the term ended
+            _ => while kicked.try_recv().is_ok() {},
+        }
         loop {
-            let Some(batch) = shared.core.lock().unwrap().take_batch() else {
+            let Some(batch) = ours().and_then(|mut t| t.core.take_batch()) else {
                 break;
             };
             let result = store.append(batch.first, &batch.records);
-            let state = {
-                let mut core = shared.core.lock().unwrap();
-                match &result {
-                    Ok(()) => core.flushed(batch.last()),
-                    Err(e) => core.fail(e),
-                }
-                Flushed {
-                    lsn: core.durable(),
-                    down: core.is_down().map(str::to_string),
-                }
-            };
-            let down = state.down.clone();
-            shared.flushed.send_replace(state);
-            if let Some(why) = down {
+            let Some(mut t) = ours() else { return };
+            match &result {
+                Ok(()) => t.core.flushed(batch.last()),
+                Err(e) => t.core.fail(e),
+            }
+            if let Some(why) = publish(&t) {
+                drop(t);
                 report_down(shared, &why);
                 return;
             }
         }
         if store.wants_checkpoint() {
             let image = {
-                let mut core = shared.core.lock().unwrap();
-                match flush_now(&mut core, store.as_mut()) {
-                    Ok(()) => Some((core.durable(), core.engine.d.clone())),
+                let Some(mut t) = ours() else { return };
+                match flush_now(&mut t.core, store.as_mut()) {
+                    Ok(()) => Some((t.core.durable(), t.core.engine.d.clone())),
                     Err(_) => None,
                 }
             };
@@ -209,19 +441,12 @@ fn flush_loop(shared: &Shared, mut store: Box<dyn Store>, kicked: &std::sync::mp
                 Some((lsn, d)) => store.checkpoint(*lsn, d),
                 None => Ok(()),
             };
-            let state = {
-                let mut core = shared.core.lock().unwrap();
-                if let Err(e) = &result {
-                    core.fail(e);
-                }
-                Flushed {
-                    lsn: core.durable(),
-                    down: core.is_down().map(str::to_string),
-                }
-            };
-            let down = state.down.clone();
-            shared.flushed.send_replace(state);
-            if let Some(why) = down {
+            let Some(mut t) = ours() else { return };
+            if let Err(e) = &result {
+                t.core.fail(e);
+            }
+            if let Some(why) = publish(&t) {
+                drop(t);
                 report_down(shared, &why);
                 return;
             }
@@ -244,14 +469,179 @@ fn flush_now(core: &mut Core, store: &mut dyn Store) -> Result<(), NodeError> {
     Ok(())
 }
 
+/// Replace the core with a new one (a new term). Requests still waiting on
+/// the old term get 503; its flusher stops.
+fn install(shared: &Shared, core: Core) {
+    let mut t = shared.term.lock().unwrap();
+    let id = t.id + 1;
+    *t = Term::new(id, core);
+    drop(t);
+    shared.changed.notify_waiters();
+}
+
+/// A cluster node's life: follow the log; take the lease when it is free,
+/// catch up, write the epoch and lead; renew the lease; step down (and
+/// rebuild as a follower) when it is lost or when the core went down.
+fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
+    let step = Duration::from_millis((cfg.lease_ms / 5).clamp(10, 200));
+    // Serve only well inside the lease: it was granted at or after `asked`.
+    let margin = |asked: Instant| asked + Duration::from_millis(cfg.lease_ms * 2 / 3);
+    let mut lease_until: Option<Instant> = None;
+    let rebuild = |ctl: &mut PgStore| match ctl.recover() {
+        Ok(rec) => {
+            install(shared, Core::recover(rec, cfg.engine.clone()));
+            true
+        }
+        Err(e) => {
+            tracing::warn!("{}: recovery failed: {e}", cfg.node_id);
+            false
+        }
+    };
+    let set_hint = |l: &Leader| {
+        *shared.leader_hint.lock().unwrap() = Some(l.addr.clone());
+    };
+    loop {
+        if shared.stopping.load(Ordering::SeqCst) {
+            if lease_until.is_some() {
+                let _ = ctl.release(&cfg.node_id);
+            }
+            return;
+        }
+        std::thread::sleep(step);
+        let (role, down, applied, term_id) = {
+            let t = shared.term.lock().unwrap();
+            (
+                t.core.role(),
+                t.core.is_down().map(str::to_string),
+                t.core.applied(),
+                t.id,
+            )
+        };
+        if let Some(why) = down {
+            // Crash-only: drop this core and rebuild a follower from the store.
+            tracing::warn!(
+                "{}: core down ({why}), rebuilding as a follower",
+                cfg.node_id
+            );
+            if lease_until.take().is_some() {
+                let _ = ctl.release(&cfg.node_id);
+            }
+            rebuild(&mut ctl);
+            continue;
+        }
+        match role {
+            Role::Follower => {
+                match ctl.read_after(applied, 10_000) {
+                    Ok(Tail::Records(r)) if !r.is_empty() => {
+                        let mut t = shared.term.lock().unwrap();
+                        if t.id == term_id && t.core.applied() == applied {
+                            t.core.follow(&r);
+                        }
+                    }
+                    Ok(Tail::Records(_)) => {}
+                    Ok(Tail::Reset(rec)) => install(shared, Core::recover(rec, cfg.engine.clone())),
+                    Err(e) => {
+                        tracing::debug!("{}: tail failed: {e}", cfg.node_id);
+                        continue;
+                    }
+                }
+                let asked = Instant::now();
+                let leader = match ctl.acquire(&cfg.node_id, &cfg.advertise, cfg.lease_ms) {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                set_hint(&leader);
+                if leader.node != cfg.node_id {
+                    continue;
+                }
+                if take_over(shared, &mut ctl, cfg) {
+                    lease_until = Some(margin(asked));
+                    tracing::info!("{}: leading", cfg.node_id);
+                } else {
+                    let _ = ctl.release(&cfg.node_id);
+                }
+            }
+            Role::Leader => {
+                let asked = Instant::now();
+                match ctl.acquire(&cfg.node_id, &cfg.advertise, cfg.lease_ms) {
+                    Ok(l) if l.node == cfg.node_id => lease_until = Some(margin(asked)),
+                    Ok(l) => {
+                        set_hint(&l);
+                        tracing::warn!("{}: lost the lease to {}", cfg.node_id, l.node);
+                        lease_until = None;
+                        step_down(shared, "lost the lease");
+                        rebuild(&mut ctl);
+                    }
+                    Err(e) if lease_until.is_none_or(|u| Instant::now() >= u) => {
+                        tracing::warn!(
+                            "{}: cannot renew the lease ({e}): stepping down",
+                            cfg.node_id
+                        );
+                        lease_until = None;
+                        step_down(shared, "cannot renew the lease");
+                        rebuild(&mut ctl);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Stop serving at once: every pending reply of this term gets 503.
+fn step_down(shared: &Shared, why: &str) {
+    let mut t = shared.term.lock().unwrap();
+    t.core.fail(&StoreError::Fenced(why.to_string()));
+    let state = Flushed {
+        lsn: t.core.durable(),
+        down: Some(why.to_string()),
+    };
+    t.flushed.send_replace(state);
+}
+
+/// Catch up with the end of the log, write a new epoch there and start the
+/// flusher. Requests are served as soon as the epoch is durable; if another
+/// node wrote first, the epoch is fenced and the core goes down.
+fn take_over(shared: &Arc<Shared>, ctl: &mut PgStore, cfg: &ClusterConfig) -> bool {
+    loop {
+        let (applied, term_id) = {
+            let t = shared.term.lock().unwrap();
+            (t.core.applied(), t.id)
+        };
+        match ctl.read_after(applied, 10_000) {
+            Ok(Tail::Records(r)) if r.is_empty() => break,
+            Ok(Tail::Records(r)) => {
+                let mut t = shared.term.lock().unwrap();
+                if t.id != term_id {
+                    return false;
+                }
+                t.core.follow(&r);
+            }
+            Ok(Tail::Reset(rec)) => install(shared, Core::recover(rec, cfg.engine.clone())),
+            Err(_) => return false,
+        }
+    }
+    let store = match PgStore::new(cfg.pg.clone()) {
+        Ok(s) => Box::new(s) as Box<dyn Store>,
+        Err(_) => return false,
+    };
+    {
+        let mut t = shared.term.lock().unwrap();
+        t.core.lead();
+        let _ = t.kick.send(());
+    }
+    // The epoch lands with the first flush; until then every reply waits.
+    spawn_flusher(shared, store).is_ok()
+}
+
 async fn tick_loop(shared: Arc<Shared>) {
     loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let due = {
-            let core = shared.core.lock().unwrap();
-            core.is_down().is_none()
-                && core.role() == Role::Leader
-                && core.engine.next_due().is_some_and(|t| t <= now_ms())
+            let t = shared.term.lock().unwrap();
+            t.core.is_down().is_none()
+                && t.core.role() == Role::Leader
+                && t.core.engine.next_due().is_some_and(|at| at <= now_ms())
         };
         if due {
             let _ = exec(&shared, |c, now| c.tick(now)).await;
@@ -309,38 +699,44 @@ fn error_code(e: &EngineError) -> &'static str {
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
 /// Run `f` on the core, then hold its reply until the store has every
-/// record the reply may depend on (the output gate).
+/// record the reply may depend on (the output gate), in the same term.
 async fn exec<T, F>(shared: &Arc<Shared>, f: F) -> Result<T, ApiError>
 where
     F: FnOnce(&mut Core, Millis) -> Gated<T>,
 {
-    let (gated, changed) = {
-        let mut core = shared.core.lock().unwrap();
-        let before = core.applied();
-        let gated = f(&mut core, now_ms());
-        (gated, core.applied() > before)
+    let (gated, changed, mut rx, kick) = {
+        let mut t = shared.term.lock().unwrap();
+        let before = t.core.applied();
+        let gated = f(&mut t.core, now_ms());
+        let changed = t.core.applied() > before;
+        (gated, changed, t.flushed.subscribe(), t.kick.clone())
     };
     // Wake the long polls only when records were applied: a read waking
     // every poller (itself included) would spin them.
     if changed {
         shared.changed.notify_waiters();
     }
-    let mut rx = shared.flushed.subscribe();
     if rx.borrow().lsn < gated.lsn {
-        let _ = shared.kick.lock().unwrap().send(());
+        let _ = kick.send(());
         let state = rx
             .wait_for(|s| s.lsn >= gated.lsn || s.down.is_some())
             .await
             .map(|s| s.clone())
             .unwrap_or_else(|_| Flushed {
                 lsn: 0,
-                down: Some("server stopped".into()),
+                down: Some("leadership changed".into()),
             });
         if state.lsn < gated.lsn {
             return Err(ApiError(NodeError::Down(state.down.unwrap_or_default())));
         }
     }
-    gated.result.map_err(ApiError)
+    match gated.result {
+        Err(NodeError::NotLeader { leader: None }) => {
+            let leader = shared.leader_hint.lock().unwrap().clone();
+            Err(ApiError(NodeError::NotLeader { leader }))
+        }
+        r => r.map_err(ApiError),
+    }
 }
 
 fn report_down(shared: &Shared, why: &str) {
@@ -396,15 +792,30 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/effects/heartbeat", post(heartbeat_effect))
         .route("/v1/entity", post(entity))
         .route("/v1/journal", post(journal))
+        .layer(middleware::from_fn_with_state(shared.clone(), authorize))
         .with_state(shared)
 }
 
 async fn health(State(s): State<Arc<Shared>>) -> Response {
-    let core = s.core.lock().unwrap();
+    let leader = s.leader_hint.lock().unwrap().clone();
+    let t = s.term.lock().unwrap();
+    let core = &t.core;
+    let role = format!("{:?}", core.role()).to_lowercase();
     match core.is_down() {
-        Some(why) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "down": why }))).into_response(),
-        None => Json(json!({ "ok": true, "epoch": core.engine.d.epoch, "role": format!("{:?}", core.role()).to_lowercase(), "lsn": core.durable() }))
+        Some(why) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "down": why, "role": role })),
+        )
             .into_response(),
+        None => Json(json!({
+            "ok": true,
+            "epoch": core.engine.d.epoch,
+            "role": role,
+            "lsn": core.durable(),
+            "applied": core.applied(),
+            "leader": leader,
+        }))
+        .into_response(),
     }
 }
 

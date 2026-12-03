@@ -1,16 +1,53 @@
+//! One node on a data dir:
+//!
 //! `durable-server --data-dir ./data --port 7233 [--snapshot-every 64]
 //!   [--lease-ttl-ms 30000] [--max-batch 64] [--checkpoint-every 50000]`
+//!
+//! A node of a cluster on Postgres (run two or more, each with its own id):
+//!
+//! `durable-server --postgres postgres://user:pw@host/db --node-id n1
+//!   --advertise http://10.0.0.1:7233 --host 0.0.0.0 --port 7233
+//!   [--pg-prefix durable] [--lease-ms 5000]`
+//!
+//! Auth (either mode): `--auth-file tokens.txt`, lines of `<role> <token>`
+//! with role `client`, `worker` or `admin`; or the same lines, separated by
+//! `;`, in `DURABLE_AUTH_TOKENS`. Without either, every call is allowed.
 
 use durable_engine::{Config, WalConfig};
-use durable_server::{start, ServerConfig};
-use std::net::SocketAddr;
+use durable_server::durable_postgres::PgConfig;
+use durable_server::{start, start_cluster, Auth, ClusterConfig, ServerConfig};
+use std::net::{IpAddr, SocketAddr};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 fn num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
-    arg(args, name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name}: not a number: {v}")))
+    arg(args, name).map_or(default, |v| {
+        v.parse()
+            .unwrap_or_else(|_| panic!("{name}: not a number: {v}"))
+    })
+}
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("durable-server: {msg}");
+    std::process::exit(1);
+}
+
+fn auth(args: &[String]) -> Option<Auth> {
+    let text = match (
+        arg(args, "--auth-file"),
+        std::env::var("DURABLE_AUTH_TOKENS"),
+    ) {
+        (Some(path), _) => {
+            std::fs::read_to_string(&path).unwrap_or_else(|e| fail(format!("{path}: {e}")))
+        }
+        (None, Ok(v)) if !v.is_empty() => v.replace(';', "\n"),
+        _ => return None,
+    };
+    Some(Auth::parse(&text).unwrap_or_else(|e| fail(format!("auth: {e}"))))
 }
 
 #[tokio::main]
@@ -28,34 +65,56 @@ async fn main() {
         snapshot_every: num(&args, "--snapshot-every", defaults.snapshot_every),
         ..defaults
     };
-    let wal = WalConfig {
-        checkpoint_every_records: num(
-            &args,
-            "--checkpoint-every",
-            WalConfig::default().checkpoint_every_records,
-        ),
-        ..WalConfig::default()
-    };
+    let checkpoint_every = num(
+        &args,
+        "--checkpoint-every",
+        WalConfig::default().checkpoint_every_records,
+    );
     let port: u16 = num(&args, "--port", 7233);
-    let cfg = ServerConfig {
-        data_dir: arg(&args, "--data-dir").unwrap_or_else(|| "./data".into()).into(),
-        addr: SocketAddr::from(([127, 0, 0, 1], port)),
-        engine,
-        wal,
-        // Crash-only: a failed write or fsync ends the process; the next
-        // start recovers from what the disk actually kept.
-        on_down: Some(Box::new(|why| {
-            eprintln!("durable-server: node down ({why}), exiting");
-            std::process::exit(70);
-        })),
+    let host: IpAddr = arg(&args, "--host").map_or([127, 0, 0, 1].into(), |h| {
+        h.parse().unwrap_or_else(|_| fail("--host"))
+    });
+    let addr = SocketAddr::new(host, port);
+    let auth = auth(&args);
+
+    let running = if let Some(url) = arg(&args, "--postgres") {
+        let node_id = arg(&args, "--node-id")
+            .unwrap_or_else(|| fail("--node-id is required with --postgres"));
+        let mut pg = PgConfig::new(url);
+        pg.prefix = arg(&args, "--pg-prefix").unwrap_or_else(|| "durable".into());
+        pg.checkpoint_every_records = checkpoint_every;
+        let cfg = ClusterConfig {
+            pg,
+            advertise: arg(&args, "--advertise").unwrap_or_else(|| format!("http://{addr}")),
+            node_id,
+            addr,
+            engine,
+            lease_ms: num(&args, "--lease-ms", 5_000),
+            auth,
+        };
+        start_cluster(cfg).await
+    } else {
+        let cfg = ServerConfig {
+            data_dir: arg(&args, "--data-dir")
+                .unwrap_or_else(|| "./data".into())
+                .into(),
+            addr,
+            engine,
+            wal: WalConfig {
+                checkpoint_every_records: checkpoint_every,
+                ..WalConfig::default()
+            },
+            // Crash-only: a failed write or fsync ends the process; the next
+            // start recovers from what the disk actually kept.
+            on_down: Some(Box::new(|why| {
+                eprintln!("durable-server: node down ({why}), exiting");
+                std::process::exit(70);
+            })),
+            auth,
+        };
+        start(cfg).await
     };
-    let running = match start(cfg).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("durable-server: cannot start: {e}");
-            std::process::exit(1);
-        }
-    };
+    let running = running.unwrap_or_else(|e| fail(format!("cannot start: {e}")));
     tracing::info!(
         addr = %running.addr,
         recovered_records = running.recovered_records,
@@ -63,6 +122,12 @@ async fn main() {
         "durable-server listening"
     );
     println!("listening on http://{}", running.addr);
-    tokio::signal::ctrl_c().await.ok();
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    // A graceful stop releases the lease, so another node leads at once.
     running.stop().await;
 }
