@@ -43,9 +43,10 @@ for the short replay window below (section 4).
                          │ HTTP API (axum)                         │
                          │   │                                     │
                          │   ▼                                     │
-                         │ Node (imperative shell)                 │
-                         │   decide(cmd) ─▶ records ─▶ WAL.append  │
-                         │                  (fsync)  ─▶ apply      │
+                         │ Core (imperative shell)                 │
+                         │   decide+apply ─▶ queued records        │
+                         │   reply gated at an LSN ◀── flusher ──▶ Store
+                         │                     (WAL fsync or PG tx) │
                          │   ▲                                     │
                          │ Engine (functional core, deterministic) │
                          │   entities · inboxes · outbox · timers  │
@@ -67,10 +68,14 @@ server and in the deterministic simulator.
 
 ### Crates and packages
 
-- `crates/engine`: model, records, the engine (core), the WAL and the `Disk` port
-  (real files and a simulated disk with faults).
-- `crates/server`: the HTTP server and the `durable-server` binary.
-- `crates/client`: a Rust HTTP client (used by the binding and the crash tests).
+- `crates/engine`: model, records, the engine (core), the shell (`Core`,
+  `Node`), the `Store` port with the WAL (on a real or simulated `Disk`) and a
+  simulated shared database.
+- `crates/postgres`: the Postgres `Store` and `Leadership` adapter.
+- `crates/server`: the HTTP server (one node, or a cluster node on Postgres),
+  auth, and the `durable-server` binary.
+- `crates/client`: a Rust HTTP client with failover across a cluster (used by
+  the bindings and the crash tests).
 - `crates/node`: the napi-rs binding.
 - `crates/python` + `packages/python`: the PyO3 binding and the Python SDK (entities, worker, client).
 - `packages/durable-reducer`: the TypeScript SDK on top of the binding.
@@ -158,7 +163,35 @@ commit. The log before a snapshot is dropped.
 - **Size**: no hard limit like Temporal's 2 MB; `max_state_bytes` (default 64 MB)
   only guards the server.
 
-## 5. Storage: own WAL behind a `Disk` port
+## 5. Storage: a log of records behind a `Store` port
+
+Every change to the engine is a record (section 2). The `Store` port
+(`crates/engine/src/store.rs`) is an ordered log of those records at
+consecutive positions (LSNs), plus checkpoints of the engine's image:
+
+| call | contract |
+|---|---|
+| `recover()` | the last checkpoint and every record after it |
+| `append(first, records)` | all or nothing, durable on `Ok`; **`Fenced` if `first` is taken** |
+| `read_after(lsn, max)` | records for a follower, or `Reset(image)` if they were folded into a checkpoint |
+| `checkpoint(lsn, image)` | store the fold of the records up to `lsn`; drop older records |
+
+Three adapters: the file WAL below (one node; also the embedded dev server),
+Postgres (`crates/postgres`, section 5b), and a simulated shared database
+(`simstore.rs`) for the cluster simulation.
+
+**Output gate and group commit.** The shell is split in two
+(`node.rs`): a `Core` decides *and applies* a command in memory at once,
+queues its records, and returns its reply *gated* at an LSN; the reply leaves
+only when the store holds that LSN. Reads are gated too, at the last applied
+record, because they may show state that is not durable yet. One flusher
+thread appends whatever was queued while the previous append ran: one fsync,
+or one Postgres transaction, for every request that arrived meanwhile. If an
+append fails, the core is down (its memory may be ahead of the store) and is
+rebuilt from the store: nothing that a client saw is lost, and nothing it did
+not see is assumed.
+
+### The file WAL (one node)
 
 **Choice.** An append-only write-ahead log with checksummed records, group
 fsync, and periodic checkpoints, behind a small `Disk` port with two adapters:
@@ -172,8 +205,8 @@ it is out of reach. The engine is single-writer and already expresses every
 change as a record, so a log is the natural shape (FoundationDB and TigerBeetle
 made the same call for the same reason). The cost: the server holds every entity
 in memory, a checkpoint rewrites everything, and there is a single node. The
-production path is a second adapter of the same `Storage` port: SQLite for one
-node, Postgres or FoundationDB for HA.
+HA path is the Postgres adapter of the same `Store` port (section 5b), proved
+by a simulated database with the same contract (section 7).
 
 **Format.** Segment files `wal-<n>.log`; each record is
 `[len u32][crc32 u32][json bytes]`. A checkpoint is the engine's durable image,
@@ -199,6 +232,67 @@ have dropped the dirty pages (PostgreSQL's *fsyncgate*, 2018).
 | timers, update registrations and results | update waiters (clients long-poll again) |
 | journal (bounded), blocked entities, epoch | the ready queue |
 
+## 5b. A cluster on Postgres (HA)
+
+`durable-server --postgres <url> --node-id n1 --advertise http://n1:7233`
+on two or more machines. Postgres holds three tables per cluster (prefix
+`durable` by default): `log (lsn bigint primary key, record bytea)`,
+`checkpoint (lsn, image bytea)`, `leader (node, addr, expires_at)`.
+Records are JSON in `bytea`, not `jsonb`, so key order survives.
+
+**One leader, many followers.** Every node keeps the whole engine in memory
+and tails the log (`read_after`). The node that holds the lease leads:
+
+1. it takes the lease: an upsert that succeeds only if the lease is free or
+   already its own, with `expires_at` on **Postgres's clock**;
+2. it reads the log to the end, then appends its `Epoch` record right after
+   the last record it applied;
+3. it serves once that epoch is durable (every reply is gated behind it).
+
+The others answer `421 not_leader` with the leader's URL; the client (Rust,
+and through it the TypeScript and Python SDKs) takes a comma-separated list
+of URLs, follows the hint, and moves on after a `503` or a transport error.
+
+**Fencing is the LSN, not the lease.** An append writes at an explicit LSN in
+one transaction; the primary key refuses a taken LSN (`unique_violation` →
+`Fenced`, nothing written). A leader only appends right after what it
+applied, so as soon as a new leader's epoch is in the log, every append of
+the old leader fails, whatever the clocks say: a paused or partitioned old
+leader can serve stale *reads* until its lease runs out, but it can never
+write. Workers' lease tokens carry the epoch, so a token from the old leader
+is refused by the new one; a commit whose reply was lost is recognized after
+a failover too (`last_commit_token` is in the log).
+
+**Leases are for liveness only.** A leader renews every `lease/5`; it serves
+only within 2/3 of the lease from when it asked, and steps down (drops its
+core, rebuilds as a follower from Postgres) when the lease is lost or cannot
+be renewed in time. A graceful stop (SIGTERM) releases the lease, so a
+follower takes over within one step.
+
+**Crash-only, in process.** Any append or checkpoint error other than
+`Fenced` is ambiguous (a lost connection during COMMIT may have committed):
+the node does not retry, it drops its core and rebuilds from Postgres. Each
+request is bound to the *term* (one core between two rebuilds) it ran in; if
+the term ends before its reply is durable, the reply becomes a `503` and the
+client retries, idempotently, wherever the leader now is.
+
+**Checkpoints.** The leader's flusher writes the image every
+`--checkpoint-every` records; a checkpoint drops the records the *previous*
+checkpoint covered, so a follower a little behind reads records instead of
+reloading the image. A deposed node's late checkpoint never replaces a newer
+one.
+
+**Postgres's own durability.** An acknowledged commit is as durable as
+Postgres makes it: run it with `synchronous_commit = on` and, for HA of
+Postgres itself, a synchronous standby. An asynchronous Postgres failover can
+lose acknowledged commits; no protocol on top can get them back.
+
+**Auth.** Bearer tokens with roles, `client` < `worker` < `admin`
+(`--auth-file`, or `DURABLE_AUTH_TOKENS`; clients send `DURABLE_TOKEN`).
+`client`: send, update, read updates and entities. `worker`: + activations,
+commits, snapshots, effects, block. `admin`: + unblock, journal. Health is
+open. TLS is terminated in front of the servers (the clients speak https).
+
 ## 6. Guarantees
 
 1. An acknowledged `send`/`update` is never lost, even on power loss.
@@ -212,19 +306,36 @@ have dropped the dirty pages (PostgreSQL's *fsyncgate*, 2018).
 7. Rehydrated state equals the state of a worker that never stopped (checked by
    outcome hashes).
 
-Each guarantee is checked by the simulation's invariants (section 7).
+All seven hold on one node and on a cluster, across failovers. Each
+guarantee is checked by the simulations' invariants (section 7).
 
 ## 7. How it is tested
 
 - **Deterministic simulation** (`crates/engine/tests/simulation.rs`): one seeded
   RNG drives clients, workers, effect runners, the clock and the faults, against
-  the real engine and WAL on the simulated disk. Faults: crash with loss of
-  unsynced bytes and torn writes, fsync failure, lost requests and lost replies,
+  the real engine and storage. After the run it checks guarantees 1 to 7
+  against an oracle. A failing seed replays exactly. Two backends, same
+  actors and oracle:
+  - *one node*, file WAL on the simulated disk: crash with loss of unsynced
+    bytes and torn writes, fsync failure;
+  - *a cluster* of three nodes on the simulated shared database: node
+    crashes, nodes frozen past their lease (with clocks skewed about it),
+    partitions between a node and the database, database outages (a Postgres
+    failover window), failed and *ambiguous* commits, requests routed to
+    followers or to a deposed leader.
+
+  Both: lost requests and replies, replies held for a later group commit,
   duplicate deliveries, workers paused past their lease, effect timeouts and
-  errors. After the run it checks guarantees 1 to 7 against an oracle. A failing
-  seed replays exactly.
+  errors. Checked against two mutants (no LSN fence; no output gate): both
+  fail at seed 0.
 - **kill -9** (`crates/server/tests/crash.rs`): a real server process killed with
   SIGKILL in a loop under load from real HTTP clients and workers.
+- **Failover** (`crates/server/tests/failover.rs`): three real server processes
+  on a real Postgres 16 (docker) under the same load: kill -9 of the leader six
+  times, two SIGTERM handovers, a `docker restart` of Postgres; then the same
+  exactly-once checks.
+- **Postgres store** (`crates/postgres/tests/pg.rs`): key order, the fence,
+  takeover, checkpoints and followers, the lease. **Auth** (`auth.rs`).
 - **TypeScript end to end**: the SDK against the dev server, worker crash and
   restart, and type tests (`@ts-expect-error`) for the typed API.
 - **Vibebot-like example**: a bot whose state is a conversation, with LLM and
@@ -253,29 +364,60 @@ Each guarantee is checked by the simulation's invariants (section 7).
   back. More ceremony than an `await` in a Temporal workflow; in exchange the
   state is explicit and inspectable, and there is no hidden history.
 - Effects are at least once: handlers must be idempotent (they get a stable key).
-- Single node, everything in memory, checkpoints are O(total state).
+- Every node holds every entity in memory, and a checkpoint writes the
+  whole image (O(total state)): the working set must fit in one machine.
+- One leader for the whole cluster: write throughput is one node's, and a
+  failover costs up to one lease plus the catch-up.
 - An entity runs one transition at a time; throughput per entity is bounded by
   the round trip worker ↔ server (batching helps).
-- Not done in the prototype: auth, multi-node replication, sharding, a UI.
 
-## 10. Status (prototype)
+## 10. Status: production ready, and what that means here
 
-What runs: the server (binary, or embedded through the binding), the Rust
-client, the napi-rs binding, the TypeScript SDK and the Vibebot-like example,
-end to end.
+"Production ready" means: a deployment of two or more nodes on Postgres
+loses no acknowledged input and applies none twice through any single fault
+we know how to inject (process crash, kill -9, a node frozen past its lease,
+a partition from the database, a Postgres restart, ambiguous commits, lost
+replies), keeps serving after the leader dies, refuses unauthenticated
+calls, and batches writes. It does not mean: unbounded scale (section 11),
+or a Postgres that is itself highly available (that is Postgres's setup).
+
+What runs: the server (one node on a data dir, or a node of a cluster on
+Postgres; or embedded through the bindings), the Rust client with failover,
+the napi-rs binding, the TypeScript and Python SDKs and the Vibebot-like
+example, end to end.
 
 What the tests prove (`./scripts/test-all.sh`):
 
 | guarantee | test | result |
 |---|---|---|
-| 1. acked input never lost | simulation (power loss, torn writes); `wal.rs`; kill -9 | 3000 seeds, 12.5 M steps, 2298 power losses, 0 violations |
-| 2. each item consumed once | simulation oracle (no id applied twice, balances add up); kill -9 | 1.08 M commits, 36 764 retried commits answered as duplicates |
-| 3. one writer per entity | simulation (45 921 workers paused past their lease, 68 227 stale commits refused); `wal.rs` (token from before a restart) | no two commits for one version |
-| 4. effects at least once, results once | simulation (duplicate completions, timeouts, crashes mid-effect); kill -9; e2e retries/give-up | each result applied once; no effect for an uncommitted transition |
-| 5. timers once, never early | simulation; `wal.rs` (not before `fire_at`, not again after restart) | ok |
-| 6. update results stable | simulation (every observation = the durable result); e2e (same update id twice); demo | ok |
-| 7. rehydration = live state | simulation (755 902 rehydrations, 1.2 M replayed transitions, all hashes match, caches equal cold rehydration); e2e (changed reducer gets blocked) | ok |
-| fsync failure | simulation (6475 fsync failures, each a crash-only restart); `wal.rs` | nothing acked lost |
+| 1. acked input never lost | simulations; `wal.rs`; `pg.rs`; kill -9; failover | one node: 3000 seeds, 12.5 M steps, 2273 power losses + 4895 fsync crashes; cluster: 3000 seeds, 12.7 M steps, 57 545 failovers, 10 485 node crashes, 2404 database outages; 0 violations |
+| 2. each item consumed once | simulation oracles (no id applied twice, balances add up); kill -9; failover | 1.06 M commits, 401 k retried commits answered as duplicates |
+| 3. one writer per entity | simulations (62 k workers paused past their lease, 156 k stale commits refused; 10 817 deposed leaders fenced); `pg.rs` (new leader fences the old) | no two commits for one version |
+| 4. effects at least once, results once | simulations (duplicate completions, timeouts, crashes and failovers mid-effect); kill -9; failover | each result applied once; no effect for an uncommitted transition |
+| 5. timers once, never early | simulations; `wal.rs` | ok |
+| 6. update results stable | simulations (every observation = the durable result) | ok |
+| 7. rehydration = live state | simulations (1.1 M rehydrations, 1.7 M replayed transitions, all hashes match) | ok |
+| output gate / group commit | simulations hold 1.5 M replies for a later group commit; mutants without the gate or the fence fail at seed 0 | ok |
+
+**Numbers** (MacBook, Apple silicon, Postgres 16 in Docker Desktop; acked
+sends, one at a time per caller, `examples/bench.rs`):
+
+| setup | 1 caller | 64 callers | 256 callers |
+|---|---|---|---|
+| before (one fsync per request, under the lock) | 230/s, p50 4.1 ms | 252/s, p50 248 ms | |
+| one node, file WAL, group commit | 242/s, p50 4.0 ms | 8 301/s, p50 7.8 ms | |
+| 3 nodes on Postgres, group commit | 640/s, p50 1.0 ms | 19 523/s, p50 2.5 ms | 44 041/s, p50 4.7 ms |
+
+On macOS a file fsync is `F_FULLFSYNC` (≈4 ms); Postgres in Docker Desktop
+runs in a Linux VM whose fsync is far cheaper and may not reach the drive,
+so the Postgres row is an upper bound for the protocol, not a durability
+claim about that setup.
+
+Failover (3 nodes, lease 1 s, `failover.rs`): after a kill -9 of the
+leader, writes are acknowledged again after ≈1.6 s (p50 and max over 6
+kills); a SIGTERM handover takes 85–200 ms; a `docker restart` of Postgres
+≈0.9 s. Latency of acknowledged calls during the whole faulty run: p50 1 ms,
+p99 27 ms.
 
 Two bugs the simulation found while it was being written: the checkpoint
 could not serialize struct-keyed maps (every checkpoint failed and the node
@@ -286,13 +428,26 @@ Worth knowing: a worker heartbeats the effects it runs, so `timeoutMs` acts
 as a heartbeat timeout. A long LLM call on a live worker never times out;
 on a dead worker it is retried after `timeoutMs`.
 
+Bugs found on the way: long polls woke themselves on every read and spun
+(it starved the Python dev server's 2-thread runtime: the SDK tests hung);
+the simulation's first cluster runs found nothing, so two mutants were
+written to make sure it would.
+
 ## 11. What is left
 
-- **Storage adapters**: SQLite (one node) and Postgres or FoundationDB (HA)
-  behind the same port; today everything lives in memory and a checkpoint
-  rewrites it all.
-- **Group commit**: one fsync per request, under the node lock. Batching
-  concurrent requests into one fsync is the obvious throughput win.
+- **Scale past one machine**: every node holds all entities and the
+  checkpoint is one image. Next: incremental checkpoints (one row per dirty
+  entity), then entities loaded on demand, then shards (a log and a lease
+  per hash range of entities; a send across shards becomes an outbox
+  between them instead of one record).
+- **Postgres HA itself**: tested with a restart of one Postgres, not with a
+  real primary → standby failover; the guarantee needs synchronous
+  replication. Run it on a managed Postgres with a synchronous standby.
+- **Reads from followers**: followers serve nothing; stale-tolerant reads
+  (entity views, journal) could go to them.
+- **Operations**: metrics (only logs today), TLS in the server (today a
+  proxy terminates it), token rotation without a restart, per-type ACLs,
+  backups (Postgres's own), entity deletion and TTLs.
 - **Read-only queries**: reading the state goes through an update (a
   transition and a version bump). A query routed to the worker that holds the
   state, without a commit, would be cheaper.
@@ -301,7 +456,6 @@ on a dead worker it is retried after `timeoutMs`.
 - **Bounded windows**: idempotency keys (4096 per entity) and update results
   (100 000) are kept in windows; a retry older than the window is not
   recognized.
-- Entity deletion and TTLs, metrics, auth, prebuilt binaries for other
-  platforms, multi-node replication and sharding.
+- Prebuilt binaries for other platforms.
 - **Vibebot**: port a real BotState and measure state size, snapshot cost
   and rehydration time against the Temporal history today.

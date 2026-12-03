@@ -136,9 +136,10 @@ More in [examples/vibebot](examples/vibebot/src/bot.ts): a Vibebot-like bot
 
 | path | what |
 |---|---|
-| `crates/engine` | the deterministic core (`decide`, `apply`), the WAL, the disk port (real and simulated) |
-| `crates/server` | the HTTP server and the `durable-server` binary |
-| `crates/client` | the Rust client (retries, idempotency) |
+| `crates/engine` | the deterministic core (`decide`, `apply`), the shell (gated replies, group commit, roles), the `Store` port with the WAL (real and simulated disk) and a simulated shared database |
+| `crates/postgres` | the Postgres store: log, checkpoint and leader lease tables |
+| `crates/server` | the HTTP server (one node, or a node of a cluster on Postgres), auth, the `durable-server` binary, `examples/bench.rs` |
+| `crates/client` | the Rust client (retries, idempotency, failover across a cluster, bearer token) |
 | `crates/node` | the napi-rs binding: the client, the outcome hash, an embedded dev server |
 | `crates/python` + `packages/python` | the PyO3 binding and the Python SDK: entities, worker, client (sync and asyncio), embedded dev server |
 | `packages/durable-reducer` | the TypeScript SDK |
@@ -149,6 +150,12 @@ More in [examples/vibebot](examples/vibebot/src/bot.ts): a Vibebot-like bot
 ```sh
 cargo build --release -p durable-server
 ./target/release/durable-server --data-dir ./data --port 7233
+
+# Or a cluster on Postgres: run this on 2+ machines, each with its own id.
+# Clients and workers take every URL: DURABLE_URL=http://n1:7233,http://n2:7233
+./target/release/durable-server --postgres postgres://user:pw@db/durable \
+  --node-id n1 --host 0.0.0.0 --port 7233 --advertise http://n1:7233 --lease-ms 5000 \
+  --auth-file tokens.txt   # lines "client|worker|admin <token>"; clients send DURABLE_TOKEN
 
 cd packages/durable-reducer && pnpm install && npm run all   # binding + SDK + tests
 cd examples/vibebot && pnpm install && pnpm build && pnpm demo
@@ -165,6 +172,14 @@ cd examples/vibebot && pnpm install && pnpm build && pnpm demo
   more seeds, `SIM_SEED=n` to replay one.
 - `crates/engine/tests/wal.rs`: torn tails, corrupt sealed segments,
   fsync failure, checkpoints, fencing across restarts, retried commits, timers.
+- the same simulation against a cluster of three nodes on a simulated shared
+  database: failovers, node crashes, nodes frozen past their lease, partitions,
+  database outages, failed and ambiguous commits, stale leaders.
+- `crates/postgres/tests/pg.rs`: the Postgres store against a real Postgres
+  (test-all starts one in docker; `DURABLE_PG_URL` to use another).
+- `crates/server/tests/failover.rs`: three real server processes on Postgres
+  under load: kill -9 of the leader, SIGTERM handovers, a Postgres restart.
+- `crates/server/tests/auth.rs`: tokens and roles.
 - `crates/server/tests/crash.rs`: a real server process SIGKILLed in a loop
   under load.
 - `packages/durable-reducer/test`: type tests (`@ts-expect-error`) and end to
