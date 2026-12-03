@@ -2,5 +2,20 @@
 name = "durable-node"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
 
 [dependencies]
+durable-engine = { path = "../engine" }
+durable-client = { path = "../client" }
+durable-server = { path = "../server" }
+napi = { version = "3", default-features = false, features = ["napi6", "async", "tokio_rt"] }
+napi-derive = "3"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+napi-build = "2"
