@@ -102,6 +102,36 @@ def test_a_lost_owner_is_replaced_from_the_last_commit(server: DevServer, client
     run(main())
 
 
+def test_a_handed_off_entity_restarts_from_its_last_commit(server: DevServer, client: Client) -> None:
+    """``hand_off`` cancels one entity's run with nothing more committed and releases its lease:
+    the next poll takes it again at once, from its last commit, while the host's other entities
+    keep running."""
+
+    async def main() -> None:
+        host = Host(server.url, types=["counter"], run_entity=counter, renew_wait_ms=300, poll_wait_ms=200)
+        task = asyncio.create_task(host.run())
+        moved, kept = client.entity("counter", "h1"), client.entity("counter", "h2")
+        await asyncio.to_thread(moved.send, "add", {"n": 4})
+        await asyncio.to_thread(kept.send, "add", {"n": 1})
+        assert await asyncio.to_thread(moved.update, "get", None) == 4
+        assert await asyncio.to_thread(kept.update, "get", None) == 1
+        await host.hand_off("counter/h1")
+        await asyncio.to_thread(moved.send, "add", {"n": 1})
+        assert await asyncio.to_thread(moved.update, "get", None) == 5
+        moved_owners = [e["data"]["owner"] for e in (await asyncio.to_thread(moved.read_events, 0))["events"]
+                        if "owner" in e["data"]]
+        kept_owners = [e["data"]["owner"] for e in (await asyncio.to_thread(kept.read_events, 0))["events"]
+                       if "owner" in e["data"]]
+        assert moved_owners == [1, 2]
+        assert kept_owners == [1]
+        with pytest.raises(KeyError):
+            await host.hand_off("counter/unknown")
+        await host.stop()
+        task.cancel()
+
+    run(main())
+
+
 def test_a_fenced_off_owner_cannot_commit(server: DevServer, client: Client) -> None:
     async def main() -> None:
         contexts: List[HostedContext] = []

@@ -237,6 +237,7 @@ class Host:
     def __post_init__(self) -> None:
         self._client = NativeClient(self.url, self.retry_for_ms)
         self._owned: Dict[str, "asyncio.Task[None]"] = {}
+        self._works: Dict[str, "asyncio.Task[None]"] = {}
         self._running = False
         self._pool = ThreadPoolExecutor(max_workers=2 * self.max_entities + 8, thread_name_prefix=self.name)
 
@@ -285,6 +286,18 @@ class Host:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._release_on_exit = release
 
+    async def hand_off(self, key: str) -> None:
+        """Stop running one owned entity (``"type/id"``) as a crashed owner stops: its ``run`` is
+        cancelled with nothing more committed. Its lease is then released, so the next poll, of
+        this host or another, takes it over from its last commit."""
+        work = self._works.get(key)
+        if work is None:
+            raise KeyError(f"{key} is not owned by {self.name}")
+        work.cancel()
+        owner = self._owned.get(key)
+        if owner is not None:
+            await asyncio.gather(owner, return_exceptions=True)
+
     async def _own(self, act: Mapping[str, Any]) -> None:
         ty, id = act["entity"]["type"], act["entity"]["id"]
         key = f"{ty}/{id}"
@@ -297,6 +310,7 @@ class Host:
             self._log("owned", entity=key, version=ctx.version, items=len(act["items"]))
             renew = asyncio.create_task(self._renew(ctx))
             work: "asyncio.Task[None]" = asyncio.create_task(self.run_entity(ctx))
+            self._works[key] = work
             try:
                 done, _ = await asyncio.wait({work, renew}, return_when=asyncio.FIRST_COMPLETED)
                 if renew in done and not work.done():
@@ -320,6 +334,7 @@ class Host:
             self._log("own_failed", entity=key, error=repr(e))
         finally:
             self._owned.pop(key, None)
+            self._works.pop(key, None)
 
     async def _renew(self, ctx: HostedContext) -> None:
         """Renew the lease and stream new inbox items, until the lease is lost."""
