@@ -1,0 +1,16 @@
+{
+  "name": "vibebot-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p .",
+    "demo": "node dist/demo.js"
+  },
+  "dependencies": {
+    "durable-reducer": "link:../../packages/durable-reducer"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "typescript": "^5.6"
+  }
+}

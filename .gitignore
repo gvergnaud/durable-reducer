@@ -4,3 +4,4 @@ node_modules
 /packages/*/dist
 /data
 .durable-data
+/examples/*/dist

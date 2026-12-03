@@ -256,3 +256,51 @@ Each guarantee is checked by the simulation's invariants (section 7).
 - An entity runs one transition at a time; throughput per entity is bounded by
   the round trip worker ↔ server (batching helps).
 - Not done in the prototype: auth, multi-node replication, sharding, a UI.
+
+## 10. Status (prototype)
+
+What runs: the server (binary, or embedded through the binding), the Rust
+client, the napi-rs binding, the TypeScript SDK and the Vibebot-like example,
+end to end.
+
+What the tests prove (`./scripts/test-all.sh`):
+
+| guarantee | test | result |
+|---|---|---|
+| 1. acked input never lost | simulation (power loss, torn writes); `wal.rs`; kill -9 | 3000 seeds, 12.5 M steps, 2298 power losses, 0 violations |
+| 2. each item consumed once | simulation oracle (no id applied twice, balances add up); kill -9 | 1.08 M commits, 36 764 retried commits answered as duplicates |
+| 3. one writer per entity | simulation (45 921 workers paused past their lease, 68 227 stale commits refused); `wal.rs` (token from before a restart) | no two commits for one version |
+| 4. effects at least once, results once | simulation (duplicate completions, timeouts, crashes mid-effect); kill -9; e2e retries/give-up | each result applied once; no effect for an uncommitted transition |
+| 5. timers once, never early | simulation; `wal.rs` (not before `fire_at`, not again after restart) | ok |
+| 6. update results stable | simulation (every observation = the durable result); e2e (same update id twice); demo | ok |
+| 7. rehydration = live state | simulation (755 902 rehydrations, 1.2 M replayed transitions, all hashes match, caches equal cold rehydration); e2e (changed reducer gets blocked) | ok |
+| fsync failure | simulation (6475 fsync failures, each a crash-only restart); `wal.rs` | nothing acked lost |
+
+Two bugs the simulation found while it was being written: the checkpoint
+could not serialize struct-keyed maps (every checkpoint failed and the node
+crash-looped), and an oracle assumption (a final effect failure can come from
+deliveries that were all lost, which is the documented give-up path).
+
+Worth knowing: a worker heartbeats the effects it runs, so `timeoutMs` acts
+as a heartbeat timeout. A long LLM call on a live worker never times out;
+on a dead worker it is retried after `timeoutMs`.
+
+## 11. What is left
+
+- **Storage adapters**: SQLite (one node) and Postgres or FoundationDB (HA)
+  behind the same port; today everything lives in memory and a checkpoint
+  rewrites it all.
+- **Group commit**: one fsync per request, under the node lock. Batching
+  concurrent requests into one fsync is the obvious throughput win.
+- **Read-only queries**: reading the state goes through an update (a
+  transition and a version bump). A query routed to the worker that holds the
+  state, without a commit, would be cheaper.
+- **Worker liveness**: requeue the effects and leases of a worker whose
+  session died, instead of waiting for `timeoutMs` and `lease_ttl_ms`.
+- **Bounded windows**: idempotency keys (4096 per entity) and update results
+  (100 000) are kept in windows; a retry older than the window is not
+  recognized.
+- Entity deletion and TTLs, metrics, auth, prebuilt binaries for other
+  platforms, multi-node replication and sharding.
+- **Vibebot**: port a real BotState and measure state size, snapshot cost
+  and rehydration time against the Temporal history today.
