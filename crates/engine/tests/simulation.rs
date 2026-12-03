@@ -13,6 +13,7 @@
 //! `SIM_SEED=1234` replays one.
 
 use durable_engine::disk::SimDisk;
+use durable_engine::simstore::{SimDb, SimDbFaults, SimStore};
 use durable_engine::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -240,12 +241,25 @@ struct Faults {
     give_up: f64,
     /// A reply waits for a later group commit instead of flushing now.
     defer_flush: f64,
+    // Cluster only.
+    /// A request goes to a random node, not the one believed to lead.
+    misroute: f64,
+    /// The database is unreachable for a while (a Postgres failover).
+    db_outage: f64,
+    /// One node cannot reach the database for a while.
+    partition: f64,
+    /// One node freezes (GC, VM), often past its lease, then resumes.
+    node_pause: f64,
 }
 
 impl Faults {
     fn calm() -> Self {
         Faults {
             defer_flush: 0.0,
+            misroute: 0.0,
+            db_outage: 0.0,
+            partition: 0.0,
+            node_pause: 0.0,
             crash: 0.0,
             fsync_fail: 0.0,
             torn: 0.0,
@@ -295,22 +309,550 @@ struct Stats {
     truncated_bytes: u64,
     /// Replies held for a later group commit.
     deferred: u64,
+    // Cluster only.
+    failovers: u64,
+    deposed: u64,
+    outages: u64,
+    partitions: u64,
+    node_pauses: u64,
 }
+
+impl Stats {
+    fn add(&mut self, s: &Stats) {
+        self.steps += s.steps;
+        self.crashes += s.crashes;
+        self.fsync_crashes += s.fsync_crashes;
+        self.commits += s.commits;
+        self.duplicate_commits += s.duplicate_commits;
+        self.stale_commits += s.stale_commits;
+        self.rehydrations += s.rehydrations;
+        self.replayed += s.replayed;
+        self.effects_run += s.effects_run;
+        self.worker_crashes += s.worker_crashes;
+        self.pauses += s.pauses;
+        self.lost += s.lost;
+        self.truncated_bytes += s.truncated_bytes;
+        self.deferred += s.deferred;
+        self.failovers += s.failovers;
+        self.deposed += s.deposed;
+        self.outages += s.outages;
+        self.partitions += s.partitions;
+        self.node_pauses += s.node_pauses;
+    }
+}
+
+fn debug() -> bool {
+    std::env::var("SIM_DEBUG").is_ok()
+}
+
+fn chance(rng: &mut ChaCha8Rng, p: f64) -> bool {
+    p > 0.0 && rng.gen_bool(p)
+}
+
+/// The output gate, as a node runs it. A reply whose LSN is not durable yet
+/// either waits for a later group commit (it is never delivered: the caller
+/// sees a lost reply and retries, and a crash drops what is pending) or
+/// flushes now, with everything else pending.
+fn deliver<T, S: Store>(
+    core: &mut Core,
+    store: &mut S,
+    gated: Gated<T>,
+    defer: bool,
+    stats: &mut Stats,
+) -> Option<Result<T, NodeError>> {
+    if gated.lsn > core.durable() {
+        if defer {
+            stats.deferred += 1;
+            return None;
+        }
+        if flush_and_checkpoint(core, store).is_err() || gated.lsn > core.durable() {
+            return None;
+        }
+    }
+    Some(gated.result)
+}
+
+/// What runs the engine: one node on a simulated disk, or a cluster of nodes
+/// on a simulated shared database.
+trait Backend {
+    /// Run `f` on the node the caller reaches; `None` when the request or
+    /// its reply never makes it.
+    fn call<T>(
+        &mut self,
+        rng: &mut ChaCha8Rng,
+        now: Millis,
+        faults: &Faults,
+        stats: &mut Stats,
+        f: impl FnOnce(&mut Core, Millis) -> Gated<T>,
+    ) -> Option<Result<T, NodeError>>;
+    /// Background work and faults: flushes, ticks, crashes, restarts, failovers.
+    fn step(&mut self, rng: &mut ChaCha8Rng, now: Millis, faults: &Faults, stats: &mut Stats);
+    /// No more faults from now on.
+    fn calm(&mut self);
+    /// A leader is up, with nothing pending and nothing left to do.
+    fn idle(&self) -> bool;
+    /// A fresh recovery from what the storage kept, for the oracle.
+    fn recover(&mut self) -> Core;
+    fn describe(&self) -> String;
+}
+
+// ---------------------------------------------------------------------------
+// One node, file WAL on a simulated disk
+// ---------------------------------------------------------------------------
 
 type SimNode = Node<Wal<SimDisk>>;
 
-fn open_node(disk: &SimDisk, cfg: &Config, wal_cfg: &WalConfig) -> Result<SimNode, NodeError> {
-    Node::open(Wal::new(disk.clone(), wal_cfg.clone()), cfg.clone())
-}
-
-struct Sim {
-    rng: ChaCha8Rng,
-    now: Millis,
+struct WalBackend {
     disk: SimDisk,
     node: Option<SimNode>,
     restart_at: Millis,
     cfg: Config,
     wal_cfg: WalConfig,
+}
+
+impl WalBackend {
+    fn new(rng: &mut ChaCha8Rng, cfg: &Config, faults: &Faults) -> Self {
+        let disk = SimDisk::new(rng.gen());
+        let wal_cfg = WalConfig {
+            checkpoint_every_records: rng.gen_range(20..400),
+            checkpoint_every_bytes: 1 << 20,
+        };
+        let node = Some(
+            Node::open(Wal::new(disk.clone(), wal_cfg.clone()), cfg.clone()).expect("first open"),
+        );
+        disk.set_faults(faults.fsync_fail, faults.torn);
+        Self {
+            disk,
+            node,
+            restart_at: 0,
+            cfg: cfg.clone(),
+            wal_cfg,
+        }
+    }
+
+    fn crash(&mut self, rng: &mut ChaCha8Rng, now: Millis) {
+        self.node = None;
+        self.disk.crash();
+        self.restart_at = now + rng.gen_range(0..1500);
+    }
+}
+
+impl Backend for WalBackend {
+    fn call<T>(
+        &mut self,
+        rng: &mut ChaCha8Rng,
+        now: Millis,
+        faults: &Faults,
+        stats: &mut Stats,
+        f: impl FnOnce(&mut Core, Millis) -> Gated<T>,
+    ) -> Option<Result<T, NodeError>> {
+        let defer = chance(rng, faults.defer_flush);
+        let node = self.node.as_mut()?;
+        let gated = f(&mut node.core, now);
+        deliver(&mut node.core, &mut node.store, gated, defer, stats)
+    }
+
+    fn step(&mut self, rng: &mut ChaCha8Rng, now: Millis, faults: &Faults, stats: &mut Stats) {
+        if let Some(node) = &self.node {
+            if node.is_down().is_some() {
+                // A failed fsync: crash-only, recover from what the disk kept.
+                if debug() {
+                    eprintln!("node down at {now}: {:?}", node.is_down());
+                }
+                stats.fsync_crashes += 1;
+                return self.crash(rng, now);
+            }
+        }
+        if self.node.is_some() && chance(rng, faults.crash) {
+            stats.crashes += 1;
+            return self.crash(rng, now);
+        }
+        match &mut self.node {
+            Some(node) => {
+                // The flusher catches up with the replies waiting on it, then
+                // timers and effect timeouts are due.
+                let _ = node.flush();
+                let _ = node.tick(now);
+            }
+            None if now >= self.restart_at => {
+                match Node::open(
+                    Wal::new(self.disk.clone(), self.wal_cfg.clone()),
+                    self.cfg.clone(),
+                ) {
+                    Ok(node) => {
+                        stats.truncated_bytes += node.truncated_bytes;
+                        self.node = Some(node);
+                    }
+                    Err(NodeError::Down(why)) if why.contains("corrupt") => {
+                        panic!("recovery found corruption: {why}")
+                    }
+                    // An fsync failed during recovery itself: power-cycle again.
+                    Err(e) => {
+                        if debug() {
+                            eprintln!("recovery failed at {now}: {e}");
+                        }
+                        self.crash(rng, now)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn calm(&mut self) {
+        self.disk.set_faults(0.0, 0.0);
+    }
+
+    fn idle(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_some_and(|n| n.engine().is_quiescent() && !n.core.has_pending())
+    }
+
+    fn recover(&mut self) -> Core {
+        self.node = None;
+        self.disk.crash();
+        let mut wal = Wal::new(self.disk.clone(), self.wal_cfg.clone());
+        Core::recover(wal.recover().expect("final recovery"), self.cfg.clone())
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{:?}",
+            self.node.as_ref().map(|n| (
+                n.engine().d.effects.len(),
+                n.engine().d.timers.len(),
+                n.engine()
+                    .d
+                    .entities
+                    .values()
+                    .map(|e| e.inbox.len())
+                    .sum::<usize>()
+            ))
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A cluster: nodes on a simulated shared database (the Postgres stand-in)
+// ---------------------------------------------------------------------------
+
+const NODES: usize = 3;
+
+enum Seat {
+    Down {
+        restart_at: Millis,
+    },
+    Follower {
+        core: Core,
+        store: SimStore,
+    },
+    Leader {
+        core: Core,
+        store: SimStore,
+        lease_until: Millis,
+        renew_at: Millis,
+    },
+}
+
+struct ClusterNode {
+    name: String,
+    role: Seat,
+    /// A stop-the-world pause (GC, a frozen VM): the node does nothing and
+    /// answers nothing, then resumes as if no time had passed for it.
+    paused_until: Millis,
+    /// How wrong this node's clock is about its own lease (positive: it
+    /// believes it leads after its lease expired). Safety must not care.
+    skew: i64,
+}
+
+struct ClusterBackend {
+    db: SimDb,
+    nodes: Vec<ClusterNode>,
+    cfg: Config,
+    checkpoint_every: u64,
+    lease_ms: u64,
+    /// Where callers send requests (they follow the leader hint).
+    route: usize,
+}
+
+impl ClusterBackend {
+    fn new(rng: &mut ChaCha8Rng, cfg: &Config) -> Self {
+        let db = SimDb::new(rng.gen());
+        let lease_ms = rng.gen_range(300..1200);
+        let nodes = (0..NODES)
+            .map(|i| ClusterNode {
+                name: format!("n{i}"),
+                role: Seat::Down { restart_at: 0 },
+                paused_until: 0,
+                skew: rng.gen_range(-(lease_ms as i64) / 2..=lease_ms as i64),
+            })
+            .collect();
+        Self {
+            db,
+            nodes,
+            cfg: cfg.clone(),
+            checkpoint_every: rng.gen_range(10..300),
+            lease_ms,
+            route: 0,
+        }
+    }
+
+    fn down(&mut self, i: usize, rng: &mut ChaCha8Rng, now: Millis) {
+        self.nodes[i].role = Seat::Down {
+            restart_at: now + rng.gen_range(0..800),
+        };
+    }
+
+    fn step_node(&mut self, i: usize, rng: &mut ChaCha8Rng, now: Millis, stats: &mut Stats) {
+        let n = &mut self.nodes[i];
+        let name = n.name.clone();
+        let local_now = (now as i64 - n.skew).max(0) as Millis;
+        match &mut n.role {
+            Seat::Down { restart_at } => {
+                if now < *restart_at {
+                    return;
+                }
+                let mut store = self.db.handle(&name, self.checkpoint_every);
+                match store.recover() {
+                    Ok(rec) => {
+                        n.role = Seat::Follower {
+                            core: Core::recover(rec, self.cfg.clone()),
+                            store,
+                        }
+                    }
+                    Err(StoreError::Corrupt(m)) => panic!("{name}: corrupt store: {m}"),
+                    Err(_) => {
+                        n.role = Seat::Down {
+                            restart_at: now + 100,
+                        }
+                    }
+                }
+            }
+            Seat::Follower { core, store } => {
+                // Tail the log.
+                match store.read_after(core.applied(), 1 + rng.gen_range(0..40)) {
+                    Ok(Tail::Records(r)) => core.follow(&r),
+                    Ok(Tail::Reset(rec)) => *core = Core::recover(rec, self.cfg.clone()),
+                    Err(StoreError::Corrupt(m)) => panic!("{name}: corrupt store: {m}"),
+                    Err(_) => return,
+                }
+                if !chance(rng, 0.3) {
+                    return;
+                }
+                let Ok(leader) = store.acquire(&name, &name, self.lease_ms) else {
+                    return;
+                };
+                if leader.node != name {
+                    return;
+                }
+                // Catch up to the end of the log, then write the epoch there.
+                loop {
+                    match store.read_after(core.applied(), 1000) {
+                        Ok(Tail::Records(r)) if r.is_empty() => break,
+                        Ok(Tail::Records(r)) => core.follow(&r),
+                        Ok(Tail::Reset(rec)) => *core = Core::recover(rec, self.cfg.clone()),
+                        Err(_) => return,
+                    }
+                }
+                let Seat::Follower {
+                    mut core,
+                    mut store,
+                } = std::mem::replace(&mut n.role, Seat::Down { restart_at: now })
+                else {
+                    unreachable!()
+                };
+                core.lead();
+                match flush_and_checkpoint(&mut core, &mut store) {
+                    Ok(()) => {
+                        stats.failovers += 1;
+                        if debug() {
+                            eprintln!(
+                                "{now}: {name} leads at lsn {} epoch {}",
+                                core.durable(),
+                                core.engine.d.epoch
+                            );
+                        }
+                        let lease_until = local_now + self.lease_ms * 2 / 3;
+                        n.role = Seat::Leader {
+                            core,
+                            store,
+                            lease_until,
+                            renew_at: local_now + self.lease_ms / 4,
+                        };
+                    }
+                    // Fenced (another node wrote first) or ambiguous: crash-only.
+                    Err(_) => {
+                        n.role = Seat::Down {
+                            restart_at: now + rng.gen_range(0..300),
+                        }
+                    }
+                }
+            }
+            Seat::Leader {
+                core,
+                store,
+                lease_until,
+                renew_at,
+            } => {
+                if core.is_down().is_some() {
+                    if core.is_down().is_some_and(|w| w.contains("deposed")) {
+                        stats.deposed += 1;
+                    }
+                    return self.down(i, rng, now);
+                }
+                if local_now >= *renew_at {
+                    match store.acquire(&name, &name, self.lease_ms) {
+                        Ok(l) if l.node == name => {
+                            *lease_until = local_now + self.lease_ms * 2 / 3;
+                            *renew_at = local_now + self.lease_ms / 4;
+                        }
+                        Ok(_) => return self.down(i, rng, now), // someone else leads: step down
+                        Err(_) => *renew_at = local_now + 20,
+                    }
+                }
+                if local_now >= *lease_until {
+                    // Our lease may be gone: stop serving, rejoin as a follower.
+                    return self.down(i, rng, now);
+                }
+                let _ = flush_and_checkpoint(core, store);
+                let gated = core.tick(now);
+                if gated.lsn > core.durable() {
+                    let _ = flush_and_checkpoint(core, store);
+                }
+            }
+        }
+    }
+}
+
+impl Backend for ClusterBackend {
+    fn call<T>(
+        &mut self,
+        rng: &mut ChaCha8Rng,
+        now: Millis,
+        faults: &Faults,
+        stats: &mut Stats,
+        f: impl FnOnce(&mut Core, Millis) -> Gated<T>,
+    ) -> Option<Result<T, NodeError>> {
+        // Callers mostly go where they last found the leader, sometimes to a
+        // stale or random node (an old DNS answer, a load balancer).
+        let target = if chance(rng, faults.misroute) {
+            rng.gen_range(0..NODES)
+        } else {
+            self.route
+        };
+        let defer = chance(rng, faults.defer_flush);
+        let n = &mut self.nodes[target];
+        if now < n.paused_until {
+            return None;
+        }
+        let (core, store) = match &mut n.role {
+            Seat::Down { .. } => {
+                self.route = rng.gen_range(0..NODES);
+                return None;
+            }
+            Seat::Follower { core, store } | Seat::Leader { core, store, .. } => (core, store),
+        };
+        let gated = f(core, now);
+        let reply = deliver(core, store, gated, defer, stats);
+        if let Some(Err(NodeError::NotLeader { .. })) | None = &reply {
+            // The leader hint (or a retry elsewhere).
+            self.route = match self
+                .db
+                .leader()
+                .and_then(|l| self.nodes.iter().position(|n| n.name == l))
+            {
+                Some(i) => i,
+                None => rng.gen_range(0..NODES),
+            };
+        }
+        if let Some(Err(NodeError::Down(_))) = &reply {
+            self.route = rng.gen_range(0..NODES);
+        }
+        reply
+    }
+
+    fn step(&mut self, rng: &mut ChaCha8Rng, now: Millis, faults: &Faults, stats: &mut Stats) {
+        self.db.set_now(now);
+        if chance(rng, faults.db_outage) {
+            stats.outages += 1;
+            self.db.outage(now + rng.gen_range(100..1500));
+        }
+        let i = rng.gen_range(0..NODES);
+        if chance(rng, faults.partition) {
+            stats.partitions += 1;
+            self.db.cut(
+                &self.nodes[i].name.clone(),
+                now + rng.gen_range(100..2 * self.lease_ms),
+            );
+        }
+        if chance(rng, faults.node_pause) {
+            stats.node_pauses += 1;
+            // Often past the lease: another node takes over meanwhile.
+            self.nodes[i].paused_until = now + rng.gen_range(self.lease_ms / 2..3 * self.lease_ms);
+        }
+        if chance(rng, faults.crash) && !matches!(self.nodes[i].role, Seat::Down { .. }) {
+            stats.crashes += 1;
+            return self.down(i, rng, now);
+        }
+        if now < self.nodes[i].paused_until {
+            return;
+        }
+        self.step_node(i, rng, now, stats);
+    }
+
+    fn calm(&mut self) {
+        self.db.heal();
+        self.db.set_faults(SimDbFaults::default());
+        for n in &mut self.nodes {
+            n.paused_until = 0;
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.nodes.iter().any(|n| match &n.role {
+            Seat::Leader { core, .. } => {
+                core.is_down().is_none() && !core.has_pending() && core.engine.is_quiescent()
+            }
+            _ => false,
+        })
+    }
+
+    fn recover(&mut self) -> Core {
+        self.db.heal();
+        let mut store = self.db.handle("oracle", u64::MAX);
+        Core::recover(store.recover().expect("final recovery"), self.cfg.clone())
+    }
+
+    fn describe(&self) -> String {
+        let roles: Vec<String> = self
+            .nodes
+            .iter()
+            .map(|n| match &n.role {
+                Seat::Down { .. } => format!("{}:down", n.name),
+                Seat::Follower { core, .. } => format!("{}:follower@{}", n.name, core.applied()),
+                Seat::Leader { core, .. } => format!(
+                    "{}:leader@{} quiescent={}",
+                    n.name,
+                    core.applied(),
+                    core.engine.is_quiescent()
+                ),
+            })
+            .collect();
+        format!(
+            "{roles:?} db leader {:?} last lsn {} stats {:?}",
+            self.db.leader(),
+            self.db.last_lsn(),
+            self.db.stats()
+        )
+    }
+}
+
+struct Sim<B: Backend> {
+    rng: ChaCha8Rng,
+    now: Millis,
+    backend: B,
+    cfg: Config,
     faults: Faults,
     clients: Vec<Client>,
     workers: Vec<Worker>,
@@ -328,47 +870,81 @@ enum Net<T> {
     Lost,
 }
 
-impl Sim {
-    fn new(seed: u64) -> Self {
+fn faulty() -> Faults {
+    Faults {
+        crash: 0.002,
+        fsync_fail: 0.002,
+        torn: 0.5,
+        lost_request: 0.04,
+        lost_reply: 0.04,
+        pause: 0.04,
+        worker_crash: 0.003,
+        effect_error: 0.2,
+        effect_slow: 0.1,
+        duplicate_completion: 0.1,
+        give_up: 0.05,
+        defer_flush: 0.3,
+        misroute: 0.0,
+        db_outage: 0.0,
+        partition: 0.0,
+        node_pause: 0.0,
+    }
+}
+
+fn sim_config(rng: &mut ChaCha8Rng) -> Config {
+    Config {
+        lease_ttl_ms: 500,
+        max_batch: rng.gen_range(1..=8),
+        snapshot_every: rng.gen_range(1..=8),
+        snapshot_max_log_bytes: 1 << 20,
+        journal_cap: 32,
+        dedup_cap: 100_000,
+        ..Config::default()
+    }
+}
+
+impl Sim<WalBackend> {
+    fn single(seed: u64) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let disk = SimDisk::new(rng.gen());
+        let faults = faulty();
+        let cfg = sim_config(&mut rng);
+        let backend = WalBackend::new(&mut rng, &cfg, &faults);
+        Sim::with(rng, backend, cfg, faults)
+    }
+}
+
+impl Sim<ClusterBackend> {
+    fn cluster(seed: u64) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let faults = Faults {
-            crash: 0.002,
-            fsync_fail: 0.002,
-            torn: 0.5,
-            lost_request: 0.04,
-            lost_reply: 0.04,
-            pause: 0.04,
-            worker_crash: 0.003,
-            effect_error: 0.2,
-            effect_slow: 0.1,
-            duplicate_completion: 0.1,
-            give_up: 0.05,
-            defer_flush: 0.3,
+            // Node crashes are process crashes; the database keeps what it
+            // committed. No disk faults: Postgres owns the disk.
+            crash: 0.01,
+            fsync_fail: 0.0,
+            torn: 0.0,
+            misroute: 0.1,
+            db_outage: 0.002,
+            partition: 0.01,
+            node_pause: 0.01,
+            ..faulty()
         };
-        let cfg = Config {
-            lease_ttl_ms: 500,
-            max_batch: rng.gen_range(1..=8),
-            snapshot_every: rng.gen_range(1..=8),
-            snapshot_max_log_bytes: 1 << 20,
-            journal_cap: 32,
-            dedup_cap: 100_000,
-            ..Config::default()
-        };
-        let wal_cfg = WalConfig {
-            checkpoint_every_records: rng.gen_range(20..400),
-            checkpoint_every_bytes: 1 << 20,
-        };
-        let node = Some(open_node(&disk, &cfg, &wal_cfg).expect("first open"));
-        disk.set_faults(faults.fsync_fail, faults.torn);
+        let cfg = sim_config(&mut rng);
+        let backend = ClusterBackend::new(&mut rng, &cfg);
+        backend.db.set_faults(SimDbFaults {
+            append_fail: 0.01,
+            append_ambiguous: 0.01,
+        });
+        Sim::with(rng, backend, cfg, faults)
+    }
+}
+
+impl<B: Backend> Sim<B> {
+    fn with(rng: ChaCha8Rng, backend: B, cfg: Config, faults: Faults) -> Self {
         Sim {
             rng,
             now: 1_000,
-            disk,
-            node,
-            restart_at: 0,
+            backend,
             cfg,
-            wal_cfg,
             faults,
             clients: (0..4)
                 .map(|_| Client {
@@ -414,84 +990,21 @@ impl Sim {
             self.stats.lost += 1;
             return Net::Lost;
         }
-        let now = self.now;
-        let defer = self.chance(self.faults.defer_flush);
-        let Some(node) = self.node.as_mut() else {
+        let Some(result) =
+            self.backend
+                .call(&mut self.rng, self.now, &self.faults, &mut self.stats, f)
+        else {
             return Net::Lost;
         };
-        let gated = f(&mut node.core, now);
-        if gated.lsn > node.core.durable() {
-            if defer {
-                self.stats.deferred += 1;
-                return Net::Lost;
-            }
-            if node.flush().is_err() || gated.lsn > node.core.durable() {
-                return Net::Lost;
-            }
-        }
         if self.chance(self.faults.lost_reply) {
             self.stats.lost += 1;
             return Net::Lost;
         }
-        match gated.result {
+        match result {
             Ok(v) => Net::Ok(v),
             Err(NodeError::Rejected(e)) => Net::Rejected(e),
             Err(NodeError::Down(_) | NodeError::NotLeader { .. }) => Net::Lost,
         }
-    }
-
-    // --- the node -----------------------------------------------------
-
-    fn step_node(&mut self) {
-        if let Some(node) = &self.node {
-            if node.is_down().is_some() {
-                // A failed fsync: crash-only, recover from what the disk kept.
-                if std::env::var("SIM_DEBUG").is_ok() {
-                    eprintln!("node down at {}: {:?}", self.now, node.is_down());
-                }
-                self.stats.fsync_crashes += 1;
-                self.crash_node();
-                return;
-            }
-        }
-        if self.node.is_some() && self.chance(self.faults.crash) {
-            self.stats.crashes += 1;
-            self.crash_node();
-            return;
-        }
-        match &mut self.node {
-            Some(node) => {
-                // The flusher catches up with the replies waiting on it, then
-                // timers and effect timeouts are due.
-                let _ = node.flush();
-                let _ = node.tick(self.now);
-            }
-            None if self.now >= self.restart_at => {
-                match open_node(&self.disk, &self.cfg, &self.wal_cfg) {
-                    Ok(node) => {
-                        self.stats.truncated_bytes += node.truncated_bytes;
-                        self.node = Some(node);
-                    }
-                    Err(NodeError::Down(why)) if why.contains("corrupt") => {
-                        panic!("recovery found corruption: {why}")
-                    }
-                    // An fsync failed during recovery itself: power-cycle again.
-                    Err(e) => {
-                        if std::env::var("SIM_DEBUG").is_ok() {
-                            eprintln!("recovery failed at {}: {e}", self.now);
-                        }
-                        self.crash_node()
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-
-    fn crash_node(&mut self) {
-        self.node = None;
-        self.disk.crash();
-        self.restart_at = self.now + self.rng.gen_range(0..1500);
     }
 
     // --- clients ------------------------------------------------------
@@ -829,7 +1342,9 @@ impl Sim {
         let actors = 1 + self.clients.len() + self.workers.len() + self.runners.len();
         let mut pick = self.rng.gen_range(0..actors);
         if pick == 0 {
-            return self.step_node();
+            return self
+                .backend
+                .step(&mut self.rng, self.now, &self.faults, &mut self.stats);
         }
         pick -= 1;
         if pick < self.clients.len() {
@@ -844,9 +1359,7 @@ impl Sim {
     }
 
     fn idle(&self) -> bool {
-        self.node
-            .as_ref()
-            .is_some_and(|n| n.engine().is_quiescent() && !n.core.has_pending())
+        self.backend.idle()
             && self.clients.iter().all(|c| c.op.is_none())
             && self.workers.iter().all(|w| w.pending.is_none())
             && self.runners.iter().all(|r| r.task.is_none())
@@ -859,7 +1372,7 @@ impl Sim {
         // Calm phase: no more faults (except benign effect errors), no new
         // ops; everything in flight must drain.
         self.faults = Faults::calm();
-        self.disk.set_faults(0.0, 0.0);
+        self.backend.calm();
         self.new_ops = false;
         for _ in 0..200_000 {
             if self.idle() {
@@ -867,19 +1380,26 @@ impl Sim {
             }
             self.step();
         }
-        panic!("the system did not drain: node={:?} now={} restart_at={} clients={} workers={} runners={}", self.node.as_ref().map(|n| (n.engine().is_quiescent(), n.engine().d.effects.len(), n.engine().d.timers.len(), n.engine().d.entities.values().map(|e| e.inbox.len()).sum::<usize>())), self.now, self.restart_at, self.clients.iter().filter(|c| c.op.is_some()).count(), self.workers.iter().filter(|w| w.pending.is_some()).count(), self.runners.iter().filter(|r| r.task.is_some()).count());
+        panic!(
+            "the system did not drain: backend={} now={} clients={} workers={} runners={}",
+            self.backend.describe(),
+            self.now,
+            self.clients.iter().filter(|c| c.op.is_some()).count(),
+            self.workers.iter().filter(|w| w.pending.is_some()).count(),
+            self.runners.iter().filter(|r| r.task.is_some()).count()
+        );
     }
 
     // --- the oracle ---------------------------------------------------------
 
     fn check(&mut self) {
-        // Restart once more from disk, so the checks read recovered state.
-        self.crash_node();
-        let mut node = open_node(&self.disk, &self.cfg, &self.wal_cfg).expect("final recovery");
+        // Recover once more from storage, so the checks read what it kept.
+        let node = self.backend.recover();
+        let node = &node.engine;
         let mut states = BTreeMap::new();
         for i in 0..ENTITIES {
             let k = key(i);
-            let r = node.rehydrate(&k).unwrap();
+            let r = node.rehydrate(&k);
             let st = rehydrate(&r);
             // Guarantee 7: a worker that kept its state in memory agrees with
             // a cold rehydration from snapshot + log.
@@ -894,14 +1414,13 @@ impl Sim {
                     }
                 }
             }
-            let view = node.entity_view(&k).unwrap();
-            if let Some(v) = view {
+            if let Some(v) = node.entity_view(&k) {
                 assert!(v.inbox.is_empty(), "{k} inbox drained");
             }
             states.insert(k, st);
         }
-        assert!(node.engine().d.effects.is_empty(), "outbox drained");
-        assert!(node.engine().d.timers.is_empty(), "timers drained");
+        assert!(node.d.effects.is_empty(), "outbox drained");
+        assert!(node.d.timers.is_empty(), "timers drained");
 
         // Guarantee 2: no item applied twice, ever (acked or not).
         let mut applied: BTreeMap<String, EntityKey> = BTreeMap::new();
@@ -990,8 +1509,7 @@ impl Sim {
         // crashes, is the result its transition recorded durably; and when a
         // worker knows it committed that transition, it is the one it computed.
         for (id, seen) in &self.oracle.observed {
-            let Some(UpdateReply::Done { outcome: truth, .. }) = node.engine().update_status(id)
-            else {
+            let Some(UpdateReply::Done { outcome: truth, .. }) = node.update_status(id) else {
                 panic!("update {id} was observed done but is not done after recovery");
             };
             if let Some(computed) = self.oracle.committed_results.get(id) {
@@ -1012,10 +1530,7 @@ impl Sim {
         {
             if !id.contains('>') {
                 assert!(
-                    matches!(
-                        node.engine().update_status(id),
-                        Some(UpdateReply::Done { .. })
-                    ),
+                    matches!(node.update_status(id), Some(UpdateReply::Done { .. })),
                     "acknowledged update {id} is answered"
                 );
             }
@@ -1028,24 +1543,31 @@ impl Sim {
     }
 }
 
-fn run_seed(seed: u64, steps: u64) -> Stats {
-    let mut sim = Sim::new(seed);
+fn run_sim<B: Backend>(mut sim: Sim<B>, steps: u64) -> Stats {
     sim.run(steps);
     sim.check();
-    let disk = sim.disk.stats();
-    sim.stats.fsync_crashes = sim
-        .stats
-        .fsync_crashes
-        .max(disk.fsync_failures.min(sim.stats.fsync_crashes));
     sim.stats
+}
+
+fn run_seed(seed: u64, steps: u64) -> Stats {
+    run_sim(Sim::single(seed), steps)
+}
+
+fn run_cluster_seed(seed: u64, steps: u64) -> Stats {
+    let sim = Sim::cluster(seed);
+    let db = sim.backend.db.clone();
+    let stats = run_sim(sim, steps);
+    if debug() {
+        eprintln!("db: {:?}", db.stats());
+    }
+    stats
 }
 
 fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
-#[test]
-fn simulation() {
+fn run_seeds(run: impl Fn(u64, u64) -> Stats + std::panic::RefUnwindSafe) {
     let steps = env("SIM_STEPS").unwrap_or(4_000);
     let seeds: Vec<u64> = match env("SIM_SEED") {
         Some(seed) => vec![seed],
@@ -1053,30 +1575,29 @@ fn simulation() {
     };
     let mut total = Stats::default();
     for &seed in &seeds {
-        let result = std::panic::catch_unwind(|| run_seed(seed, steps));
-        let stats = match result {
-            Ok(s) => s,
+        match std::panic::catch_unwind(|| run(seed, steps)) {
+            Ok(s) => total.add(&s),
             Err(e) => {
                 eprintln!("\nseed {seed} failed; replay with SIM_SEED={seed}");
                 std::panic::resume_unwind(e);
             }
-        };
-        total.steps += stats.steps;
-        total.crashes += stats.crashes;
-        total.fsync_crashes += stats.fsync_crashes;
-        total.commits += stats.commits;
-        total.duplicate_commits += stats.duplicate_commits;
-        total.stale_commits += stats.stale_commits;
-        total.rehydrations += stats.rehydrations;
-        total.replayed += stats.replayed;
-        total.effects_run += stats.effects_run;
-        total.worker_crashes += stats.worker_crashes;
-        total.pauses += stats.pauses;
-        total.lost += stats.lost;
-        total.truncated_bytes += stats.truncated_bytes;
-        total.deferred += stats.deferred;
+        }
     }
     eprintln!("{} seeds: {total:#?}", seeds.len());
+}
+
+/// Three nodes on a simulated shared database: failovers, node crashes and
+/// pauses past the lease, partitions from the database, database outages,
+/// failed and ambiguous commits, requests to stale leaders.
+#[test]
+fn cluster_simulation() {
+    run_seeds(run_cluster_seed);
+}
+
+/// One node, file WAL, simulated disk: power loss, torn writes, fsync failures.
+#[test]
+fn simulation() {
+    run_seeds(run_seed);
 }
 
 #[test]
@@ -1087,5 +1608,12 @@ fn same_seed_same_run() {
         format!("{a:?}"),
         format!("{b:?}"),
         "the simulation is deterministic"
+    );
+    let a = run_cluster_seed(7, 1_500);
+    let b = run_cluster_seed(7, 1_500);
+    assert_eq!(
+        format!("{a:?}"),
+        format!("{b:?}"),
+        "the cluster simulation is deterministic"
     );
 }
