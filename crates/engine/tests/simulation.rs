@@ -1211,6 +1211,7 @@ impl<B: Backend> Sim<B> {
                 schema: 1,
                 state: serde_json::to_value(&next).unwrap(),
             }),
+            hosted: false,
         };
         let at = if self.chance(self.faults.pause) {
             self.stats.pauses += 1;

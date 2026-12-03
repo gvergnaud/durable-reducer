@@ -150,6 +150,49 @@ pub struct Outcome {
     /// Items whose handler threw: consumed, state unchanged by them.
     #[serde(default)]
     pub rejected: Vec<Rejection>,
+    /// Hosted entities: events appended to the entity's event log, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Json>,
+    /// Hosted entities: `true` while the owner has work in flight, so that a
+    /// lost owner is replaced even with an empty inbox. `None`: unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// The entity's last transition: it takes no input after this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<EndSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndStatus {
+    Completed,
+    Failed,
+    /// Ended from outside (`terminate`), not by its own transition.
+    Terminated,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndSpec {
+    pub status: EndStatus,
+    #[serde(default)]
+    pub output: Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ended {
+    pub status: EndStatus,
+    #[serde(default)]
+    pub output: Json,
+    pub at: Millis,
+    pub version: u64,
+}
+
+/// One event of an entity's durable event log.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub seq: u64,
+    pub at: Millis,
+    pub data: Json,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,6 +236,22 @@ pub struct Entity {
     pub dedup_order: VecDeque<String>,
     pub blocked: Option<String>,
     pub journal: VecDeque<JournalEntry>,
+    /// Hosted entities: re-activate it when its lease expires, inbox or not.
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+    /// The retained tail of the event log (bounded: consumers trim it, and
+    /// `event_retention` caps it).
+    #[serde(default)]
+    pub events: VecDeque<StoredEvent>,
+    /// The seq the next event gets; events before `events[0].seq` are gone.
+    #[serde(default = "first_seq")]
+    pub next_event_seq: u64,
+}
+
+fn first_seq() -> u64 {
+    1
 }
 
 impl Entity {
@@ -210,6 +269,10 @@ impl Entity {
             dedup_order: VecDeque::new(),
             blocked: None,
             journal: VecDeque::new(),
+            active: false,
+            ended: None,
+            events: VecDeque::new(),
+            next_event_seq: 1,
         }
     }
 }
@@ -328,7 +391,15 @@ pub enum Record {
         outcome_hash: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<Snapshot>,
+        /// An owner commit of a hosted entity: the owner keeps its lease, and
+        /// the commit may consume no item.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hosted: bool,
     },
+    /// Ended from outside: pending updates fail, the owner loses its lease.
+    Terminated { entity: EntityKey, at: Millis, reason: String },
+    /// A consumer read the events through `upto`: they may be dropped.
+    EventsTrimmed { entity: EntityKey, upto: u64 },
     Snapshotted { entity: EntityKey, at: Millis, snapshot: Snapshot },
     EffectCompleted { effect_id: String, at: Millis, output: Json },
     /// `next_ready_at: None` means the effect gave up.
@@ -356,6 +427,10 @@ pub struct Activation {
     pub through_seq: u64,
     pub snapshot_required: bool,
     pub lease_expires_at: Millis,
+    /// A hosted lease: the owner keeps it across commits (renewing it with
+    /// `poll_inbox`) until it releases it or stops renewing.
+    #[serde(default)]
+    pub hosted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -369,6 +444,57 @@ pub struct CommitRequest {
     /// The state after the transition, sent when a snapshot is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<StateBlob>,
+    /// An owner commit of a hosted entity (see `Activation::hosted`).
+    #[serde(default)]
+    pub hosted: bool,
+}
+
+/// The owner of a hosted entity asks for the items after `after_seq`; the
+/// call also renews its lease.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InboxPoll {
+    pub entity: EntityKey,
+    pub token: u64,
+    pub after_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InboxBatch {
+    pub items: Vec<Item>,
+    pub lease_expires_at: Millis,
+}
+
+/// One event read from an entity's log. `cursor` orders durable and
+/// ephemeral events together: a durable event's cursor is `seq << 20`, an
+/// ephemeral one sits between the durable event before it and the next.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventRead {
+    pub cursor: u64,
+    pub durable: bool,
+    pub at: Millis,
+    pub data: Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventsPage {
+    pub events: Vec<EventRead>,
+    /// The cursor to read after next time.
+    pub next: u64,
+    /// Durable events before this cursor were trimmed and cannot be read.
+    pub first_available: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntityStatus {
+    pub entity: EntityKey,
+    pub version: u64,
+    pub active: bool,
+    pub leased: bool,
+    pub inbox_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

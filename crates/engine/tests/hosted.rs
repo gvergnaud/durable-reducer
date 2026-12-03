@@ -1,0 +1,254 @@
+//! Hosted entities, on the functional core alone: an owner keeps its lease,
+//! commits by itself (no item consumed), answers updates when it decides,
+//! appends to the entity's event log, and ends the entity. Each case is
+//! pinned by name; recovery is the same `apply` over the records.
+
+use durable_engine::*;
+use serde_json::json;
+
+struct Core {
+    engine: Engine,
+    records: Vec<Record>,
+}
+
+impl Core {
+    fn new() -> Self {
+        Self { engine: Engine::new(Durable::default(), Config::default()), records: vec![] }
+    }
+
+    fn run<R>(&mut self, plan: Result<engine::Plan<R>, EngineError>) -> Result<R, EngineError> {
+        let plan = plan?;
+        for r in &plan.records {
+            self.engine.apply(r);
+        }
+        self.records.extend(plan.records);
+        Ok(plan.reply)
+    }
+
+    /// A restart: the durable state is the fold of the records, and the
+    /// volatile parts (leases, ephemeral events) are gone.
+    fn restart(&self) -> Core {
+        let mut engine = Engine::new(Durable::default(), Config::default());
+        for r in &self.records {
+            engine.apply(r);
+        }
+        Core { engine, records: self.records.clone() }
+    }
+}
+
+fn session() -> EntityKey {
+    EntityKey::new("session", "s1")
+}
+
+fn act(ty: &str) -> Action {
+    Action { ty: ty.into(), payload: json!({}) }
+}
+
+fn commit(act: &Activation, base: u64, through: u64, outcome: Outcome, state: Option<serde_json::Value>) -> CommitRequest {
+    CommitRequest {
+        entity: act.entity.clone(),
+        token: act.token,
+        base_version: base,
+        through_seq: through,
+        outcome,
+        outcome_hash: String::new(),
+        state: state.map(|state| StateBlob { schema: 1, state }),
+        hosted: true,
+    }
+}
+
+fn start_core() -> (Core, Activation) {
+    let mut core = Core::new();
+    let plan = core.engine.decide_send(0, &session(), act("start"), Some("start".into()));
+    core.run(plan).unwrap();
+    let a = core.engine.poll_hosted_activation(0, "w1", &["session".into()]).expect("activation");
+    (core, a)
+}
+
+#[test]
+fn owner_commits_without_items_and_keeps_its_lease() {
+    let (mut core, a) = start_core();
+    assert!(a.hosted);
+    assert_eq!(a.items.len(), 1);
+    // Consume the start item, then two commits of the owner's own progress.
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome { active: Some(true), ..Default::default() }, Some(json!({"n": 1}))));
+    assert_eq!(core.run(plan).unwrap().version, 1);
+    for v in 1..3 {
+        let plan = core.engine.decide_commit(2, commit(&a, v, a.through_seq, Outcome::default(), Some(json!({"n": v + 1}))));
+        assert_eq!(core.run(plan).unwrap().version, v + 1);
+    }
+    assert!(core.engine.lease(&session()).is_some(), "the owner keeps its lease");
+    let status = core.engine.status(&session()).unwrap();
+    assert_eq!((status.version, status.inbox_len, status.active), (3, 0, true));
+}
+
+#[test]
+fn new_items_reach_the_owner_and_updates_are_answered_later() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({}))));
+    core.run(plan).unwrap();
+    let plan = core.engine.decide_update(2, &session(), act("send_message"), "u1".into());
+    core.run(plan).unwrap();
+    let batch = core
+        .engine
+        .poll_inbox(3, &InboxPoll { entity: session(), token: a.token, after_seq: a.through_seq })
+        .unwrap();
+    assert_eq!(batch.items.len(), 1);
+    let seq = batch.items[0].seq;
+    // Consumed now, answered in a later commit.
+    let plan = core.engine.decide_commit(4, commit(&a, 1, seq, Outcome::default(), None));
+    core.run(plan).unwrap();
+    assert!(matches!(core.engine.update_status("u1"), Some(UpdateReply::Pending { .. })));
+    let answer = Outcome {
+        update_results: vec![UpdateResult { update_id: "u1".into(), outcome: UpdateOutcome::Ok { result: json!("accepted") } }],
+        ..Default::default()
+    };
+    let plan = core.engine.decide_commit(5, commit(&a, 2, seq, answer.clone(), None));
+    core.run(plan).unwrap();
+    assert!(matches!(core.engine.update_status("u1"), Some(UpdateReply::Done { .. })));
+    // An update answered twice is refused.
+    let plan = core.engine.decide_commit(6, commit(&a, 3, seq, answer, None));
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))));
+}
+
+#[test]
+fn an_owner_cannot_consume_or_answer_what_it_was_not_given() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_update(1, &session(), act("send_message"), "u1".into());
+    core.run(plan).unwrap();
+    // Not polled yet: seq 2 was never delivered.
+    let plan = core.engine.decide_commit(2, commit(&a, 0, 2, Outcome::default(), None));
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))));
+    let answer = Outcome {
+        update_results: vec![UpdateResult { update_id: "u1".into(), outcome: UpdateOutcome::Ok { result: json!(1) } }],
+        ..Default::default()
+    };
+    let plan = core.engine.decide_commit(2, commit(&a, 0, a.through_seq, answer, None));
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))));
+}
+
+#[test]
+fn a_lost_active_owner_is_replaced_even_with_an_empty_inbox() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome { active: Some(true), ..Default::default() }, Some(json!({"turn": "running"}))));
+    core.run(plan).unwrap();
+    // The owner stops renewing: past the lease, another worker gets it.
+    let later = 1 + Config::default().lease_ttl_ms + 1;
+    let b = core.engine.poll_hosted_activation(later, "w2", &["session".into()]).expect("re-activation");
+    assert!(b.items.is_empty());
+    assert_ne!(a.token, b.token);
+    // The old owner is fenced off.
+    let plan = core.engine.decide_commit(later, commit(&a, 1, a.through_seq, Outcome::default(), None));
+    assert!(matches!(core.run(plan), Err(EngineError::StaleLease)));
+    // A classic poller never gets an entity with nothing to do.
+    let (mut core2, _) = start_core();
+    let plan = core2.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome { active: Some(true), ..Default::default() }, None));
+    core2.run(plan).unwrap();
+    assert!(core2.engine.poll_activation(later, "w3", &[]).is_none());
+}
+
+#[test]
+fn an_idle_owner_that_releases_is_woken_by_its_inbox_only() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome { active: Some(false), ..Default::default() }, Some(json!({}))));
+    core.run(plan).unwrap();
+    assert!(core.engine.release(&session(), a.token));
+    assert!(core.engine.poll_hosted_activation(2, "w2", &[]).is_none());
+    let plan = core.engine.decide_send(3, &session(), act("message"), None);
+    core.run(plan).unwrap();
+    let b = core.engine.poll_hosted_activation(4, "w2", &[]).expect("woken by its inbox");
+    assert_eq!(b.items.len(), 1);
+}
+
+#[test]
+fn events_are_stored_in_order_and_ephemeral_ones_interleave() {
+    let (mut core, a) = start_core();
+    let out = |evs: Vec<serde_json::Value>| Outcome { events: evs, ..Default::default() };
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, out(vec![json!("e1"), json!("e2")]), Some(json!({}))));
+    core.run(plan).unwrap();
+    let c1 = core.engine.publish_ephemeral(2, &session(), a.token, json!("delta1")).unwrap();
+    let c2 = core.engine.publish_ephemeral(2, &session(), a.token, json!("delta2")).unwrap();
+    assert!(c1 < c2);
+    let all = core.engine.read_events(&session(), 0, true, 100).unwrap();
+    let data: Vec<_> = all.events.iter().map(|e| e.data.clone()).collect();
+    assert_eq!(data, vec![json!("e1"), json!("e2"), json!("delta1"), json!("delta2")]);
+    let stored = core.engine.read_events(&session(), 0, false, 100).unwrap();
+    assert_eq!(stored.events.len(), 2);
+    // A durable event after the deltas supersedes them.
+    let plan = core.engine.decide_commit(3, commit(&a, 1, a.through_seq, out(vec![json!("e3")]), None));
+    core.run(plan).unwrap();
+    let tail = core.engine.read_events(&session(), stored.next, true, 100).unwrap();
+    let data: Vec<_> = tail.events.iter().map(|e| e.data.clone()).collect();
+    assert_eq!(data, vec![json!("e3")]);
+    // After a restart the durable ones are still there, the ephemeral ones not.
+    let core = core.restart();
+    let all = core.engine.read_events(&session(), 0, true, 100).unwrap();
+    let data: Vec<_> = all.events.iter().map(|e| e.data.clone()).collect();
+    assert_eq!(data, vec![json!("e1"), json!("e2"), json!("e3")]);
+    // Cursors stay valid across the restart: reading after e2 gives e3.
+    let after_e2 = all.events[1].cursor;
+    let rest = core.engine.read_events(&session(), after_e2, true, 100).unwrap();
+    assert_eq!(rest.events.len(), 1);
+}
+
+#[test]
+fn trimmed_events_are_gone_and_reported() {
+    let (mut core, a) = start_core();
+    let out = Outcome { events: vec![json!(1), json!(2), json!(3)], ..Default::default() };
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, out, Some(json!({}))));
+    core.run(plan).unwrap();
+    let page = core.engine.read_events(&session(), 0, false, 2).unwrap();
+    assert_eq!(page.events.len(), 2);
+    let plan = core.engine.decide_trim_events(&session(), page.next);
+    core.run(plan).unwrap();
+    let rest = core.engine.read_events(&session(), 0, false, 100).unwrap();
+    assert_eq!(rest.events.len(), 1);
+    assert_eq!(rest.first_available, 3 << engine::EPHEMERAL_BITS);
+}
+
+#[test]
+fn ending_fails_pending_updates_and_refuses_new_inputs() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_update(1, &session(), act("never_answered"), "u1".into());
+    core.run(plan).unwrap();
+    let end = Outcome {
+        end: Some(EndSpec { status: EndStatus::Completed, output: json!({"result": "done"}) }),
+        ..Default::default()
+    };
+    let plan = core.engine.decide_commit(2, commit(&a, 0, a.through_seq, end, Some(json!({}))));
+    core.run(plan).unwrap();
+    match core.engine.update_status("u1") {
+        Some(UpdateReply::Done { outcome: UpdateOutcome::Err { error }, .. }) => assert!(error.contains("ended")),
+        other => panic!("{other:?}"),
+    }
+    let status = core.engine.status(&session()).unwrap();
+    assert_eq!(status.ended.unwrap().status, EndStatus::Completed);
+    let plan = core.engine.decide_send(3, &session(), act("message"), None);
+    assert!(matches!(core.run(plan), Err(EngineError::Ended(_))));
+    let plan = core.engine.decide_update(3, &session(), act("message"), "u2".into());
+    assert!(matches!(core.run(plan), Err(EngineError::Ended(_))));
+    assert!(core.engine.poll_hosted_activation(4, "w", &[]).is_none());
+}
+
+#[test]
+fn terminate_fences_the_owner() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_terminate(1, &session(), "operator".into());
+    core.run(plan).unwrap();
+    let plan = core.engine.decide_commit(2, commit(&a, 0, a.through_seq, Outcome::default(), None));
+    assert!(matches!(core.run(plan), Err(EngineError::Ended(_))));
+    assert!(core.engine.poll_inbox(2, &InboxPoll { entity: session(), token: a.token, after_seq: 0 }).is_err());
+    let restarted = core.restart();
+    assert_eq!(restarted.engine.status(&session()).unwrap().ended.unwrap().status, EndStatus::Terminated);
+}
+
+#[test]
+fn a_retried_owner_commit_is_recognized() {
+    let (mut core, a) = start_core();
+    let req = commit(&a, 0, a.through_seq, Outcome { events: vec![json!("once")], ..Default::default() }, Some(json!({})));
+    let plan = core.engine.decide_commit(1, req.clone());
+    core.run(plan).unwrap();
+    let plan = core.engine.decide_commit(1, req);
+    assert!(core.run(plan).unwrap().duplicate);
+    assert_eq!(core.engine.read_events(&session(), 0, false, 10).unwrap().events.len(), 1);
+}

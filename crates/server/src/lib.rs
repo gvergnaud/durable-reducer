@@ -671,7 +671,8 @@ impl IntoResponse for ApiError {
                     EngineError::NotFound(_) => StatusCode::NOT_FOUND,
                     EngineError::StaleLease
                     | EngineError::VersionConflict { .. }
-                    | EngineError::Blocked(_) => StatusCode::CONFLICT,
+                    | EngineError::Blocked(_)
+                    | EngineError::Ended(_) => StatusCode::CONFLICT,
                     EngineError::Invalid(_) => StatusCode::BAD_REQUEST,
                     EngineError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
                 };
@@ -693,6 +694,7 @@ fn error_code(e: &EngineError) -> &'static str {
         EngineError::Blocked(_) => "blocked",
         EngineError::Invalid(_) => "invalid",
         EngineError::TooLarge(_) => "too_large",
+        EngineError::Ended(_) => "ended",
     }
 }
 
