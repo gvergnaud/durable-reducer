@@ -25,7 +25,7 @@
 //! fires when records are applied, with a short re-check period so timers
 //! and lease expiry are seen too.
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -237,6 +237,8 @@ pub fn now_ms() -> Millis {
 }
 
 const MAX_WAIT_MS: u64 = 30_000;
+/// The largest request body: as large as the largest state the engine keeps.
+const MAX_BODY_BYTES: usize = 64 << 20;
 const RECHECK: Duration = Duration::from_millis(100);
 
 pub struct Running {
@@ -803,6 +805,9 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/events/read", post(read_events))
         .route("/v1/events/trim", post(trim_events))
         .layer(middleware::from_fn_with_state(shared.clone(), authorize))
+        // The engine bounds what it keeps (state, events); a request may carry
+        // up to that much, not axum's 2 MB default.
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(shared)
 }
 
