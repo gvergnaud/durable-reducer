@@ -1,225 +1,83 @@
-"""Python client for durable-reducer.
+"""durable-reducer for Python: write entities (reducers, updates, effects)
+and run them on workers, or drive them from a client.
 
-    from durable_reducer import Client
+    from typing import TypedDict
+    from durable_reducer import Entity, Fx, EffectContext, Worker, Client
 
-    client = Client("http://127.0.0.1:7233")
-    bot = client.entity("bot", "gabriel")
-    bot.send("userMessage", {"text": "hello"})
-    status = bot.update("status", {})
+    class State(TypedDict):
+        count: int
 
-The transport, the retries with backoff (while the server restarts) and the
-idempotency keys live in Rust (PyO3); this module is the Python API.
-``AsyncClient`` is the same API for asyncio.
+    class Add(TypedDict):
+        n: int
+
+    counter = Entity[State]("counter", initial=lambda: {"count": 0})
+
+    @counter.action
+    def add(s: State, p: Add, fx: Fx) -> State:
+        return {"count": s["count"] + p["n"]}
+
+    @counter.update
+    def get(s: State, _: None, fx: Fx) -> tuple[State, int]:
+        return s, s["count"]
+
+    Worker(url, entities=[counter]).run_forever()        # a worker process
+    Client(url).entity(counter, "c1").send(add({"n": 2}))  # anywhere
+
+The transport, the retries and the idempotency keys live in Rust (PyO3).
 """
 
-from __future__ import annotations
-
-import asyncio
-import json
-import time
-import uuid
-from typing import Any, Dict, List, Optional, TypedDict
-
-from ._native import DurableError as _NativeDurableError
-from ._native import NativeClient, NativeDevServer
+from ._client import (
+    AsyncClient,
+    AsyncEntityHandle,
+    Client,
+    DevServer,
+    DurableError,
+    EntityHandle,
+    SendResult,
+    UpdatePending,
+    UpdateRejected,
+)
+from ._entity import (
+    Action,
+    ActionMsg,
+    Effect,
+    EffectCall,
+    EffectContext,
+    EffectFailure,
+    Entity,
+    Fx,
+    NonRetryableError,
+    Update,
+    UpdateCall,
+    apply_batch,
+    outcome_json,
+)
+from ._worker import NonDeterminismError, Worker, WorkerStats
 
 __all__ = [
+    "Action",
+    "ActionMsg",
     "AsyncClient",
     "AsyncEntityHandle",
     "Client",
     "DevServer",
     "DurableError",
+    "Effect",
+    "EffectCall",
+    "EffectContext",
+    "EffectFailure",
+    "Entity",
     "EntityHandle",
+    "Fx",
+    "NonDeterminismError",
+    "NonRetryableError",
     "SendResult",
+    "Update",
+    "UpdateCall",
     "UpdatePending",
     "UpdateRejected",
+    "Worker",
+    "WorkerStats",
+    "apply_batch",
+    "outcome_json",
 ]
-
-DurableError = _NativeDurableError
-"""A server or client error. ``err.args == (code, message)``; codes include
-``unavailable`` (the server stayed down for the whole retry window),
-``invalid``, ``blocked``, ``not_found``."""
-
-
-class UpdateRejected(Exception):
-    """The update's handler threw: no state change. The message is its error."""
-
-
-class UpdatePending(Exception):
-    """The update is durable but not done yet. Call again with the same
-    ``update_id`` to wait for (and get) its one result."""
-
-    def __init__(self, update_id: str) -> None:
-        super().__init__(f"update {update_id} is durable but still pending; call again with this update_id")
-        self.update_id = update_id
-
-
-class SendResult(TypedDict):
-    seq: int
-    duplicate: bool
-
-
-def _action(name: str, payload: Any) -> str:
-    return json.dumps({"type": name, "payload": payload})
-
-
-class EntityHandle:
-    """One entity: ``(type, id)``."""
-
-    def __init__(self, native: NativeClient, type: str, id: str) -> None:
-        self._native = native
-        self.type = type
-        self.id = id
-
-    def send(self, action: str, payload: Any = None, *, idempotency_key: Optional[str] = None) -> SendResult:
-        """Append an action to the entity's inbox; returns once it is durable.
-
-        Retries inside this call are always safe. Pass ``idempotency_key`` to
-        make retries across calls or processes safe too: the same key is
-        enqueued once (``duplicate`` is then True).
-        """
-        raw = self._native.send(self.type, self.id, _action(action, payload), idempotency_key)
-        return json.loads(raw)
-
-    def update(
-        self,
-        update: str,
-        input: Any = None,
-        *,
-        update_id: Optional[str] = None,
-        timeout_ms: int = 60_000,
-    ) -> Any:
-        """Run an update and return its handler's result, once the transition
-        that ran it is durable.
-
-        The update is registered durably first. The same ``update_id`` always
-        means the same update: calling again (after a timeout, a crash) waits
-        for and returns the same result, never runs it twice.
-
-        Raises ``UpdateRejected`` if the handler threw, ``UpdatePending`` if
-        ``timeout_ms`` passed before a worker ran it.
-        """
-        update_id = update_id or uuid.uuid4().hex
-        body = _action(update, input)
-        deadline = time.monotonic() + timeout_ms / 1000
-        while True:
-            wait_ms = max(0, min(int((deadline - time.monotonic()) * 1000), 20_000))
-            reply = json.loads(self._native.update_once(self.type, self.id, body, update_id, wait_ms))
-            if reply["state"] == "done":
-                outcome = reply["outcome"]
-                if outcome["status"] == "err":
-                    raise UpdateRejected(outcome["error"])
-                return outcome["result"]
-            if time.monotonic() >= deadline:
-                raise UpdatePending(update_id)
-
-    def inspect(self) -> Optional[Dict[str, Any]]:
-        """The server's view: version, inbox, snapshot, outbox, timers."""
-        raw = self._native.entity(self.type, self.id)
-        return None if raw is None else json.loads(raw)
-
-    def journal(self) -> List[Dict[str, Any]]:
-        """The recent history of the entity, for debugging."""
-        return json.loads(self._native.journal(self.type, self.id))
-
-    def unblock(self) -> None:
-        """Resume an entity blocked after a non-determinism was detected."""
-        self._native.unblock(self.type, self.id)
-
-    def __repr__(self) -> str:
-        return f"EntityHandle({self.type!r}, {self.id!r})"
-
-
-class Client:
-    """A client of a durable-reducer server.
-
-    ``retry_for_ms``: how long each call keeps retrying while the server is
-    unreachable or restarting.
-    """
-
-    def __init__(self, url: str, *, retry_for_ms: int = 30_000) -> None:
-        self.url = url
-        self._native = NativeClient(url, retry_for_ms)
-
-    def entity(self, type: str, id: str) -> EntityHandle:
-        return EntityHandle(self._native, type, id)
-
-    def health(self) -> Dict[str, Any]:
-        return json.loads(self._native.health())
-
-
-class AsyncEntityHandle:
-    """``EntityHandle`` for asyncio: each call runs in a thread (the native
-    call releases the GIL while it waits)."""
-
-    def __init__(self, handle: EntityHandle) -> None:
-        self._h = handle
-        self.type = handle.type
-        self.id = handle.id
-
-    async def send(self, action: str, payload: Any = None, *, idempotency_key: Optional[str] = None) -> SendResult:
-        return await asyncio.to_thread(self._h.send, action, payload, idempotency_key=idempotency_key)
-
-    async def update(
-        self, update: str, input: Any = None, *, update_id: Optional[str] = None, timeout_ms: int = 60_000
-    ) -> Any:
-        return await asyncio.to_thread(self._h.update, update, input, update_id=update_id, timeout_ms=timeout_ms)
-
-    async def inspect(self) -> Optional[Dict[str, Any]]:
-        return await asyncio.to_thread(self._h.inspect)
-
-    async def journal(self) -> List[Dict[str, Any]]:
-        return await asyncio.to_thread(self._h.journal)
-
-    async def unblock(self) -> None:
-        await asyncio.to_thread(self._h.unblock)
-
-
-class AsyncClient:
-    def __init__(self, url: str, *, retry_for_ms: int = 30_000) -> None:
-        self._client = Client(url, retry_for_ms=retry_for_ms)
-        self.url = url
-
-    def entity(self, type: str, id: str) -> AsyncEntityHandle:
-        return AsyncEntityHandle(self._client.entity(type, id))
-
-
-class DevServer:
-    """The server inside this process, for development and tests::
-
-        with DevServer.start("./data") as server:
-            client = Client(server.url)
-    """
-
-    def __init__(self, native: NativeDevServer) -> None:
-        self._native = native
-        self.url: str = native.url
-        self.recovered_records: int = native.recovered_records
-
-    @classmethod
-    def start(
-        cls,
-        data_dir: str,
-        *,
-        port: int = 0,
-        snapshot_every: Optional[int] = None,
-        lease_ttl_ms: Optional[int] = None,
-        max_batch: Optional[int] = None,
-        checkpoint_every: Optional[int] = None,
-    ) -> "DevServer":
-        return cls(
-            NativeDevServer.start(data_dir, port, snapshot_every, lease_ttl_ms, max_batch, checkpoint_every)
-        )
-
-    @property
-    def port(self) -> int:
-        return int(self.url.rsplit(":", 1)[1])
-
-    def stop(self) -> None:
-        self._native.stop()
-
-    def __enter__(self) -> "DevServer":
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()

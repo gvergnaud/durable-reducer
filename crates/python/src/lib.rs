@@ -4,7 +4,7 @@
 //! Python API. Every call releases the GIL while it waits on the network.
 
 use durable_client::{Client, ClientError};
-use durable_engine::{Action, Config, EntityKey, WalConfig};
+use durable_engine::{Action, CommitRequest, Config, EffectResult, EntityKey, WalConfig};
 use durable_server::{Running, ServerConfig};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
@@ -92,6 +92,71 @@ impl NativeClient {
         let key = EntityKey::new(ty, id);
         py.detach(|| runtime().block_on(self.inner.unblock(&key))).map_err(err)
     }
+
+    // --- worker side ------------------------------------------------------
+
+    /// Returns `Activation` JSON, or None when the long poll timed out.
+    fn poll_activation(&self, py: Python<'_>, worker: String, types: Vec<String>, wait_ms: u64) -> PyResult<Option<String>> {
+        let r = py
+            .detach(|| runtime().block_on(self.inner.poll_activation(&worker, &types, wait_ms)))
+            .map_err(err)?;
+        Ok(r.map(|a| to_json(&a)))
+    }
+
+    fn rehydrate(&self, py: Python<'_>, ty: String, id: String) -> PyResult<String> {
+        let key = EntityKey::new(ty, id);
+        let r = py.detach(|| runtime().block_on(self.inner.rehydrate(&key))).map_err(err)?;
+        Ok(to_json(&r))
+    }
+
+    /// `request` is `CommitRequest` JSON. Returns `CommitReply` JSON.
+    fn commit(&self, py: Python<'_>, request: &str) -> PyResult<String> {
+        let req: CommitRequest = parse("commit", request)?;
+        let r = py.detach(|| runtime().block_on(self.inner.commit(&req))).map_err(err)?;
+        Ok(to_json(&r))
+    }
+
+    fn snapshot(&self, py: Python<'_>, ty: String, id: String, version: u64, schema: u32, state: &str) -> PyResult<bool> {
+        let state = parse("state", state)?;
+        let key = EntityKey::new(ty, id);
+        py.detach(|| runtime().block_on(self.inner.snapshot(&key, version, schema, state))).map_err(err)
+    }
+
+    fn block(&self, py: Python<'_>, ty: String, id: String, reason: String) -> PyResult<()> {
+        let key = EntityKey::new(ty, id);
+        py.detach(|| runtime().block_on(self.inner.block(&key, &reason))).map_err(err)
+    }
+
+    /// Returns `EffectTask` JSON, or None when the long poll timed out.
+    fn poll_effect(&self, py: Python<'_>, worker: String, types: Vec<String>, wait_ms: u64) -> PyResult<Option<String>> {
+        let r = py
+            .detach(|| runtime().block_on(self.inner.poll_effect(&worker, &types, wait_ms)))
+            .map_err(err)?;
+        Ok(r.map(|t| to_json(&t)))
+    }
+
+    /// `result` is `EffectResult` JSON.
+    fn complete_effect(&self, py: Python<'_>, effect_id: String, attempt: u32, result: &str) -> PyResult<bool> {
+        let result: EffectResult = parse("result", result)?;
+        py.detach(|| runtime().block_on(self.inner.complete_effect(&effect_id, attempt, &result)))
+            .map_err(err)
+    }
+
+    fn heartbeat_effect(&self, py: Python<'_>, effect_id: String, attempt: u32) -> PyResult<bool> {
+        py.detach(|| runtime().block_on(self.inner.heartbeat_effect(&effect_id, attempt))).map_err(err)
+    }
+}
+
+/// FNV-1a 64 of the UTF-8 bytes, as 16 hex digits (the same as the Node
+/// binding's): workers hash a transition's outcome JSON at commit and replay.
+#[pyfunction]
+fn hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 /// The server inside this process, for development and tests. Production runs
@@ -158,6 +223,7 @@ impl NativeDevServer {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeClient>()?;
     m.add_class::<NativeDevServer>()?;
+    m.add_function(wrap_pyfunction!(hash, m)?)?;
     m.add("DurableError", m.py().get_type::<DurableError>())?;
     Ok(())
 }

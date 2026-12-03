@@ -42,6 +42,7 @@ interface AccountSpec {
   updates: {
     balance: { input: {}; output: number };
     withdraw: { input: { amount: number }; output: { balance: number } };
+    state: { input: {}; output: AccountSpec['state'] };
   };
   effects: {
     print: { input: { id: string; mode: 'ok' | 'flaky' | 'broken' }; output: { id: string; printedBy: string } };
@@ -76,6 +77,7 @@ const accountActions = (tag: string) =>
 
 const updates: Parameters<typeof defineEntity<AccountSpec>>[0]['updates'] = {
   balance: (s) => [s, s.balance],
+  state: (s) => [s, s],
   withdraw: (s, { amount }) => {
     if (amount > s.balance) throw new Error(`insufficient funds: ${s.balance}`);
     return [{ ...s, balance: s.balance - amount }, { balance: s.balance - amount }];
@@ -282,5 +284,27 @@ describe('durable-reducer end to end', () => {
     const w2 = new Worker({ url: server.url, entities: [v2], effects: [printer], pollWaitMs: 200 }).start();
     assert.equal(await k.update('balance', {}), 300);
     await w2.stop();
+  });
+
+  test('a rebuilt state replays like the live one (key order)', async () => {
+    // Regression: a snapshot came back with its keys sorted, so an update
+    // returning the state replayed to another hash and the entity was blocked.
+    const orderDir = join(dataRoot, 'order');
+    mkdirSync(orderDir, { recursive: true });
+    const s = await startDevServer({ dataDir: orderDir, snapshotEvery: 3, leaseTtlMs: 2_000 });
+    const c = new Client(s.url, { retryForMs: 10_000 }).entity(account, 'order');
+    const w1 = new Worker({ url: s.url, entities: [account], pollWaitMs: 200 }).start();
+    await c.send('deposit', { id: 'd1', amount: 1 });
+    await c.update('balance', {});
+    await c.update('balance', {}); // v3: the snapshot
+    const live = await c.update('state', {}); // v4: in the log, its result is the state
+    await w1.stop({ snapshot: false });
+    const w2 = new Worker({ url: s.url, entities: [account], pollWaitMs: 200 }).start();
+    assert.equal(await c.update('balance', {}, { timeoutMs: 10_000 }), 1);
+    assert.ok(w2.stats.replayedTransitions >= 1);
+    assert.equal(w2.stats.nondeterminism, 0);
+    assert.deepEqual(Object.keys(await c.update('state', {})), Object.keys(live), 'key order survives the snapshot');
+    await w2.stop({ snapshot: false });
+    await s.stop();
   });
 });

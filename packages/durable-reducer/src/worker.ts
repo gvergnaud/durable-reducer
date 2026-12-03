@@ -168,7 +168,7 @@ export class Worker {
     const snapshot = act.snapshot_required ? `,"state":{"schema":${def.schema},"state":${JSON.stringify(next) ?? 'null'}}` : '';
     const request =
       `{"entity":${JSON.stringify(act.entity)},"token":${act.token},"base_version":${act.version},` +
-      `"through_seq":${act.through_seq},"outcome":${outcomeJson},"outcome_hash":"${native.hash(outcomeJson)}"${snapshot}}`;
+      `"through_seq":${act.through_seq},"outcome":${outcomeJson},"outcome_hash":"${native.hash(canonicalJson(outcome))}"${snapshot}}`;
     let reply: CommitReply;
     try {
       reply = JSON.parse(await this.client.commit(request)) as CommitReply;
@@ -198,7 +198,7 @@ export class Worker {
     let state = r.snapshot ? migrate(def, r.snapshot.state, r.snapshot.schema) : def.initial();
     for (const entry of r.log) {
       const replay = applyBatch(def, act.entity, state, entry.items);
-      const hash = native.hash(JSON.stringify(replay.outcome));
+      const hash = native.hash(canonicalJson(replay.outcome));
       if (hash !== entry.outcome_hash) {
         throw new NonDeterminismError(
           `replay of ${act.entity.type}/${act.entity.id} v${entry.version} produced a different outcome ` +
@@ -257,6 +257,19 @@ export class Worker {
     }
     await this.client.completeEffect(task.effect_id, task.attempt, JSON.stringify(result));
   }
+}
+
+/**
+ * JSON with object keys sorted: what is hashed at commit and on replay. The
+ * hash must not depend on key order, which may differ between a live state
+ * and one rebuilt from JSON (integer-like keys, other languages).
+ */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    v !== null && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : v,
+  );
 }
 
 function splitKey(key: string): [string, string] {

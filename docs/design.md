@@ -72,7 +72,7 @@ server and in the deterministic simulator.
 - `crates/server`: the HTTP server and the `durable-server` binary.
 - `crates/client`: a Rust HTTP client (used by the binding and the crash tests).
 - `crates/node`: the napi-rs binding.
-- `crates/python`: the PyO3 binding (a Python client; workers stay in TypeScript).
+- `crates/python` + `packages/python`: the PyO3 binding and the Python SDK (entities, worker, client).
 - `packages/durable-reducer`: the TypeScript SDK on top of the binding.
 - `examples/vibebot`: a Vibebot-like bot.
 
