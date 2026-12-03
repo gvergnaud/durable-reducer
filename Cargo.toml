@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/server", "crates/client", "crates/node"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32fast = "1"
+thiserror = "2"
+rand = "0.8"
+rand_chacha = "0.3"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The company crates mirror marks every pin-project-lite version as yanked,
+# which breaks resolution of tokio and axum. Same crate, taken from its git tag.
+[patch.crates-io]
+pin-project-lite = { git = "https://github.com/taiki-e/pin-project-lite", tag = "v0.2.16" }

@@ -1,0 +1,842 @@
+//! The functional core. Two kinds of functions:
+//!
+//! - `decide_*` validate a command against the current state and return the
+//!   records that would carry it out plus the reply, without touching state.
+//! - `apply` folds one record into the state. Recovery runs the same `apply`
+//!   over the WAL, so the live path and the recovery path cannot diverge.
+//!
+//! The shell (`Node`) persists the records (fsync) *then* applies them, so the
+//! in-memory state is never ahead of the disk. A few things are volatile by
+//! design (leases, effects in flight, ready queues): they are rebuilt or
+//! simply lost on restart, which is always safe.
+
+use crate::model::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as Json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub lease_ttl_ms: Millis,
+    pub max_batch: usize,
+    /// Ask for a snapshot when the log since the last one reaches this many
+    /// transitions. 1 = a snapshot at every commit, never replay.
+    pub snapshot_every: u64,
+    pub snapshot_max_log_bytes: u64,
+    pub max_state_bytes: usize,
+    pub max_effects_per_commit: usize,
+    pub journal_cap: usize,
+    pub dedup_cap: usize,
+    pub update_retention: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            lease_ttl_ms: 30_000,
+            max_batch: 64,
+            snapshot_every: 64,
+            snapshot_max_log_bytes: 1 << 20,
+            max_state_bytes: 64 << 20,
+            max_effects_per_commit: 1024,
+            journal_cap: 256,
+            dedup_cap: 4096,
+            update_retention: 100_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+pub enum EngineError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("stale lease: the entity was leased to someone else or the server restarted")]
+    StaleLease,
+    #[error("version conflict: entity is at {current}, commit was based on {base}")]
+    VersionConflict { current: u64, base: u64 },
+    #[error("entity blocked: {0}")]
+    Blocked(String),
+    #[error("invalid request: {0}")]
+    Invalid(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
+}
+
+/// What a command will do: the records to persist, and the reply to send once
+/// they are durable.
+#[derive(Debug)]
+pub struct Plan<R> {
+    pub records: Vec<Record>,
+    pub reply: R,
+}
+
+impl<R> Plan<R> {
+    fn reply(reply: R) -> Self {
+        Self { records: Vec::new(), reply }
+    }
+    fn with(records: Vec<Record>, reply: R) -> Self {
+        Self { records, reply }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lease {
+    pub token: u64,
+    pub worker: String,
+    pub expires_at: Millis,
+    pub through_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InFlight {
+    pub attempt: u32,
+    pub worker: String,
+    pub deadline: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateReply {
+    Pending { seq: u64 },
+    Done { outcome: UpdateOutcome, version: u64 },
+}
+
+pub struct Engine {
+    pub d: Durable,
+    pub cfg: Config,
+    // Volatile, rebuilt from `d` on start.
+    leases: BTreeMap<EntityKey, Lease>,
+    ready: VecDeque<EntityKey>,
+    in_ready: BTreeSet<EntityKey>,
+    in_flight: BTreeMap<String, InFlight>,
+    effect_queue: BTreeSet<(Millis, String)>,
+    timer_index: BTreeSet<(Millis, EntityKey, String)>,
+    token_counter: u32,
+}
+
+fn type_matches(types: &[String], ty: &str) -> bool {
+    types.is_empty() || types.iter().any(|t| t == ty)
+}
+
+impl Engine {
+    pub fn new(d: Durable, cfg: Config) -> Self {
+        let mut engine = Self {
+            d,
+            cfg,
+            leases: BTreeMap::new(),
+            ready: VecDeque::new(),
+            in_ready: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
+            effect_queue: BTreeSet::new(),
+            timer_index: BTreeSet::new(),
+            token_counter: 0,
+        };
+        let keys: Vec<EntityKey> = engine.d.entities.keys().cloned().collect();
+        for key in keys {
+            engine.mark_ready(&key);
+        }
+        for e in engine.d.effects.values() {
+            engine.effect_queue.insert((e.ready_at, e.id.clone()));
+        }
+        for t in engine.d.timers.values() {
+            engine.timer_index.insert((t.fire_at, t.entity.clone(), t.key.clone()));
+        }
+        engine
+    }
+
+    // ------------------------------------------------------------------
+    // Inputs
+    // ------------------------------------------------------------------
+
+    pub fn decide_epoch(&self) -> Plan<u32> {
+        let epoch = self.d.epoch + 1;
+        Plan::with(vec![Record::Epoch { epoch }], epoch)
+    }
+
+    fn next_seq(&self, key: &EntityKey) -> u64 {
+        self.d.entities.get(key).map_or(1, |e| e.next_seq)
+    }
+
+    pub fn decide_send(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        action: Action,
+        dedup_key: Option<String>,
+    ) -> Result<Plan<SendReply>, EngineError> {
+        validate_key(entity)?;
+        validate_action(&action)?;
+        if let (Some(k), Some(e)) = (&dedup_key, self.d.entities.get(entity)) {
+            if let Some(seq) = e.dedup.get(k) {
+                return Ok(Plan::reply(SendReply { seq: *seq, duplicate: true }));
+            }
+        }
+        let seq = self.next_seq(entity);
+        let item = Item { seq, action, update_id: None, source: Source::Client };
+        Ok(Plan::with(
+            vec![Record::Enqueued { entity: entity.clone(), at: now, item, dedup_key }],
+            SendReply { seq, duplicate: false },
+        ))
+    }
+
+    pub fn decide_update(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        action: Action,
+        update_id: String,
+    ) -> Result<Plan<UpdateReply>, EngineError> {
+        validate_key(entity)?;
+        validate_action(&action)?;
+        if update_id.is_empty() {
+            return Err(EngineError::Invalid("empty update id".into()));
+        }
+        if let Some(u) = self.d.updates.get(&update_id) {
+            if &u.entity != entity {
+                return Err(EngineError::Invalid(format!(
+                    "update {update_id} belongs to {}",
+                    u.entity
+                )));
+            }
+            return Ok(Plan::reply(update_reply(u)));
+        }
+        let seq = self.next_seq(entity);
+        let item = Item { seq, action, update_id: Some(update_id), source: Source::Client };
+        Ok(Plan::with(
+            vec![Record::Enqueued { entity: entity.clone(), at: now, item, dedup_key: None }],
+            UpdateReply::Pending { seq },
+        ))
+    }
+
+    pub fn update_status(&self, update_id: &str) -> Option<UpdateReply> {
+        self.d.updates.get(update_id).map(update_reply)
+    }
+
+    // ------------------------------------------------------------------
+    // Activations
+    // ------------------------------------------------------------------
+
+    fn eligible(&self, key: &EntityKey) -> bool {
+        self.d
+            .entities
+            .get(key)
+            .is_some_and(|e| !e.inbox.is_empty() && e.blocked.is_none())
+            && !self.leases.contains_key(key)
+    }
+
+    fn mark_ready(&mut self, key: &EntityKey) {
+        if self.eligible(key) && self.in_ready.insert(key.clone()) {
+            self.ready.push_back(key.clone());
+        }
+    }
+
+    fn expire_leases(&mut self, now: Millis) {
+        let expired: Vec<EntityKey> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            self.leases.remove(&key);
+            self.mark_ready(&key);
+        }
+    }
+
+    /// Lease the next ready entity of one of `types` (all types if empty).
+    pub fn poll_activation(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+    ) -> Option<Activation> {
+        self.expire_leases(now);
+        let mut i = 0;
+        let key = loop {
+            let key = self.ready.get(i)?.clone();
+            if !self.eligible(&key) {
+                self.ready.remove(i);
+                self.in_ready.remove(&key);
+                continue;
+            }
+            if type_matches(types, &key.ty) {
+                self.ready.remove(i);
+                self.in_ready.remove(&key);
+                break key;
+            }
+            i += 1;
+        };
+        self.token_counter = self.token_counter.checked_add(1).expect("token space exhausted");
+        let token = (u64::from(self.d.epoch) << 32) | u64::from(self.token_counter);
+        let e = &self.d.entities[&key];
+        let items: Vec<Item> = e.inbox.iter().take(self.cfg.max_batch).cloned().collect();
+        let through_seq = items.last().expect("eligible entity has items").seq;
+        let snapshot_required = e.log.len() as u64 + 1 >= self.cfg.snapshot_every
+            || e.log_bytes >= self.cfg.snapshot_max_log_bytes;
+        let expires_at = now + self.cfg.lease_ttl_ms;
+        let activation = Activation {
+            entity: key.clone(),
+            token,
+            version: e.version,
+            items,
+            through_seq,
+            snapshot_required,
+            lease_expires_at: expires_at,
+        };
+        self.leases.insert(
+            key,
+            Lease { token, worker: worker.to_string(), expires_at, through_seq },
+        );
+        Some(activation)
+    }
+
+    pub fn lease(&self, key: &EntityKey) -> Option<&Lease> {
+        self.leases.get(key)
+    }
+
+    pub fn rehydrate(&self, key: &EntityKey) -> Rehydration {
+        match self.d.entities.get(key) {
+            Some(e) => Rehydration {
+                entity: key.clone(),
+                version: e.version,
+                snapshot: e.snapshot.clone(),
+                log: e.log.clone(),
+            },
+            None => Rehydration { entity: key.clone(), version: 0, snapshot: None, log: vec![] },
+        }
+    }
+
+    pub fn decide_commit(
+        &self,
+        now: Millis,
+        req: CommitRequest,
+    ) -> Result<Plan<CommitReply>, EngineError> {
+        let e = self
+            .d
+            .entities
+            .get(&req.entity)
+            .ok_or_else(|| EngineError::NotFound(req.entity.to_string()))?;
+        // A retry of a commit that already landed (its reply was lost).
+        if e.last_commit_token == Some(req.token) && e.version == req.base_version + 1 {
+            return Ok(Plan::reply(CommitReply { version: e.version, duplicate: true }));
+        }
+        if let Some(reason) = &e.blocked {
+            return Err(EngineError::Blocked(reason.clone()));
+        }
+        let lease = self.leases.get(&req.entity).ok_or(EngineError::StaleLease)?;
+        if lease.token != req.token {
+            return Err(EngineError::StaleLease);
+        }
+        if req.base_version != e.version {
+            return Err(EngineError::VersionConflict { current: e.version, base: req.base_version });
+        }
+        if req.through_seq != lease.through_seq {
+            return Err(EngineError::Invalid(format!(
+                "through_seq {} does not match the leased batch ({})",
+                req.through_seq, lease.through_seq
+            )));
+        }
+        let batch: Vec<&Item> = e.inbox.iter().take_while(|i| i.seq <= req.through_seq).collect();
+        let expected: BTreeSet<&str> =
+            batch.iter().filter_map(|i| i.update_id.as_deref()).collect();
+        let answered: Vec<&str> =
+            req.outcome.update_results.iter().map(|r| r.update_id.as_str()).collect();
+        let answered_set: BTreeSet<&str> = answered.iter().copied().collect();
+        if answered.len() != answered_set.len() || answered_set != expected {
+            return Err(EngineError::Invalid(
+                "update results must answer each update of the batch exactly once".into(),
+            ));
+        }
+        let seqs: BTreeSet<u64> = batch.iter().map(|i| i.seq).collect();
+        if let Some(r) = req.outcome.rejected.iter().find(|r| !seqs.contains(&r.seq)) {
+            return Err(EngineError::Invalid(format!("rejected seq {} is not in the batch", r.seq)));
+        }
+        if req.outcome.effects.len() > self.cfg.max_effects_per_commit {
+            return Err(EngineError::TooLarge("too many effects in one commit".into()));
+        }
+        for fx in &req.outcome.effects {
+            if fx.name.is_empty() || fx.retry.max_attempts == 0 {
+                return Err(EngineError::Invalid("effect needs a name and max_attempts >= 1".into()));
+            }
+        }
+        for s in &req.outcome.sends {
+            validate_key(&s.to)?;
+            validate_action(&s.action)?;
+        }
+        for t in &req.outcome.timers {
+            validate_action(&t.action)?;
+        }
+        let version = e.version + 1;
+        let snapshot = match req.state {
+            Some(blob) => {
+                let size = serde_json::to_vec(&blob.state).map(|v| v.len()).unwrap_or(usize::MAX);
+                if size > self.cfg.max_state_bytes {
+                    return Err(EngineError::TooLarge(format!("state is {size} bytes")));
+                }
+                Some(Snapshot { version, schema: blob.schema, state: blob.state })
+            }
+            None => None,
+        };
+        Ok(Plan::with(
+            vec![Record::Committed {
+                entity: req.entity,
+                at: now,
+                token: req.token,
+                version,
+                through_seq: req.through_seq,
+                outcome: req.outcome,
+                outcome_hash: req.outcome_hash,
+                snapshot,
+            }],
+            CommitReply { version, duplicate: false },
+        ))
+    }
+
+    /// A worker hands in the state at the current version (graceful shutdown,
+    /// or a deploy) so that the next rehydration replays nothing.
+    pub fn decide_snapshot(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        version: u64,
+        blob: StateBlob,
+    ) -> Result<Plan<bool>, EngineError> {
+        let e = self
+            .d
+            .entities
+            .get(entity)
+            .ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
+        if version != e.version {
+            return Err(EngineError::VersionConflict { current: e.version, base: version });
+        }
+        if e.snapshot.as_ref().is_some_and(|s| s.version >= version) || version == 0 {
+            return Ok(Plan::reply(false));
+        }
+        let size = serde_json::to_vec(&blob.state).map(|v| v.len()).unwrap_or(usize::MAX);
+        if size > self.cfg.max_state_bytes {
+            return Err(EngineError::TooLarge(format!("state is {size} bytes")));
+        }
+        Ok(Plan::with(
+            vec![Record::Snapshotted {
+                entity: entity.clone(),
+                at: now,
+                snapshot: Snapshot { version, schema: blob.schema, state: blob.state },
+            }],
+            true,
+        ))
+    }
+
+    pub fn decide_block(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        reason: String,
+    ) -> Result<Plan<()>, EngineError> {
+        if !self.d.entities.contains_key(entity) {
+            return Err(EngineError::NotFound(entity.to_string()));
+        }
+        Ok(Plan::with(vec![Record::Blocked { entity: entity.clone(), at: now, reason }], ()))
+    }
+
+    pub fn decide_unblock(&self, now: Millis, entity: &EntityKey) -> Result<Plan<()>, EngineError> {
+        match self.d.entities.get(entity) {
+            None => Err(EngineError::NotFound(entity.to_string())),
+            Some(e) if e.blocked.is_none() => Ok(Plan::reply(())),
+            Some(_) => Ok(Plan::with(vec![Record::Unblocked { entity: entity.clone(), at: now }], ())),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Effects
+    // ------------------------------------------------------------------
+
+    pub fn poll_effect(&mut self, now: Millis, worker: &str, types: &[String]) -> Option<EffectTask> {
+        let (ready_at, id) = self
+            .effect_queue
+            .iter()
+            .take_while(|(at, _)| *at <= now)
+            .find(|(_, id)| type_matches(types, &self.d.effects[id].entity.ty))
+            .cloned()?;
+        self.effect_queue.remove(&(ready_at, id.clone()));
+        let fx = &self.d.effects[&id];
+        let attempt = fx.failures + 1;
+        let deadline = now + fx.spec.timeout_ms;
+        self.in_flight
+            .insert(id.clone(), InFlight { attempt, worker: worker.to_string(), deadline });
+        Some(EffectTask {
+            effect_id: id,
+            entity: fx.entity.clone(),
+            name: fx.spec.name.clone(),
+            input: fx.spec.input.clone(),
+            attempt,
+            deadline,
+        })
+    }
+
+    pub fn heartbeat_effect(&mut self, now: Millis, effect_id: &str, attempt: u32) -> bool {
+        let Some(fx) = self.d.effects.get(effect_id) else { return false };
+        let timeout = fx.spec.timeout_ms;
+        match self.in_flight.get_mut(effect_id) {
+            Some(f) if f.attempt == attempt => {
+                f.deadline = now + timeout;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn failure_record(&self, now: Millis, fx: &Effect, error: String, retryable: bool) -> Record {
+        let failures = fx.failures + 1;
+        let next_ready_at = (retryable && failures < fx.spec.retry.max_attempts)
+            .then(|| now + fx.spec.retry.backoff(failures));
+        Record::EffectFailed { effect_id: fx.id.clone(), at: now, error, next_ready_at }
+    }
+
+    /// The first completion wins. A success from any attempt is accepted (the
+    /// work is done); a failure only from the attempt in flight, so a late
+    /// failure of a timed-out attempt is not counted twice.
+    pub fn decide_complete_effect(
+        &self,
+        now: Millis,
+        effect_id: &str,
+        attempt: u32,
+        result: EffectResult,
+    ) -> Plan<bool> {
+        let Some(fx) = self.d.effects.get(effect_id) else { return Plan::reply(false) };
+        match result {
+            EffectResult::Ok { output } => Plan::with(
+                vec![Record::EffectCompleted { effect_id: effect_id.to_string(), at: now, output }],
+                true,
+            ),
+            EffectResult::Err { error, retryable } => {
+                if self.in_flight.get(effect_id).map(|f| f.attempt) != Some(attempt) {
+                    return Plan::reply(false);
+                }
+                Plan::with(vec![self.failure_record(now, fx, error, retryable)], true)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Time
+    // ------------------------------------------------------------------
+
+    /// Fire due timers and time out effects whose deadline passed.
+    pub fn decide_tick(&self, now: Millis) -> Plan<()> {
+        let mut records = Vec::new();
+        for (fire_at, entity, key) in &self.timer_index {
+            if *fire_at > now {
+                break;
+            }
+            records.push(Record::TimerFired { entity: entity.clone(), key: key.clone(), at: now });
+        }
+        for (id, f) in &self.in_flight {
+            if f.deadline <= now {
+                let fx = &self.d.effects[id];
+                records.push(self.failure_record(
+                    now,
+                    fx,
+                    format!("timed out after {} ms (attempt {})", fx.spec.timeout_ms, f.attempt),
+                    true,
+                ));
+            }
+        }
+        Plan::with(records, ())
+    }
+
+    /// The earliest time something becomes due, for the shell's timer.
+    pub fn next_due(&self) -> Option<Millis> {
+        let timers = self.timer_index.first().map(|(at, _, _)| *at);
+        let effects = self.effect_queue.first().map(|(at, _)| *at);
+        let deadlines = self.in_flight.values().map(|f| f.deadline).min();
+        let leases = self.leases.values().map(|l| l.expires_at).min();
+        [timers, effects, deadlines, leases].into_iter().flatten().min()
+    }
+
+    // ------------------------------------------------------------------
+    // Apply
+    // ------------------------------------------------------------------
+
+    fn journal(&mut self, key: &EntityKey, at: Millis, event: &str, detail: Json) {
+        let cap = self.cfg.journal_cap;
+        let e = self.d.entities.get_mut(key).expect("journal on a known entity");
+        e.journal.push_back(JournalEntry { at, version: e.version, event: event.into(), detail });
+        while e.journal.len() > cap {
+            e.journal.pop_front();
+        }
+    }
+
+    fn push_item(&mut self, key: &EntityKey, action: Action, source: Source) -> u64 {
+        let e = self.d.entities.entry(key.clone()).or_insert_with(|| Entity::new(key.clone()));
+        let seq = e.next_seq;
+        e.next_seq += 1;
+        e.inbox.push_back(Item { seq, action, update_id: None, source });
+        self.mark_ready(key);
+        seq
+    }
+
+    fn finish_update(&mut self, update_id: &str, outcome: UpdateOutcome, version: u64) {
+        if let Some(u) = self.d.updates.get_mut(update_id) {
+            u.status = UpdateStatus::Done { outcome, version };
+            self.d.done_updates.push_back(update_id.to_string());
+        }
+        while self.d.done_updates.len() > self.cfg.update_retention {
+            if let Some(old) = self.d.done_updates.pop_front() {
+                self.d.updates.remove(&old);
+            }
+        }
+    }
+
+    fn remove_timer(&mut self, entity: &EntityKey, key: &str) -> Option<Timer> {
+        let t = self.d.timers.remove(&(entity.clone(), key.to_string()))?;
+        self.timer_index.remove(&(t.fire_at, t.entity.clone(), t.key.clone()));
+        Some(t)
+    }
+
+    pub fn apply(&mut self, record: &Record) {
+        match record.clone() {
+            Record::Epoch { epoch } => {
+                assert!(epoch > self.d.epoch, "epochs only grow");
+                self.d.epoch = epoch;
+                self.token_counter = 0;
+                self.leases.clear();
+            }
+            Record::Enqueued { entity, at, item, dedup_key } => {
+                let cap = self.cfg.dedup_cap;
+                let e = self
+                    .d
+                    .entities
+                    .entry(entity.clone())
+                    .or_insert_with(|| Entity::new(entity.clone()));
+                assert_eq!(item.seq, e.next_seq, "enqueued seq must be the next one");
+                e.next_seq += 1;
+                if let Some(k) = dedup_key {
+                    e.dedup.insert(k.clone(), item.seq);
+                    e.dedup_order.push_back(k);
+                    while e.dedup_order.len() > cap {
+                        if let Some(old) = e.dedup_order.pop_front() {
+                            e.dedup.remove(&old);
+                        }
+                    }
+                }
+                if let Some(id) = &item.update_id {
+                    self.d.updates.insert(
+                        id.clone(),
+                        UpdateRecord { entity: entity.clone(), seq: item.seq, status: UpdateStatus::Pending },
+                    );
+                }
+                let detail = json!({ "seq": item.seq, "action": item.action.ty, "update_id": item.update_id });
+                self.d.entities.get_mut(&entity).unwrap().inbox.push_back(item);
+                self.journal(&entity, at, "enqueued", detail);
+                self.mark_ready(&entity);
+            }
+            Record::Committed {
+                entity,
+                at,
+                token,
+                version,
+                through_seq,
+                outcome,
+                outcome_hash,
+                snapshot,
+            } => self.apply_commit(entity, at, token, version, through_seq, outcome, outcome_hash, snapshot),
+            Record::Snapshotted { entity, at, snapshot } => {
+                let e = self.d.entities.get_mut(&entity).expect("snapshot of a known entity");
+                assert_eq!(snapshot.version, e.version);
+                e.log.clear();
+                e.log_bytes = 0;
+                e.snapshot = Some(snapshot);
+                self.journal(&entity, at, "snapshot", Json::Null);
+            }
+            Record::EffectCompleted { effect_id, at, output } => {
+                let fx = self.d.effects.remove(&effect_id).expect("completed effect exists");
+                self.effect_queue.remove(&(fx.ready_at, effect_id.clone()));
+                self.in_flight.remove(&effect_id);
+                self.journal(&fx.entity, at, "effect_ok", json!({ "effect_id": effect_id }));
+                if let Some(ty) = fx.spec.on_ok {
+                    self.push_item(
+                        &fx.entity,
+                        Action { ty, payload: output },
+                        Source::Effect { effect_id },
+                    );
+                }
+            }
+            Record::EffectFailed { effect_id, at, error, next_ready_at } => {
+                let mut fx = self.d.effects.remove(&effect_id).expect("failed effect exists");
+                self.effect_queue.remove(&(fx.ready_at, effect_id.clone()));
+                self.in_flight.remove(&effect_id);
+                fx.failures += 1;
+                fx.last_error = Some(error.clone());
+                let entity = fx.entity.clone();
+                match next_ready_at {
+                    Some(ready_at) => {
+                        self.journal(
+                            &entity,
+                            at,
+                            "effect_retry",
+                            json!({ "effect_id": effect_id, "error": error, "failures": fx.failures, "ready_at": ready_at }),
+                        );
+                        fx.ready_at = ready_at;
+                        self.effect_queue.insert((ready_at, effect_id.clone()));
+                        self.d.effects.insert(effect_id, fx);
+                    }
+                    None => {
+                        self.journal(
+                            &entity,
+                            at,
+                            "effect_failed",
+                            json!({ "effect_id": effect_id, "error": error, "failures": fx.failures }),
+                        );
+                        if let Some(ty) = fx.spec.on_err {
+                            let payload = json!({ "error": error, "attempts": fx.failures });
+                            self.push_item(&entity, Action { ty, payload }, Source::Effect { effect_id });
+                        }
+                    }
+                }
+            }
+            Record::TimerFired { entity, key, at } => {
+                let t = self.remove_timer(&entity, &key).expect("fired timer exists");
+                assert!(at >= t.fire_at, "a timer never fires early");
+                self.journal(&entity, at, "timer_fired", json!({ "key": key }));
+                self.push_item(&entity, t.action, Source::Timer { key });
+            }
+            Record::Blocked { entity, at, reason } => {
+                self.leases.remove(&entity);
+                self.d.entities.get_mut(&entity).unwrap().blocked = Some(reason.clone());
+                self.journal(&entity, at, "blocked", json!({ "reason": reason }));
+            }
+            Record::Unblocked { entity, at } => {
+                self.d.entities.get_mut(&entity).unwrap().blocked = None;
+                self.journal(&entity, at, "unblocked", Json::Null);
+                self.mark_ready(&entity);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_commit(
+        &mut self,
+        entity: EntityKey,
+        at: Millis,
+        token: u64,
+        version: u64,
+        through_seq: u64,
+        outcome: Outcome,
+        outcome_hash: String,
+        snapshot: Option<Snapshot>,
+    ) {
+        self.leases.remove(&entity);
+        let e = self.d.entities.get_mut(&entity).expect("commit on a known entity");
+        assert_eq!(version, e.version + 1, "versions are consecutive");
+        let mut items = Vec::new();
+        while e.inbox.front().is_some_and(|i| i.seq <= through_seq) {
+            items.push(e.inbox.pop_front().unwrap());
+        }
+        assert!(!items.is_empty(), "a commit consumes at least one item");
+        e.version = version;
+        e.last_commit_token = Some(token);
+        match snapshot {
+            Some(s) => {
+                e.snapshot = Some(s);
+                e.log.clear();
+                e.log_bytes = 0;
+            }
+            None => {
+                e.log_bytes += serde_json::to_vec(&items).map_or(0, |v| v.len() as u64);
+                e.log.push(LogEntry { version, items: items.clone(), outcome_hash });
+            }
+        }
+        let detail = json!({
+            "items": items.iter().map(|i| &i.action.ty).collect::<Vec<_>>(),
+            "effects": outcome.effects.iter().map(|f| &f.name).collect::<Vec<_>>(),
+            "timers": outcome.timers.iter().map(|t| &t.key).collect::<Vec<_>>(),
+            "sends": outcome.sends.len(),
+            "rejected": outcome.rejected,
+        });
+        self.journal(&entity, at, "committed", detail);
+
+        for (i, spec) in outcome.effects.into_iter().enumerate() {
+            let id = format!("{entity}/{version}/{i}");
+            self.effect_queue.insert((at, id.clone()));
+            self.d.effects.insert(
+                id.clone(),
+                Effect { id, entity: entity.clone(), spec, failures: 0, ready_at: at, last_error: None },
+            );
+        }
+        for key in outcome.cancel_timers {
+            self.remove_timer(&entity, &key);
+        }
+        for t in outcome.timers {
+            self.remove_timer(&entity, &t.key);
+            let fire_at = at + t.after_ms;
+            self.timer_index.insert((fire_at, entity.clone(), t.key.clone()));
+            self.d.timers.insert(
+                (entity.clone(), t.key.clone()),
+                Timer { entity: entity.clone(), key: t.key, fire_at, action: t.action },
+            );
+        }
+        for s in outcome.sends {
+            self.push_item(&s.to, s.action, Source::Entity { from: entity.clone() });
+        }
+        for r in outcome.update_results {
+            self.finish_update(&r.update_id, r.outcome, version);
+        }
+        self.mark_ready(&entity);
+    }
+
+    // ------------------------------------------------------------------
+    // Reads
+    // ------------------------------------------------------------------
+
+    pub fn entity_view(&self, key: &EntityKey) -> Option<EntityView> {
+        let e = self.d.entities.get(key)?;
+        Some(EntityView {
+            entity: key.clone(),
+            version: e.version,
+            inbox: e.inbox.iter().cloned().collect(),
+            snapshot: e.snapshot.clone(),
+            log_len: e.log.len(),
+            blocked: e.blocked.clone(),
+            leased: self.leases.contains_key(key),
+            effects: self.d.effects.values().filter(|f| &f.entity == key).cloned().collect(),
+            timers: self.d.timers.values().filter(|t| &t.entity == key).cloned().collect(),
+        })
+    }
+
+    pub fn journal_of(&self, key: &EntityKey) -> Vec<JournalEntry> {
+        self.d.entities.get(key).map(|e| e.journal.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Nothing left to do: every inbox empty, no effect, no timer.
+    pub fn is_quiescent(&self) -> bool {
+        self.d.entities.values().all(|e| e.inbox.is_empty() || e.blocked.is_some())
+            && self.d.effects.is_empty()
+            && self.d.timers.is_empty()
+    }
+}
+
+fn update_reply(u: &UpdateRecord) -> UpdateReply {
+    match &u.status {
+        UpdateStatus::Pending => UpdateReply::Pending { seq: u.seq },
+        UpdateStatus::Done { outcome, version } => {
+            UpdateReply::Done { outcome: outcome.clone(), version: *version }
+        }
+    }
+}
+
+fn validate_key(key: &EntityKey) -> Result<(), EngineError> {
+    let ok = |s: &str| !s.is_empty() && s.len() <= 256 && !s.contains('/');
+    if ok(&key.ty) && !key.id.is_empty() && key.id.len() <= 512 {
+        Ok(())
+    } else {
+        Err(EngineError::Invalid(format!("bad entity key {key}")))
+    }
+}
+
+fn validate_action(action: &Action) -> Result<(), EngineError> {
+    if action.ty.is_empty() {
+        return Err(EngineError::Invalid("action type is empty".into()));
+    }
+    Ok(())
+}

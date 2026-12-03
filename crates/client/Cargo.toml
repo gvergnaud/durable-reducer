@@ -1,0 +1,6 @@
+[package]
+name = "durable-client"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

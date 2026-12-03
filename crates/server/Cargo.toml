@@ -1,0 +1,7 @@
+[package]
+name = "durable-server"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+durable-engine = { path = "../engine" }

@@ -1,0 +1,6 @@
+[package]
+name = "durable-node"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

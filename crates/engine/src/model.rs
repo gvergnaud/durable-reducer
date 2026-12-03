@@ -1,0 +1,388 @@
+//! Plain data: the durable model of entities, the records of the write-ahead
+//! log, and the wire types of the protocol. No behavior lives here.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+
+pub type Millis = u64;
+
+/// An entity is addressed by its type (which selects the reducer and the
+/// worker pool) and its id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EntityKey {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub id: String,
+}
+
+impl EntityKey {
+    pub fn new(ty: impl Into<String>, id: impl Into<String>) -> Self {
+        Self { ty: ty.into(), id: id.into() }
+    }
+}
+
+impl fmt::Display for EntityKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.ty, self.id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Action {
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default)]
+    pub payload: Json,
+}
+
+/// Where an inbox item came from. Kept for the journal and for debugging.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    Client,
+    Timer { key: String },
+    Effect { effect_id: String },
+    Entity { from: EntityKey },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    /// Per-entity, strictly increasing, never reused.
+    pub seq: u64,
+    pub action: Action,
+    /// Set when the item is an update: the transition must return its result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_id: Option<String>,
+    pub source: Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub initial_backoff_ms: Millis,
+    pub max_backoff_ms: Millis,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self { max_attempts: 5, initial_backoff_ms: 200, max_backoff_ms: 30_000 }
+    }
+}
+
+impl RetryPolicy {
+    /// Delay before attempt `failed + 1`, after `failed` failed attempts.
+    pub fn backoff(&self, failed: u32) -> Millis {
+        let exp = failed.saturating_sub(1).min(32);
+        self.initial_backoff_ms.saturating_mul(1u64 << exp).min(self.max_backoff_ms)
+    }
+}
+
+fn default_timeout() -> Millis {
+    30_000
+}
+
+/// An effect as the reducer emitted it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectSpec {
+    pub name: String,
+    #[serde(default)]
+    pub input: Json,
+    /// Action type appended with the output as payload on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_ok: Option<String>,
+    /// Action type appended with `{ error, attempts }` on final failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_err: Option<String>,
+    #[serde(default)]
+    pub retry: RetryPolicy,
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimerSpec {
+    pub key: String,
+    pub after_ms: Millis,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SendSpec {
+    pub to: EntityKey,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UpdateOutcome {
+    Ok { result: Json },
+    Err { error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateResult {
+    pub update_id: String,
+    #[serde(flatten)]
+    pub outcome: UpdateOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rejection {
+    pub seq: u64,
+    pub error: String,
+}
+
+/// Everything a transition produced besides the new state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    #[serde(default)]
+    pub effects: Vec<EffectSpec>,
+    #[serde(default)]
+    pub timers: Vec<TimerSpec>,
+    #[serde(default)]
+    pub cancel_timers: Vec<String>,
+    #[serde(default)]
+    pub sends: Vec<SendSpec>,
+    #[serde(default)]
+    pub update_results: Vec<UpdateResult>,
+    /// Items whose handler threw: consumed, state unchanged by them.
+    #[serde(default)]
+    pub rejected: Vec<Rejection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: u64,
+    pub schema: u32,
+    pub state: Json,
+}
+
+/// One committed transition kept since the last snapshot, so that a worker
+/// can rebuild the state by replaying it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub version: u64,
+    pub items: Vec<Item>,
+    pub outcome_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub at: Millis,
+    pub version: u64,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Json::is_null")]
+    pub detail: Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entity {
+    pub key: EntityKey,
+    pub version: u64,
+    pub next_seq: u64,
+    pub inbox: VecDeque<Item>,
+    pub snapshot: Option<Snapshot>,
+    pub log: Vec<LogEntry>,
+    pub log_bytes: u64,
+    /// The token of the last commit, to answer a retried commit.
+    pub last_commit_token: Option<u64>,
+    /// Client idempotency keys -> the seq they got. Bounded (oldest dropped).
+    pub dedup: BTreeMap<String, u64>,
+    pub dedup_order: VecDeque<String>,
+    pub blocked: Option<String>,
+    pub journal: VecDeque<JournalEntry>,
+}
+
+impl Entity {
+    pub fn new(key: EntityKey) -> Self {
+        Self {
+            key,
+            version: 0,
+            next_seq: 1,
+            inbox: VecDeque::new(),
+            snapshot: None,
+            log: Vec::new(),
+            log_bytes: 0,
+            last_commit_token: None,
+            dedup: BTreeMap::new(),
+            dedup_order: VecDeque::new(),
+            blocked: None,
+            journal: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub id: String,
+    pub entity: EntityKey,
+    pub spec: EffectSpec,
+    /// Failed attempts (errors and timeouts) recorded durably.
+    pub failures: u32,
+    pub ready_at: Millis,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Timer {
+    pub entity: EntityKey,
+    pub key: String,
+    pub fire_at: Millis,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateStatus {
+    Pending,
+    Done { outcome: UpdateOutcome, version: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRecord {
+    pub entity: EntityKey,
+    pub seq: u64,
+    pub status: UpdateStatus,
+}
+
+/// The durable image of the engine: what a checkpoint holds and what the WAL
+/// records rebuild. Only ordered maps, so that applying records is
+/// deterministic and checkpoints are byte-stable.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Durable {
+    pub epoch: u32,
+    pub entities: BTreeMap<EntityKey, Entity>,
+    pub effects: BTreeMap<String, Effect>,
+    /// (entity, timer key) -> timer.
+    pub timers: BTreeMap<(EntityKey, String), Timer>,
+    pub updates: BTreeMap<String, UpdateRecord>,
+    /// Finished updates, oldest first, to bound their retention.
+    pub done_updates: VecDeque<String>,
+}
+
+/// A durable change. The engine's state is a fold of these records over the
+/// last checkpoint; every reply is sent only after its records are fsynced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "r", rename_all = "snake_case")]
+pub enum Record {
+    /// Written at every start: fencing tokens embed the epoch.
+    Epoch { epoch: u32 },
+    /// A client action or update entered an inbox.
+    Enqueued {
+        entity: EntityKey,
+        at: Millis,
+        item: Item,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedup_key: Option<String>,
+    },
+    Committed {
+        entity: EntityKey,
+        at: Millis,
+        token: u64,
+        version: u64,
+        through_seq: u64,
+        outcome: Outcome,
+        outcome_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<Snapshot>,
+    },
+    Snapshotted { entity: EntityKey, at: Millis, snapshot: Snapshot },
+    EffectCompleted { effect_id: String, at: Millis, output: Json },
+    /// `next_ready_at: None` means the effect gave up.
+    EffectFailed {
+        effect_id: String,
+        at: Millis,
+        error: String,
+        next_ready_at: Option<Millis>,
+    },
+    TimerFired { entity: EntityKey, key: String, at: Millis },
+    Blocked { entity: EntityKey, at: Millis, reason: String },
+    Unblocked { entity: EntityKey, at: Millis },
+}
+
+// ---------------------------------------------------------------------------
+// Wire types (requests and replies), shared by the server and the clients.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Activation {
+    pub entity: EntityKey,
+    pub token: u64,
+    pub version: u64,
+    pub items: Vec<Item>,
+    pub through_seq: u64,
+    pub snapshot_required: bool,
+    pub lease_expires_at: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommitRequest {
+    pub entity: EntityKey,
+    pub token: u64,
+    pub base_version: u64,
+    pub through_seq: u64,
+    pub outcome: Outcome,
+    pub outcome_hash: String,
+    /// The state after the transition, sent when a snapshot is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StateBlob>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateBlob {
+    pub schema: u32,
+    pub state: Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommitReply {
+    pub version: u64,
+    /// True when this was a retry of a commit that had already landed.
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rehydration {
+    pub entity: EntityKey,
+    pub version: u64,
+    pub snapshot: Option<Snapshot>,
+    pub log: Vec<LogEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectTask {
+    pub effect_id: String,
+    pub entity: EntityKey,
+    pub name: String,
+    pub input: Json,
+    pub attempt: u32,
+    pub deadline: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EffectResult {
+    Ok { output: Json },
+    Err { error: String, retryable: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SendReply {
+    pub seq: u64,
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntityView {
+    pub entity: EntityKey,
+    pub version: u64,
+    pub inbox: Vec<Item>,
+    pub snapshot: Option<Snapshot>,
+    pub log_len: usize,
+    pub blocked: Option<String>,
+    pub leased: bool,
+    pub effects: Vec<Effect>,
+    pub timers: Vec<Timer>,
+}
