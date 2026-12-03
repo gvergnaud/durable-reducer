@@ -1,0 +1,10 @@
+[package]
+name = "durable-postgres"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+durable-engine = { path = "../engine" }
+postgres = "0.19"
+serde_json.workspace = true

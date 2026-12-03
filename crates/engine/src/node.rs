@@ -1,82 +1,388 @@
-//! The imperative shell around the engine: decide, persist (fsync), apply,
-//! reply. Crash-only: once a write or an fsync fails, the node is down for
-//! good and must be reopened from disk. It never retries an fsync.
+//! The imperative shell around the engine, in two parts:
+//!
+//! - `Core`: the engine plus the records not yet durable. A command is
+//!   decided and applied at once, its records queued, and its reply *gated*:
+//!   it carries the LSN that must be durable before anyone may see it (the
+//!   output gate). Reads are gated too, at the last applied record, since
+//!   they may show state that is not durable yet. Many commands queue
+//!   records while one append is in flight: that is group commit.
+//! - `Node`: a `Core` with its `Store`, for callers that persist each
+//!   command before the next (tests, the simulation, embedded use).
+//!
+//! Crash-only: once an append or a checkpoint fails, the core is down for
+//! good (its memory may be ahead of the store) and must be rebuilt from the
+//! store. It never retries an fsync or an ambiguous commit.
+//!
+//! Roles: a core recovered from a store is a follower; it applies the
+//! records it reads from the store and refuses commands. `lead` makes it the
+//! writer: it queues an `Epoch` record, and every reply after that waits for
+//! the epoch to be durable. If that append is fenced, another node leads.
 
-use crate::disk::Disk;
 use crate::engine::{Config, Engine, EngineError, Plan, UpdateReply};
 use crate::model::*;
-use crate::wal::{Wal, WalConfig, WalError};
+use crate::store::{Lsn, Recovered, Store, StoreError};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum NodeError {
     #[error(transparent)]
     Rejected(#[from] EngineError),
     #[error("node is down: {0}")]
     Down(String),
+    /// This node does not lead; `leader` is the address of the one that
+    /// does, when known.
+    #[error("not the leader{}", .leader.as_ref().map(|l| format!(" (leader: {l})")).unwrap_or_default())]
+    NotLeader { leader: Option<String> },
 }
 
-pub struct Node<D: Disk> {
+/// A reply that may be sent only once the store holds every record up to `lsn`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gated<T> {
+    pub lsn: Lsn,
+    pub result: Result<T, NodeError>,
+}
+
+impl<T> Gated<T> {
+    fn now(result: Result<T, NodeError>) -> Self {
+        Self { lsn: 0, result }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Follower,
+    Leader,
+}
+
+/// A batch of records to append at `first`, `first + 1`, ...
+#[derive(Debug)]
+pub struct Batch {
+    pub first: Lsn,
+    pub records: Vec<Record>,
+}
+
+impl Batch {
+    pub fn last(&self) -> Lsn {
+        self.first + self.records.len() as Lsn - 1
+    }
+}
+
+pub struct Core {
     pub engine: Engine,
-    wal: Wal<D>,
+    role: Role,
+    pending: Vec<Record>,
+    /// Last record applied in memory (durable or not).
+    applied: Lsn,
+    /// Last record handed to an append (in flight or done).
+    handed: Lsn,
+    /// Last record the store holds.
+    durable: Lsn,
     down: Option<String>,
+}
+
+impl Core {
+    /// A follower at the end of what the store holds.
+    pub fn recover(rec: Recovered, cfg: Config) -> Self {
+        let last = rec.last();
+        let mut engine = Engine::new(rec.image, cfg);
+        for r in &rec.records {
+            engine.apply(r);
+        }
+        Self {
+            engine,
+            role: Role::Follower,
+            pending: Vec::new(),
+            applied: last,
+            handed: last,
+            durable: last,
+            down: None,
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+    pub fn applied(&self) -> Lsn {
+        self.applied
+    }
+    pub fn durable(&self) -> Lsn {
+        self.durable
+    }
+    pub fn is_down(&self) -> Option<&str> {
+        self.down.as_deref()
+    }
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// A follower applies records the leader made durable.
+    pub fn follow(&mut self, records: &[Record]) {
+        assert_eq!(
+            self.role,
+            Role::Follower,
+            "only a follower applies others' records"
+        );
+        for r in records {
+            self.engine.apply(r);
+        }
+        self.applied += records.len() as Lsn;
+        self.handed = self.applied;
+        self.durable = self.applied;
+    }
+
+    /// Become the writer: queue a new epoch. Every reply from now on waits
+    /// for it, so nothing is served until the takeover is durable.
+    pub fn lead(&mut self) -> Lsn {
+        assert_eq!(self.role, Role::Follower);
+        self.role = Role::Leader;
+        let plan = self.engine.decide_epoch();
+        self.push(plan.records);
+        self.applied
+    }
+
+    fn push(&mut self, records: Vec<Record>) {
+        for r in records {
+            self.engine.apply(&r);
+            self.pending.push(r);
+            self.applied += 1;
+        }
+    }
+
+    fn check(&self) -> Result<(), NodeError> {
+        if let Some(why) = &self.down {
+            return Err(NodeError::Down(why.clone()));
+        }
+        if self.role != Role::Leader {
+            return Err(NodeError::NotLeader { leader: None });
+        }
+        Ok(())
+    }
+
+    fn run<R>(&mut self, decide: impl FnOnce(&Engine) -> Result<Plan<R>, EngineError>) -> Gated<R> {
+        if let Err(e) = self.check() {
+            return Gated::now(Err(e));
+        }
+        match decide(&self.engine) {
+            Ok(plan) => {
+                self.push(plan.records);
+                Gated {
+                    lsn: self.applied,
+                    result: Ok(plan.reply),
+                }
+            }
+            // A refusal may depend on state that is not durable yet.
+            Err(e) => Gated {
+                lsn: self.applied,
+                result: Err(e.into()),
+            },
+        }
+    }
+
+    fn read<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> Gated<R> {
+        if let Err(e) = self.check() {
+            return Gated::now(Err(e));
+        }
+        Gated {
+            lsn: self.applied,
+            result: Ok(f(&mut self.engine)),
+        }
+    }
+
+    /// The records to append next, if any.
+    pub fn take_batch(&mut self) -> Option<Batch> {
+        if self.pending.is_empty() || self.down.is_some() {
+            return None;
+        }
+        let first = self.handed + 1;
+        let records = std::mem::take(&mut self.pending);
+        self.handed += records.len() as Lsn;
+        Some(Batch { first, records })
+    }
+
+    /// The store holds every record up to `lsn`.
+    pub fn flushed(&mut self, lsn: Lsn) {
+        debug_assert!(lsn <= self.handed);
+        self.durable = self.durable.max(lsn);
+    }
+
+    /// An append or a checkpoint failed: down for good.
+    pub fn fail(&mut self, e: &StoreError) {
+        if self.down.is_none() {
+            self.down = Some(match e {
+                StoreError::Fenced(m) => format!("deposed: {m}"),
+                other => other.to_string(),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Commands
+    // ------------------------------------------------------------------
+
+    pub fn send(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        action: Action,
+        dedup_key: Option<String>,
+    ) -> Gated<SendReply> {
+        self.run(|e| e.decide_send(now, entity, action, dedup_key))
+    }
+
+    pub fn update(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        action: Action,
+        update_id: String,
+    ) -> Gated<UpdateReply> {
+        self.run(|e| e.decide_update(now, entity, action, update_id))
+    }
+
+    pub fn update_status(&mut self, update_id: &str) -> Gated<Option<UpdateReply>> {
+        self.read(|e| e.update_status(update_id))
+    }
+
+    pub fn poll_activation(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+    ) -> Gated<Option<Activation>> {
+        self.read(|e| e.poll_activation(now, worker, types))
+    }
+
+    pub fn rehydrate(&mut self, entity: &EntityKey) -> Gated<Rehydration> {
+        self.read(|e| e.rehydrate(entity))
+    }
+
+    pub fn commit(&mut self, now: Millis, req: CommitRequest) -> Gated<CommitReply> {
+        self.run(|e| e.decide_commit(now, req))
+    }
+
+    pub fn snapshot(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        version: u64,
+        blob: StateBlob,
+    ) -> Gated<bool> {
+        self.run(|e| e.decide_snapshot(now, entity, version, blob))
+    }
+
+    pub fn block(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Gated<()> {
+        self.run(|e| e.decide_block(now, entity, reason))
+    }
+
+    pub fn unblock(&mut self, now: Millis, entity: &EntityKey) -> Gated<()> {
+        self.run(|e| e.decide_unblock(now, entity))
+    }
+
+    pub fn poll_effect(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+    ) -> Gated<Option<EffectTask>> {
+        self.read(|e| e.poll_effect(now, worker, types))
+    }
+
+    pub fn heartbeat_effect(&mut self, now: Millis, effect_id: &str, attempt: u32) -> Gated<bool> {
+        self.read(|e| e.heartbeat_effect(now, effect_id, attempt))
+    }
+
+    pub fn complete_effect(
+        &mut self,
+        now: Millis,
+        effect_id: &str,
+        attempt: u32,
+        result: EffectResult,
+    ) -> Gated<bool> {
+        self.run(|e| Ok(e.decide_complete_effect(now, effect_id, attempt, result)))
+    }
+
+    pub fn tick(&mut self, now: Millis) -> Gated<()> {
+        self.run(|e| Ok(e.decide_tick(now)))
+    }
+
+    pub fn entity_view(&mut self, entity: &EntityKey) -> Gated<Option<EntityView>> {
+        self.read(|e| e.entity_view(entity))
+    }
+
+    pub fn journal(&mut self, entity: &EntityKey) -> Gated<Vec<JournalEntry>> {
+        self.read(|e| e.journal_of(entity))
+    }
+}
+
+/// Append what the core queued, then checkpoint if the store asks for it.
+/// The caller holds both (no command can run in between), so the image is
+/// exactly the fold of the records up to the durable LSN.
+pub fn flush_and_checkpoint<S: Store + ?Sized>(
+    core: &mut Core,
+    store: &mut S,
+) -> Result<(), NodeError> {
+    if let Some(batch) = core.take_batch() {
+        match store.append(batch.first, &batch.records) {
+            Ok(()) => core.flushed(batch.last()),
+            Err(e) => core.fail(&e),
+        }
+    }
+    if core.down.is_none() && store.wants_checkpoint() {
+        if let Err(e) = store.checkpoint(core.durable, &core.engine.d) {
+            core.fail(&e);
+        }
+    }
+    match &core.down {
+        Some(why) => Err(NodeError::Down(why.clone())),
+        None => Ok(()),
+    }
+}
+
+/// A core with its store, persisting every command before it returns.
+pub struct Node<S: Store> {
+    pub core: Core,
+    pub store: S,
     pub recovered_records: usize,
     pub truncated_bytes: u64,
 }
 
-impl<D: Disk> Node<D> {
-    /// Recover from disk and start a new epoch.
-    pub fn open(disk: D, cfg: Config, wal_cfg: WalConfig) -> Result<Self, NodeError> {
-        let (wal, rec) = Wal::open(disk, wal_cfg).map_err(|e| match e {
-            WalError::Io(e) => NodeError::Down(format!("recovery: {e}")),
-            WalError::Corrupt(m) => NodeError::Down(format!("recovery: corrupt: {m}")),
-        })?;
-        let mut engine = Engine::new(rec.durable, cfg);
-        for r in &rec.records {
-            engine.apply(r);
-        }
+impl<S: Store> Node<S> {
+    /// Recover from the store and lead: a single node, or tests.
+    pub fn open(mut store: S, cfg: Config) -> Result<Self, NodeError> {
+        let rec = store
+            .recover()
+            .map_err(|e| NodeError::Down(format!("recovery: {e}")))?;
+        let (recovered_records, truncated_bytes) = (rec.records.len(), rec.truncated_bytes);
+        let mut core = Core::recover(rec, cfg);
+        core.lead();
         let mut node = Self {
-            engine,
-            wal,
-            down: None,
-            recovered_records: rec.records.len(),
-            truncated_bytes: rec.truncated_bytes,
+            core,
+            store,
+            recovered_records,
+            truncated_bytes,
         };
-        let epoch = node.engine.decide_epoch();
-        node.run(epoch)?;
+        node.flush()?;
         Ok(node)
     }
 
+    pub fn engine(&self) -> &Engine {
+        &self.core.engine
+    }
+
     pub fn is_down(&self) -> Option<&str> {
-        self.down.as_deref()
+        self.core.is_down()
     }
 
-    fn alive(&self) -> Result<(), NodeError> {
-        match &self.down {
-            Some(why) => Err(NodeError::Down(why.clone())),
-            None => Ok(()),
-        }
+    pub fn flush(&mut self) -> Result<(), NodeError> {
+        flush_and_checkpoint(&mut self.core, &mut self.store)
     }
 
-    fn run<R>(&mut self, plan: Plan<R>) -> Result<R, NodeError> {
-        self.alive()?;
-        if !plan.records.is_empty() {
-            if let Err(e) = self.wal.append(&plan.records) {
-                let why = format!("wal append failed: {e}");
-                self.down = Some(why.clone());
-                return Err(NodeError::Down(why));
-            }
-            for r in &plan.records {
-                self.engine.apply(r);
-            }
-            if self.wal.needs_checkpoint() {
-                // The records are already durable, so the reply stands; but
-                // a failed checkpoint still takes the node down.
-                if let Err(e) = self.wal.checkpoint(&self.engine.d) {
-                    self.down = Some(format!("checkpoint failed: {e}"));
-                }
-            }
+    /// Run a command on the core, persist, and release its reply.
+    pub fn exec<T>(&mut self, f: impl FnOnce(&mut Core) -> Gated<T>) -> Result<T, NodeError> {
+        let gated = f(&mut self.core);
+        if gated.lsn > self.core.durable {
+            self.flush()?;
         }
-        Ok(plan.reply)
+        gated.result
     }
 
     pub fn send(
@@ -86,11 +392,8 @@ impl<D: Disk> Node<D> {
         action: Action,
         dedup_key: Option<String>,
     ) -> Result<SendReply, NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_send(now, entity, action, dedup_key)?;
-        self.run(plan)
+        self.exec(|c| c.send(now, entity, action, dedup_key))
     }
-
     pub fn update(
         &mut self,
         now: Millis,
@@ -98,37 +401,25 @@ impl<D: Disk> Node<D> {
         action: Action,
         update_id: String,
     ) -> Result<UpdateReply, NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_update(now, entity, action, update_id)?;
-        self.run(plan)
+        self.exec(|c| c.update(now, entity, action, update_id))
     }
-
-    pub fn update_status(&self, update_id: &str) -> Result<Option<UpdateReply>, NodeError> {
-        self.alive()?;
-        Ok(self.engine.update_status(update_id))
+    pub fn update_status(&mut self, update_id: &str) -> Result<Option<UpdateReply>, NodeError> {
+        self.exec(|c| c.update_status(update_id))
     }
-
     pub fn poll_activation(
         &mut self,
         now: Millis,
         worker: &str,
         types: &[String],
     ) -> Result<Option<Activation>, NodeError> {
-        self.alive()?;
-        Ok(self.engine.poll_activation(now, worker, types))
+        self.exec(|c| c.poll_activation(now, worker, types))
     }
-
-    pub fn rehydrate(&self, entity: &EntityKey) -> Result<Rehydration, NodeError> {
-        self.alive()?;
-        Ok(self.engine.rehydrate(entity))
+    pub fn rehydrate(&mut self, entity: &EntityKey) -> Result<Rehydration, NodeError> {
+        self.exec(|c| c.rehydrate(entity))
     }
-
     pub fn commit(&mut self, now: Millis, req: CommitRequest) -> Result<CommitReply, NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_commit(now, req)?;
-        self.run(plan)
+        self.exec(|c| c.commit(now, req))
     }
-
     pub fn snapshot(
         &mut self,
         now: Millis,
@@ -136,38 +427,35 @@ impl<D: Disk> Node<D> {
         version: u64,
         blob: StateBlob,
     ) -> Result<bool, NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_snapshot(now, entity, version, blob)?;
-        self.run(plan)
+        self.exec(|c| c.snapshot(now, entity, version, blob))
     }
-
-    pub fn block(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Result<(), NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_block(now, entity, reason)?;
-        self.run(plan)
+    pub fn block(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        reason: String,
+    ) -> Result<(), NodeError> {
+        self.exec(|c| c.block(now, entity, reason))
     }
-
     pub fn unblock(&mut self, now: Millis, entity: &EntityKey) -> Result<(), NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_unblock(now, entity)?;
-        self.run(plan)
+        self.exec(|c| c.unblock(now, entity))
     }
-
     pub fn poll_effect(
         &mut self,
         now: Millis,
         worker: &str,
         types: &[String],
     ) -> Result<Option<EffectTask>, NodeError> {
-        self.alive()?;
-        Ok(self.engine.poll_effect(now, worker, types))
+        self.exec(|c| c.poll_effect(now, worker, types))
     }
-
-    pub fn heartbeat_effect(&mut self, now: Millis, effect_id: &str, attempt: u32) -> Result<bool, NodeError> {
-        self.alive()?;
-        Ok(self.engine.heartbeat_effect(now, effect_id, attempt))
+    pub fn heartbeat_effect(
+        &mut self,
+        now: Millis,
+        effect_id: &str,
+        attempt: u32,
+    ) -> Result<bool, NodeError> {
+        self.exec(|c| c.heartbeat_effect(now, effect_id, attempt))
     }
-
     pub fn complete_effect(
         &mut self,
         now: Millis,
@@ -175,24 +463,15 @@ impl<D: Disk> Node<D> {
         attempt: u32,
         result: EffectResult,
     ) -> Result<bool, NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_complete_effect(now, effect_id, attempt, result);
-        self.run(plan)
+        self.exec(|c| c.complete_effect(now, effect_id, attempt, result))
     }
-
     pub fn tick(&mut self, now: Millis) -> Result<(), NodeError> {
-        self.alive()?;
-        let plan = self.engine.decide_tick(now);
-        self.run(plan)
+        self.exec(|c| c.tick(now))
     }
-
-    pub fn entity_view(&self, entity: &EntityKey) -> Result<Option<EntityView>, NodeError> {
-        self.alive()?;
-        Ok(self.engine.entity_view(entity))
+    pub fn entity_view(&mut self, entity: &EntityKey) -> Result<Option<EntityView>, NodeError> {
+        self.exec(|c| c.entity_view(entity))
     }
-
-    pub fn journal(&self, entity: &EntityKey) -> Result<Vec<JournalEntry>, NodeError> {
-        self.alive()?;
-        Ok(self.engine.journal_of(entity))
+    pub fn journal(&mut self, entity: &EntityKey) -> Result<Vec<JournalEntry>, NodeError> {
+        self.exec(|c| c.journal(entity))
     }
 }

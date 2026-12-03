@@ -62,7 +62,11 @@ fn handle(state: &Acct, item: &Item, out: &mut Outcome) -> Result<(Acct, Option<
                     input: json!({ "tag": id }),
                     on_ok: Some("notified".into()),
                     on_err: Some("notify_failed".into()),
-                    retry: RetryPolicy { max_attempts: 3, initial_backoff_ms: 50, max_backoff_ms: 400 },
+                    retry: RetryPolicy {
+                        max_attempts: 3,
+                        initial_backoff_ms: 50,
+                        max_backoff_ms: 400,
+                    },
                     timeout_ms: 300,
                 });
             }
@@ -70,7 +74,10 @@ fn handle(state: &Acct, item: &Item, out: &mut Outcome) -> Result<(Acct, Option<
                 out.timers.push(TimerSpec {
                     key: id.clone(),
                     after_ms: ms,
-                    action: Action { ty: "tick".into(), payload: json!({ "id": id }) },
+                    action: Action {
+                        ty: "tick".into(),
+                        payload: json!({ "id": id }),
+                    },
                 });
             }
         }
@@ -81,7 +88,10 @@ fn handle(state: &Acct, item: &Item, out: &mut Outcome) -> Result<(Acct, Option<
             st.applied.push(id.clone());
             out.sends.push(SendSpec {
                 to: EntityKey::new(TYPE, s(p, "to")),
-                action: Action { ty: "add".into(), payload: json!({ "id": format!("{id}>rx"), "n": n }) },
+                action: Action {
+                    ty: "add".into(),
+                    payload: json!({ "id": format!("{id}>rx"), "n": n }),
+                },
             });
         }
         "notified" => st.notified.push(s(p, "tag")),
@@ -112,7 +122,9 @@ fn reduce_batch(state: &Acct, items: &[Item]) -> (Acct, Outcome) {
                 if let Some(update_id) = &item.update_id {
                     outcome.update_results.push(UpdateResult {
                         update_id: update_id.clone(),
-                        outcome: UpdateOutcome::Ok { result: result.unwrap_or(Json::Null) },
+                        outcome: UpdateOutcome::Ok {
+                            result: result.unwrap_or(Json::Null),
+                        },
                     });
                 }
             }
@@ -121,7 +133,10 @@ fn reduce_batch(state: &Acct, items: &[Item]) -> (Acct, Outcome) {
                     update_id: update_id.clone(),
                     outcome: UpdateOutcome::Err { error },
                 }),
-                None => outcome.rejected.push(Rejection { seq: item.seq, error }),
+                None => outcome.rejected.push(Rejection {
+                    seq: item.seq,
+                    error,
+                }),
             },
         }
     }
@@ -141,17 +156,28 @@ fn hash(outcome: &Outcome) -> String {
 /// Snapshot + replay of the log, checking every outcome hash.
 fn rehydrate(r: &Rehydration) -> Acct {
     let (mut st, mut version) = match &r.snapshot {
-        Some(snap) => (serde_json::from_value(snap.state.clone()).unwrap(), snap.version),
+        Some(snap) => (
+            serde_json::from_value(snap.state.clone()).unwrap(),
+            snap.version,
+        ),
         None => (Acct::default(), 0),
     };
     for entry in &r.log {
         assert_eq!(entry.version, version + 1, "log versions are consecutive");
         let (next, outcome) = reduce_batch(&st, &entry.items);
-        assert_eq!(hash(&outcome), entry.outcome_hash, "replay diverged at v{}", entry.version);
+        assert_eq!(
+            hash(&outcome),
+            entry.outcome_hash,
+            "replay diverged at v{}",
+            entry.version
+        );
         st = next;
         version = entry.version;
     }
-    assert_eq!(version, r.version, "snapshot + log reach the entity version");
+    assert_eq!(
+        version, r.version,
+        "snapshot + log reach the entity version"
+    );
     st
 }
 
@@ -161,8 +187,18 @@ fn rehydrate(r: &Rehydration) -> Acct {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Send { entity: EntityKey, action: Action, id: String, acked: bool },
-    Update { entity: EntityKey, action: Action, id: String, registered: bool },
+    Send {
+        entity: EntityKey,
+        action: Action,
+        id: String,
+        acked: bool,
+    },
+    Update {
+        entity: EntityKey,
+        action: Action,
+        id: String,
+        registered: bool,
+    },
 }
 
 struct Client {
@@ -202,11 +238,14 @@ struct Faults {
     effect_slow: f64,
     duplicate_completion: f64,
     give_up: f64,
+    /// A reply waits for a later group commit instead of flushing now.
+    defer_flush: f64,
 }
 
 impl Faults {
     fn calm() -> Self {
         Faults {
+            defer_flush: 0.0,
             crash: 0.0,
             fsync_fail: 0.0,
             torn: 0.0,
@@ -254,13 +293,21 @@ struct Stats {
     pauses: u64,
     lost: u64,
     truncated_bytes: u64,
+    /// Replies held for a later group commit.
+    deferred: u64,
+}
+
+type SimNode = Node<Wal<SimDisk>>;
+
+fn open_node(disk: &SimDisk, cfg: &Config, wal_cfg: &WalConfig) -> Result<SimNode, NodeError> {
+    Node::open(Wal::new(disk.clone(), wal_cfg.clone()), cfg.clone())
 }
 
 struct Sim {
     rng: ChaCha8Rng,
     now: Millis,
     disk: SimDisk,
-    node: Option<Node<SimDisk>>,
+    node: Option<SimNode>,
     restart_at: Millis,
     cfg: Config,
     wal_cfg: WalConfig,
@@ -297,6 +344,7 @@ impl Sim {
             effect_slow: 0.1,
             duplicate_completion: 0.1,
             give_up: 0.05,
+            defer_flush: 0.3,
         };
         let cfg = Config {
             lease_ttl_ms: 500,
@@ -311,7 +359,7 @@ impl Sim {
             checkpoint_every_records: rng.gen_range(20..400),
             checkpoint_every_bytes: 1 << 20,
         };
-        let node = Some(Node::open(disk.clone(), cfg.clone(), wal_cfg.clone()).expect("first open"));
+        let node = Some(open_node(&disk, &cfg, &wal_cfg).expect("first open"));
         disk.set_faults(faults.fsync_fail, faults.torn);
         Sim {
             rng,
@@ -322,7 +370,12 @@ impl Sim {
             cfg,
             wal_cfg,
             faults,
-            clients: (0..4).map(|_| Client { op: None, next_at: 0 }).collect(),
+            clients: (0..4)
+                .map(|_| Client {
+                    op: None,
+                    next_at: 0,
+                })
+                .collect(),
             workers: (0..3)
                 .map(|i| Worker {
                     name: format!("w{i}"),
@@ -331,7 +384,12 @@ impl Sim {
                     down_until: 0,
                 })
                 .collect(),
-            runners: (0..2).map(|i| Runner { name: format!("r{i}"), task: None }).collect(),
+            runners: (0..2)
+                .map(|i| Runner {
+                    name: format!("r{i}"),
+                    task: None,
+                })
+                .collect(),
             oracle: Oracle::default(),
             stats: Stats::default(),
             op_counter: 0,
@@ -345,22 +403,40 @@ impl Sim {
 
     /// A call over the simulated network: the request may be lost before the
     /// node sees it, and the reply may be lost after the node acted on it.
-    fn call<T>(&mut self, f: impl FnOnce(&mut Node<SimDisk>, Millis) -> Result<T, NodeError>) -> Net<T> {
+    ///
+    /// Group commit: the node decides and applies at once, and its reply is
+    /// gated at an LSN. If that LSN is not durable yet, the node either
+    /// flushes now (with everything else pending) or keeps the reply waiting
+    /// for a later flush; the waiting reply is never delivered (the caller
+    /// sees a lost reply and retries), and a crash drops what is pending.
+    fn call<T>(&mut self, f: impl FnOnce(&mut Core, Millis) -> Gated<T>) -> Net<T> {
         if self.chance(self.faults.lost_request) {
             self.stats.lost += 1;
             return Net::Lost;
         }
         let now = self.now;
-        let Some(node) = self.node.as_mut() else { return Net::Lost };
-        let result = f(node, now);
+        let defer = self.chance(self.faults.defer_flush);
+        let Some(node) = self.node.as_mut() else {
+            return Net::Lost;
+        };
+        let gated = f(&mut node.core, now);
+        if gated.lsn > node.core.durable() {
+            if defer {
+                self.stats.deferred += 1;
+                return Net::Lost;
+            }
+            if node.flush().is_err() || gated.lsn > node.core.durable() {
+                return Net::Lost;
+            }
+        }
         if self.chance(self.faults.lost_reply) {
             self.stats.lost += 1;
             return Net::Lost;
         }
-        match result {
+        match gated.result {
             Ok(v) => Net::Ok(v),
             Err(NodeError::Rejected(e)) => Net::Rejected(e),
-            Err(NodeError::Down(_)) => Net::Lost,
+            Err(NodeError::Down(_) | NodeError::NotLeader { .. }) => Net::Lost,
         }
     }
 
@@ -385,10 +461,13 @@ impl Sim {
         }
         match &mut self.node {
             Some(node) => {
+                // The flusher catches up with the replies waiting on it, then
+                // timers and effect timeouts are due.
+                let _ = node.flush();
                 let _ = node.tick(self.now);
             }
             None if self.now >= self.restart_at => {
-                match Node::open(self.disk.clone(), self.cfg.clone(), self.wal_cfg.clone()) {
+                match open_node(&self.disk, &self.cfg, &self.wal_cfg) {
                     Ok(node) => {
                         self.stats.truncated_bytes += node.truncated_bytes;
                         self.node = Some(node);
@@ -427,7 +506,10 @@ impl Sim {
             0..=44 => {
                 let n = self.rng.gen_range(1..100);
                 let notify = self.rng.gen_bool(0.4);
-                let timer = self.rng.gen_bool(0.25).then(|| self.rng.gen_range(0..800u64));
+                let timer = self
+                    .rng
+                    .gen_bool(0.25)
+                    .then(|| self.rng.gen_range(0..800u64));
                 self.oracle.deltas.insert(id.clone(), (entity.clone(), n));
                 if notify {
                     self.oracle.notify_ids.insert(id.clone());
@@ -435,7 +517,11 @@ impl Sim {
                 if timer.is_some() {
                     self.oracle.timer_ids.insert(id.clone());
                 }
-                ("add", json!({ "id": id, "n": n, "notify": notify, "timer_ms": timer }), false)
+                (
+                    "add",
+                    json!({ "id": id, "n": n, "notify": notify, "timer_ms": timer }),
+                    false,
+                )
             }
             45..=64 => {
                 let to = (ei + self.rng.gen_range(1..ENTITIES)) % ENTITIES;
@@ -443,7 +529,11 @@ impl Sim {
                 self.oracle.deltas.insert(id.clone(), (entity.clone(), -n));
                 self.oracle.deltas.insert(format!("{id}>rx"), (key(to), n));
                 self.oracle.transfers.insert(id.clone(), key(to));
-                ("transfer", json!({ "id": id, "to": format!("a{to}"), "n": n }), false)
+                (
+                    "transfer",
+                    json!({ "id": id, "to": format!("a{to}"), "n": n }),
+                    false,
+                )
             }
             65..=71 => {
                 self.oracle.booms.insert(id.clone());
@@ -455,11 +545,24 @@ impl Sim {
             }
             _ => ("fail", json!({ "id": id }), true),
         };
-        let action = Action { ty: ty.into(), payload };
+        let action = Action {
+            ty: ty.into(),
+            payload,
+        };
         if update {
-            Op::Update { entity, action, id, registered: false }
+            Op::Update {
+                entity,
+                action,
+                id,
+                registered: false,
+            }
         } else {
-            Op::Send { entity, action, id, acked: false }
+            Op::Send {
+                entity,
+                action,
+                id,
+                acked: false,
+            }
         }
     }
 
@@ -475,7 +578,12 @@ impl Sim {
         };
         let mut done = false;
         let op = match op {
-            Op::Send { entity, action, id, acked } => {
+            Op::Send {
+                entity,
+                action,
+                id,
+                acked,
+            } => {
                 let (e, a, k) = (entity.clone(), action.clone(), id.clone());
                 match self.call(move |n, now| n.send(now, &e, a, Some(k))) {
                     Net::Ok(_) => {
@@ -485,23 +593,42 @@ impl Sim {
                     Net::Rejected(e) => panic!("send rejected: {e}"),
                     Net::Lost => {}
                 }
-                Op::Send { entity, action, id, acked }
+                Op::Send {
+                    entity,
+                    action,
+                    id,
+                    acked,
+                }
             }
-            Op::Update { entity, action, id, registered } => {
+            Op::Update {
+                entity,
+                action,
+                id,
+                registered,
+            } => {
                 let (e, a, u) = (entity.clone(), action.clone(), id.clone());
                 // Registering again is idempotent: it returns the status.
                 match self.call(move |n, now| n.update(now, &e, a, u)) {
                     Net::Ok(reply) => {
                         self.oracle.acked.insert(id.clone(), entity.clone());
                         if let UpdateReply::Done { outcome, .. } = reply {
-                            self.oracle.observed.entry(id.clone()).or_default().push(outcome);
+                            self.oracle
+                                .observed
+                                .entry(id.clone())
+                                .or_default()
+                                .push(outcome);
                             done = true;
                         }
                     }
                     Net::Rejected(e) => panic!("update rejected: {e}"),
                     Net::Lost => {}
                 }
-                Op::Update { entity, action, id, registered: registered || done }
+                Op::Update {
+                    entity,
+                    action,
+                    id,
+                    registered: registered || done,
+                }
             }
         };
         // Giving up leaves an op that may or may not have been applied: it
@@ -567,7 +694,10 @@ impl Sim {
             through_seq: act.through_seq,
             outcome_hash: hash(&outcome),
             outcome,
-            state: send_state.then(|| StateBlob { schema: 1, state: serde_json::to_value(&next).unwrap() }),
+            state: send_state.then(|| StateBlob {
+                schema: 1,
+                state: serde_json::to_value(&next).unwrap(),
+            }),
         };
         let at = if self.chance(self.faults.pause) {
             self.stats.pauses += 1;
@@ -575,7 +705,12 @@ impl Sim {
         } else {
             self.now + self.rng.gen_range(0..40)
         };
-        self.workers[w].pending = Some(PendingCommit { req, state: next, at, tries: 0 });
+        self.workers[w].pending = Some(PendingCommit {
+            req,
+            state: next,
+            at,
+            tries: 0,
+        });
     }
 
     fn try_commit(&mut self, w: usize) {
@@ -592,11 +727,20 @@ impl Sim {
                 } else {
                     self.stats.commits += 1;
                     for r in &p.req.outcome.update_results {
-                        let prev = self.oracle.committed_results.insert(r.update_id.clone(), r.outcome.clone());
-                        assert!(prev.is_none(), "update {} answered by two transitions", r.update_id);
+                        let prev = self
+                            .oracle
+                            .committed_results
+                            .insert(r.update_id.clone(), r.outcome.clone());
+                        assert!(
+                            prev.is_none(),
+                            "update {} answered by two transitions",
+                            r.update_id
+                        );
                     }
                 }
-                self.workers[w].cache.insert(p.req.entity.clone(), (reply.version, p.state));
+                self.workers[w]
+                    .cache
+                    .insert(p.req.entity.clone(), (reply.version, p.state));
             }
             Net::Rejected(_) => {
                 self.stats.stale_commits += 1;
@@ -604,7 +748,11 @@ impl Sim {
             }
             Net::Lost if p.tries < 4 => {
                 let at = self.now + self.rng.gen_range(10..300);
-                self.workers[w].pending = Some(PendingCommit { at, tries: p.tries + 1, ..p });
+                self.workers[w].pending = Some(PendingCommit {
+                    at,
+                    tries: p.tries + 1,
+                    ..p
+                });
             }
             Net::Lost => {
                 self.workers[w].cache.remove(&p.req.entity);
@@ -613,11 +761,18 @@ impl Sim {
     }
 
     fn graceful_snapshot(&mut self, w: usize) {
-        let Some((entity, (version, st))) = self.workers[w].cache.iter().next().map(|(k, v)| (k.clone(), v.clone()))
+        let Some((entity, (version, st))) = self.workers[w]
+            .cache
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
         else {
             return;
         };
-        let blob = StateBlob { schema: 1, state: serde_json::to_value(&st).unwrap() };
+        let blob = StateBlob {
+            schema: 1,
+            state: serde_json::to_value(&st).unwrap(),
+        };
         let _ = self.call(move |n, now| n.snapshot(now, &entity, version, blob));
     }
 
@@ -629,7 +784,11 @@ impl Sim {
                 return;
             }
             self.runners[r].task = None;
-            let times = if self.chance(self.faults.duplicate_completion) { 2 } else { 1 };
+            let times = if self.chance(self.faults.duplicate_completion) {
+                2
+            } else {
+                1
+            };
             for _ in 0..times {
                 let (id, attempt, res) = (task.effect_id.clone(), task.attempt, result.clone());
                 let _ = self.call(move |n, now| n.complete_effect(now, &id, attempt, res));
@@ -645,9 +804,14 @@ impl Sim {
         let tag = s(&task.input, "tag");
         *self.oracle.executed_tags.entry(tag.clone()).or_default() += 1;
         let result = if self.chance(self.faults.effect_error) {
-            EffectResult::Err { error: "provider said no".into(), retryable: self.rng.gen_bool(0.7) }
+            EffectResult::Err {
+                error: "provider said no".into(),
+                retryable: self.rng.gen_bool(0.7),
+            }
         } else {
-            EffectResult::Ok { output: json!({ "tag": tag }) }
+            EffectResult::Ok {
+                output: json!({ "tag": tag }),
+            }
         };
         let delay = if self.chance(self.faults.effect_slow) {
             self.rng.gen_range(300..900) // past the 300 ms timeout
@@ -680,7 +844,9 @@ impl Sim {
     }
 
     fn idle(&self) -> bool {
-        self.node.as_ref().is_some_and(|n| n.engine.is_quiescent())
+        self.node
+            .as_ref()
+            .is_some_and(|n| n.engine().is_quiescent() && !n.core.has_pending())
             && self.clients.iter().all(|c| c.op.is_none())
             && self.workers.iter().all(|w| w.pending.is_none())
             && self.runners.iter().all(|r| r.task.is_none())
@@ -701,7 +867,7 @@ impl Sim {
             }
             self.step();
         }
-        panic!("the system did not drain: node={:?} now={} restart_at={} clients={} workers={} runners={}", self.node.as_ref().map(|n| (n.engine.is_quiescent(), n.engine.d.effects.len(), n.engine.d.timers.len(), n.engine.d.entities.values().map(|e| e.inbox.len()).sum::<usize>())), self.now, self.restart_at, self.clients.iter().filter(|c| c.op.is_some()).count(), self.workers.iter().filter(|w| w.pending.is_some()).count(), self.runners.iter().filter(|r| r.task.is_some()).count());
+        panic!("the system did not drain: node={:?} now={} restart_at={} clients={} workers={} runners={}", self.node.as_ref().map(|n| (n.engine().is_quiescent(), n.engine().d.effects.len(), n.engine().d.timers.len(), n.engine().d.entities.values().map(|e| e.inbox.len()).sum::<usize>())), self.now, self.restart_at, self.clients.iter().filter(|c| c.op.is_some()).count(), self.workers.iter().filter(|w| w.pending.is_some()).count(), self.runners.iter().filter(|r| r.task.is_some()).count());
     }
 
     // --- the oracle ---------------------------------------------------------
@@ -709,7 +875,7 @@ impl Sim {
     fn check(&mut self) {
         // Restart once more from disk, so the checks read recovered state.
         self.crash_node();
-        let node = Node::open(self.disk.clone(), self.cfg.clone(), self.wal_cfg.clone()).expect("final recovery");
+        let mut node = open_node(&self.disk, &self.cfg, &self.wal_cfg).expect("final recovery");
         let mut states = BTreeMap::new();
         for i in 0..ENTITIES {
             let k = key(i);
@@ -720,7 +886,11 @@ impl Sim {
             for w in &self.workers {
                 if let Some((v, cached)) = w.cache.get(&k) {
                     if *v == r.version {
-                        assert_eq!(cached, &st, "{} cache of {k} differs from rehydration", w.name);
+                        assert_eq!(
+                            cached, &st,
+                            "{} cache of {k} differs from rehydration",
+                            w.name
+                        );
                     }
                 }
             }
@@ -730,14 +900,17 @@ impl Sim {
             }
             states.insert(k, st);
         }
-        assert!(node.engine.d.effects.is_empty(), "outbox drained");
-        assert!(node.engine.d.timers.is_empty(), "timers drained");
+        assert!(node.engine().d.effects.is_empty(), "outbox drained");
+        assert!(node.engine().d.timers.is_empty(), "timers drained");
 
         // Guarantee 2: no item applied twice, ever (acked or not).
         let mut applied: BTreeMap<String, EntityKey> = BTreeMap::new();
         for (k, st) in &states {
             for id in &st.applied {
-                assert!(applied.insert(id.clone(), k.clone()).is_none(), "{id} applied twice");
+                assert!(
+                    applied.insert(id.clone(), k.clone()).is_none(),
+                    "{id} applied twice"
+                );
             }
             let mut seen = BTreeSet::new();
             for t in st.notified.iter().chain(&st.notify_failed) {
@@ -759,50 +932,90 @@ impl Sim {
         }
         for (id, to) in &self.oracle.transfers {
             if applied.contains_key(id) {
-                assert_eq!(applied.get(&format!("{id}>rx")), Some(to), "send of {id} delivered once");
+                assert_eq!(
+                    applied.get(&format!("{id}>rx")),
+                    Some(to),
+                    "send of {id} delivered once"
+                );
             } else {
-                assert!(!applied.contains_key(&format!("{id}>rx")), "phantom send of {id}");
+                assert!(
+                    !applied.contains_key(&format!("{id}>rx")),
+                    "phantom send of {id}"
+                );
             }
         }
         // Guarantee 4: effects of committed transitions ran at least once and
         // their result was applied once; no effect ran for an uncommitted one.
-        for id in self.oracle.notify_ids.iter().filter(|id| applied.contains_key(*id)) {
+        for id in self
+            .oracle
+            .notify_ids
+            .iter()
+            .filter(|id| applied.contains_key(*id))
+        {
             let k = &applied[id];
             let st = &states[k];
-            let n = st.notified.iter().chain(&st.notify_failed).filter(|t| *t == id).count();
+            let n = st
+                .notified
+                .iter()
+                .chain(&st.notify_failed)
+                .filter(|t| *t == id)
+                .count();
             assert_eq!(n, 1, "result of notify({id}) applied once");
             // A success implies it ran. A final failure may come from
             // deliveries that were all lost and timed out: that is the
             // documented give-up path, not a lost effect.
             if st.notified.contains(id) {
-                assert!(self.oracle.executed_tags.get(id).copied().unwrap_or(0) >= 1, "notify({id}) ran");
+                assert!(
+                    self.oracle.executed_tags.get(id).copied().unwrap_or(0) >= 1,
+                    "notify({id}) ran"
+                );
             }
         }
         for tag in self.oracle.executed_tags.keys() {
-            assert!(applied.contains_key(tag), "effect {tag} ran but its transition never committed");
+            assert!(
+                applied.contains_key(tag),
+                "effect {tag} ran but its transition never committed"
+            );
         }
         // Guarantee 5: timers of committed transitions fired exactly once.
-        for id in self.oracle.timer_ids.iter().filter(|id| applied.contains_key(*id)) {
+        for id in self
+            .oracle
+            .timer_ids
+            .iter()
+            .filter(|id| applied.contains_key(*id))
+        {
             assert!(states[&applied[id]].ticks.contains(id), "timer {id} fired");
         }
         // Guarantee 6: every observation of an update, across retries and
         // crashes, is the result its transition recorded durably; and when a
         // worker knows it committed that transition, it is the one it computed.
         for (id, seen) in &self.oracle.observed {
-            let Some(UpdateReply::Done { outcome: truth, .. }) = node.engine.update_status(id) else {
+            let Some(UpdateReply::Done { outcome: truth, .. }) = node.engine().update_status(id)
+            else {
                 panic!("update {id} was observed done but is not done after recovery");
             };
             if let Some(computed) = self.oracle.committed_results.get(id) {
-                assert_eq!(computed, &truth, "update {id}: recorded result is the computed one");
+                assert_eq!(
+                    computed, &truth,
+                    "update {id}: recorded result is the computed one"
+                );
             }
             for o in seen {
                 assert_eq!(o, &truth, "update {id} result");
             }
         }
-        for id in self.oracle.acked.keys().filter(|id| self.oracle.deltas.get(*id).is_some_and(|d| d.1 == 0)) {
+        for id in self
+            .oracle
+            .acked
+            .keys()
+            .filter(|id| self.oracle.deltas.get(*id).is_some_and(|d| d.1 == 0))
+        {
             if !id.contains('>') {
                 assert!(
-                    matches!(node.engine.update_status(id), Some(UpdateReply::Done { .. })),
+                    matches!(
+                        node.engine().update_status(id),
+                        Some(UpdateReply::Done { .. })
+                    ),
                     "acknowledged update {id} is answered"
                 );
             }
@@ -820,7 +1033,10 @@ fn run_seed(seed: u64, steps: u64) -> Stats {
     sim.run(steps);
     sim.check();
     let disk = sim.disk.stats();
-    sim.stats.fsync_crashes = sim.stats.fsync_crashes.max(disk.fsync_failures.min(sim.stats.fsync_crashes));
+    sim.stats.fsync_crashes = sim
+        .stats
+        .fsync_crashes
+        .max(disk.fsync_failures.min(sim.stats.fsync_crashes));
     sim.stats
 }
 
@@ -858,6 +1074,7 @@ fn simulation() {
         total.pauses += stats.pauses;
         total.lost += stats.lost;
         total.truncated_bytes += stats.truncated_bytes;
+        total.deferred += stats.deferred;
     }
     eprintln!("{} seeds: {total:#?}", seeds.len());
 }
@@ -866,5 +1083,9 @@ fn simulation() {
 fn same_seed_same_run() {
     let a = run_seed(7, 1_500);
     let b = run_seed(7, 1_500);
-    assert_eq!(format!("{a:?}"), format!("{b:?}"), "the simulation is deterministic");
+    assert_eq!(
+        format!("{a:?}"),
+        format!("{b:?}"),
+        "the simulation is deterministic"
+    );
 }

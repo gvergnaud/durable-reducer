@@ -5,25 +5,39 @@ use durable_engine::disk::{Disk, SimDisk};
 use durable_engine::*;
 use serde_json::json;
 
-fn open(disk: &SimDisk, checkpoint_every: u64) -> Node<SimDisk> {
-    let wal = WalConfig { checkpoint_every_records: checkpoint_every, checkpoint_every_bytes: 1 << 30 };
-    Node::open(disk.clone(), Config::default(), wal).expect("open")
+type SimNode = Node<Wal<SimDisk>>;
+
+fn open(disk: &SimDisk, checkpoint_every: u64) -> SimNode {
+    let wal = WalConfig {
+        checkpoint_every_records: checkpoint_every,
+        checkpoint_every_bytes: 1 << 30,
+    };
+    Node::open(Wal::new(disk.clone(), wal), Config::default()).expect("open")
 }
 
 fn add(n: i64) -> Action {
-    Action { ty: "add".into(), payload: json!({ "n": n }) }
+    Action {
+        ty: "add".into(),
+        payload: json!({ "n": n }),
+    }
 }
 
 fn acct() -> EntityKey {
     EntityKey::new("acct", "a")
 }
 
-fn inbox_len(node: &Node<SimDisk>) -> usize {
-    node.entity_view(&acct()).unwrap().map_or(0, |v| v.inbox.len())
+fn inbox_len(node: &mut SimNode) -> usize {
+    node.entity_view(&acct())
+        .unwrap()
+        .map_or(0, |v| v.inbox.len())
 }
 
 fn segments(disk: &SimDisk) -> Vec<String> {
-    disk.list().unwrap().into_iter().filter(|n| n.starts_with("wal-")).collect()
+    disk.list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("wal-"))
+        .collect()
 }
 
 #[test]
@@ -31,11 +45,12 @@ fn acknowledged_writes_survive_power_loss() {
     let disk = SimDisk::new(1);
     let mut node = open(&disk, 1_000);
     for i in 0..10 {
-        node.send(1, &acct(), add(i), Some(format!("k{i}"))).unwrap();
+        node.send(1, &acct(), add(i), Some(format!("k{i}")))
+            .unwrap();
     }
     disk.crash();
-    let node = open(&disk, 1_000);
-    assert_eq!(inbox_len(&node), 10);
+    let mut node = open(&disk, 1_000);
+    assert_eq!(inbox_len(&mut node), 10);
 }
 
 #[test]
@@ -51,8 +66,8 @@ fn a_torn_tail_is_truncated() {
     let mut d = disk.clone();
     d.append(&last, &[42, 0, 0, 0, 1, 2, 3]).unwrap();
     d.sync(&last).unwrap();
-    let node = open(&disk, 1_000);
-    assert_eq!(inbox_len(&node), 3);
+    let mut node = open(&disk, 1_000);
+    assert_eq!(inbox_len(&mut node), 3);
     assert_eq!(node.truncated_bytes, 7);
 }
 
@@ -73,7 +88,12 @@ fn corruption_in_a_sealed_segment_refuses_to_start() {
     d.write(&first, &bytes).unwrap();
     d.sync(&first).unwrap();
     d.sync_dir().unwrap();
-    let err = Node::open(disk.clone(), Config::default(), WalConfig::default()).err().expect("must refuse");
+    let err = Node::open(
+        Wal::new(disk.clone(), WalConfig::default()),
+        Config::default(),
+    )
+    .err()
+    .expect("must refuse");
     assert!(err.to_string().contains("corrupt"), "{err}");
 }
 
@@ -86,15 +106,21 @@ fn a_failed_fsync_takes_the_node_down_and_loses_nothing_acknowledged() {
     let err = node.send(2, &acct(), add(2), Some("b".into())).unwrap_err();
     assert!(matches!(err, NodeError::Down(_)));
     // Crash-only: no retry of the fsync, every later call fails too.
-    assert!(matches!(node.send(3, &acct(), add(3), None), Err(NodeError::Down(_))));
+    assert!(matches!(
+        node.send(3, &acct(), add(3), None),
+        Err(NodeError::Down(_))
+    ));
     disk.set_faults(0.0, 0.0);
     disk.crash();
     let mut node = open(&disk, 1_000);
-    let n = inbox_len(&node);
-    assert!(n == 1 || n == 2, "the acknowledged send is kept; the failed one may or may not be");
+    let n = inbox_len(&mut node);
+    assert!(
+        n == 1 || n == 2,
+        "the acknowledged send is kept; the failed one may or may not be"
+    );
     // The client retries "b" with its key: it lands exactly once.
     node.send(4, &acct(), add(2), Some("b".into())).unwrap();
-    assert_eq!(inbox_len(&node), 2);
+    assert_eq!(inbox_len(&mut node), 2);
 }
 
 #[test]
@@ -107,8 +133,8 @@ fn recovery_from_a_checkpoint_plus_segments() {
     assert!(disk.list().unwrap().contains(&"checkpoint".to_string()));
     assert!(segments(&disk).len() <= 2, "covered segments are deleted");
     disk.crash();
-    let node = open(&disk, 7);
-    assert_eq!(inbox_len(&node), 50);
+    let mut node = open(&disk, 7);
+    assert_eq!(inbox_len(&mut node), 50);
 }
 
 fn commit_for(act: &Activation) -> CommitRequest {
@@ -132,7 +158,10 @@ fn a_token_from_before_a_restart_is_refused() {
     disk.crash();
     let mut node = open(&disk, 1_000);
     let new = node.poll_activation(3, "w2", &[]).unwrap().unwrap();
-    assert_ne!(old.token, new.token, "the epoch makes tokens unique across restarts");
+    assert_ne!(
+        old.token, new.token,
+        "the epoch makes tokens unique across restarts"
+    );
     let err = node.commit(4, commit_for(&old)).unwrap_err();
     assert!(matches!(err, NodeError::Rejected(EngineError::StaleLease)));
     node.commit(5, commit_for(&new)).unwrap();
@@ -144,7 +173,10 @@ fn an_expired_lease_goes_to_the_next_worker_and_fences_the_first() {
     let mut node = open(&disk, 1_000);
     node.send(1, &acct(), add(1), None).unwrap();
     let paused = node.poll_activation(10, "w1", &[]).unwrap().unwrap();
-    assert!(node.poll_activation(11, "w2", &[]).unwrap().is_none(), "leased");
+    assert!(
+        node.poll_activation(11, "w2", &[]).unwrap().is_none(),
+        "leased"
+    );
     let ttl = Config::default().lease_ttl_ms;
     let next = node.poll_activation(10 + ttl, "w2", &[]).unwrap().unwrap();
     node.commit(10 + ttl + 1, commit_for(&next)).unwrap();
@@ -172,15 +204,19 @@ fn timers_fire_once_and_not_early() {
     node.send(1, &acct(), add(1), None).unwrap();
     let act = node.poll_activation(2, "w1", &[]).unwrap().unwrap();
     let mut req = commit_for(&act);
-    req.outcome.timers.push(TimerSpec { key: "t".into(), after_ms: 100, action: add(5) });
+    req.outcome.timers.push(TimerSpec {
+        key: "t".into(),
+        after_ms: 100,
+        action: add(5),
+    });
     node.commit(10, req).unwrap();
     node.tick(109).unwrap();
-    assert_eq!(inbox_len(&node), 0, "not before fire_at");
+    assert_eq!(inbox_len(&mut node), 0, "not before fire_at");
     node.tick(110).unwrap();
     node.tick(500).unwrap();
-    assert_eq!(inbox_len(&node), 1, "fired once");
+    assert_eq!(inbox_len(&mut node), 1, "fired once");
     disk.crash();
     let mut node = open(&disk, 1_000);
     node.tick(1_000).unwrap();
-    assert_eq!(inbox_len(&node), 1, "not again after a restart");
+    assert_eq!(inbox_len(&mut node), 1, "not again after a restart");
 }

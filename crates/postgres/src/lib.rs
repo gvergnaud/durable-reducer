@@ -1,0 +1,382 @@
+//! The Postgres adapter of the `Store` and `Leadership` ports.
+//!
+//! Three tables, named after a prefix so several clusters (or tests) share a
+//! database:
+//!
+//! - `<p>_log (lsn bigint primary key, record bytea)`: the records. The
+//!   primary key is the fence: an append whose first LSN is taken fails with
+//!   a unique violation and writes nothing (one transaction per batch).
+//! - `<p>_checkpoint (id = 1, lsn, image bytea)`: the engine's durable image
+//!   at `lsn`. Writing one drops the records the *previous* checkpoint
+//!   covered, so a follower a little behind can still read the records it
+//!   misses instead of reloading the whole image.
+//! - `<p>_leader (id = 1, node, addr, expires_at)`: the leader lease, granted
+//!   by the database's clock (`now()`), never by the nodes' clocks.
+//!
+//! Records and images are stored as JSON bytes (`bytea`, not `jsonb`): the
+//! state's key order must survive, see the TypeScript and Python SDKs.
+//!
+//! Durability is Postgres's: a commit is acknowledged once Postgres says so.
+//! Run it with `synchronous_commit = on`, and for HA with a synchronous
+//! standby (`synchronous_standby_names`): an asynchronous failover can lose
+//! acknowledged commits, and no protocol on top can get them back.
+//!
+//! Any error other than the unique violation is ambiguous (a lost
+//! connection during COMMIT may or may not have committed): the node stops
+//! and recovers from the database.
+
+use durable_engine::{
+    Durable, Leader, Leadership, Lsn, Record, Recovered, Store, StoreError, Tail,
+};
+use postgres::error::SqlState;
+use postgres::{Client, IsolationLevel, NoTls};
+
+#[derive(Clone, Debug)]
+pub struct PgConfig {
+    /// A libpq connection string, `host=... user=... password=... dbname=...`
+    /// or `postgres://user:password@host:port/db`.
+    pub url: String,
+    /// Table name prefix, `[a-z_][a-z0-9_]*`.
+    pub prefix: String,
+    pub checkpoint_every_records: u64,
+    pub checkpoint_every_bytes: u64,
+}
+
+impl PgConfig {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            prefix: "durable".into(),
+            checkpoint_every_records: 50_000,
+            checkpoint_every_bytes: 64 << 20,
+        }
+    }
+}
+
+pub struct PgStore {
+    cfg: PgConfig,
+    client: Option<Client>,
+    records_since_checkpoint: u64,
+    bytes_since_checkpoint: u64,
+    t_log: String,
+    t_checkpoint: String,
+    t_leader: String,
+}
+
+fn io(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Io(e.to_string())
+}
+
+fn corrupt(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Corrupt(e.to_string())
+}
+
+fn valid_prefix(p: &str) -> bool {
+    let mut chars = p.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && p.len() <= 40
+}
+
+impl PgStore {
+    /// Connects lazily: nothing happens until the first call.
+    pub fn new(cfg: PgConfig) -> Result<Self, StoreError> {
+        if !valid_prefix(&cfg.prefix) {
+            return Err(StoreError::Io(format!("bad table prefix {:?}", cfg.prefix)));
+        }
+        let p = cfg.prefix.clone();
+        Ok(Self {
+            cfg,
+            client: None,
+            records_since_checkpoint: 0,
+            bytes_since_checkpoint: 0,
+            t_log: format!("{p}_log"),
+            t_checkpoint: format!("{p}_checkpoint"),
+            t_leader: format!("{p}_leader"),
+        })
+    }
+
+    /// The connection, opened (and the tables created) if needed. A broken
+    /// connection is dropped by `run`, so the next call opens a new one.
+    fn client(&mut self) -> Result<&mut Client, StoreError> {
+        if self.client.as_ref().is_some_and(|c| c.is_closed()) {
+            self.client = None;
+        }
+        if self.client.is_none() {
+            let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
+            let lock_key = i64::from(crc(self.cfg.prefix.as_bytes()));
+            let ddl = format!(
+                "SELECT pg_advisory_xact_lock({lock_key});
+                 CREATE TABLE IF NOT EXISTS {log} (lsn BIGINT PRIMARY KEY, record BYTEA NOT NULL);
+                 CREATE TABLE IF NOT EXISTS {cp} (
+                     id INT PRIMARY KEY CHECK (id = 1),
+                     lsn BIGINT NOT NULL,
+                     prev_lsn BIGINT NOT NULL,
+                     image BYTEA NOT NULL);
+                 CREATE TABLE IF NOT EXISTS {leader} (
+                     id INT PRIMARY KEY CHECK (id = 1),
+                     node TEXT NOT NULL,
+                     addr TEXT NOT NULL,
+                     expires_at TIMESTAMPTZ NOT NULL);",
+                log = self.t_log,
+                cp = self.t_checkpoint,
+                leader = self.t_leader,
+            );
+            let mut tx = c.transaction().map_err(io)?;
+            tx.batch_execute(&ddl).map_err(io)?;
+            tx.commit().map_err(io)?;
+            self.client = Some(c);
+        }
+        Ok(self.client.as_mut().unwrap())
+    }
+
+    fn run<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let r = f(self);
+        if matches!(r, Err(StoreError::Io(_))) {
+            // Do not reuse a connection after an error: its state is unknown.
+            self.client = None;
+        }
+        r
+    }
+
+    /// Checkpoint and records after `after` (or after the checkpoint), in one
+    /// consistent snapshot.
+    fn read(
+        &mut self,
+        after: Option<Lsn>,
+        max: usize,
+    ) -> Result<(Option<(Lsn, Vec<u8>)>, Vec<(Lsn, Vec<u8>)>), StoreError> {
+        let (t_log, t_cp) = (self.t_log.clone(), self.t_checkpoint.clone());
+        let c = self.client()?;
+        let mut tx = c
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(io)?;
+        let cp = tx
+            .query_opt(&format!("SELECT lsn, image FROM {t_cp} WHERE id = 1"), &[])
+            .map_err(io)?
+            .map(|row| (row.get::<_, i64>(0) as Lsn, row.get::<_, Vec<u8>>(1)));
+        let cp_lsn = cp.as_ref().map_or(0, |c| c.0);
+        let from = after.unwrap_or(cp_lsn);
+        let limit = i64::try_from(max).unwrap_or(i64::MAX);
+        let rows = tx
+            .query(
+                &format!("SELECT lsn, record FROM {t_log} WHERE lsn > $1 ORDER BY lsn LIMIT $2"),
+                &[&(from as i64), &limit],
+            )
+            .map_err(io)?;
+        tx.commit().map_err(io)?;
+        let records = rows
+            .into_iter()
+            .map(|r| (r.get::<_, i64>(0) as Lsn, r.get::<_, Vec<u8>>(1)))
+            .collect();
+        // The image is only needed when recovering from it.
+        let cp = if after.is_none() || after.is_some_and(|a| a < cp_lsn) {
+            cp
+        } else {
+            None
+        };
+        Ok((cp, records))
+    }
+
+    /// Wipe this prefix's tables (tests).
+    pub fn reset(&mut self) -> Result<(), StoreError> {
+        let sql = format!(
+            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
+            self.t_log, self.t_checkpoint, self.t_leader
+        );
+        self.client = None;
+        let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
+        c.batch_execute(&sql).map_err(io)
+    }
+}
+
+fn crc(bytes: &[u8]) -> i32 {
+    // FNV-1a folded to 32 bits: a stable advisory lock key per prefix.
+    let mut h: u32 = 0x811c9dc5;
+    for b in bytes {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x01000193);
+    }
+    h as i32
+}
+
+/// Parse records that must sit at `first`, `first + 1`, ... with no gap.
+fn parse(first: Lsn, rows: Vec<(Lsn, Vec<u8>)>) -> Result<Vec<Record>, StoreError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, (lsn, bytes)) in rows.into_iter().enumerate() {
+        let expected = first + i as Lsn;
+        if lsn != expected {
+            return Err(corrupt(format!(
+                "log has a gap: expected lsn {expected}, found {lsn}"
+            )));
+        }
+        out.push(
+            serde_json::from_slice(&bytes).map_err(|e| corrupt(format!("record {lsn}: {e}")))?,
+        );
+    }
+    Ok(out)
+}
+
+fn image(lsn: Lsn, bytes: &[u8]) -> Result<Durable, StoreError> {
+    serde_json::from_slice(bytes).map_err(|e| corrupt(format!("checkpoint {lsn}: {e}")))
+}
+
+impl Store for PgStore {
+    fn recover(&mut self) -> Result<Recovered, StoreError> {
+        self.run(|s| {
+            let (cp, rows) = s.read(None, usize::MAX)?;
+            let (base, durable) = match cp {
+                Some((lsn, bytes)) => (lsn, image(lsn, &bytes)?),
+                None => (0, Durable::default()),
+            };
+            let records = parse(base + 1, rows)?;
+            s.records_since_checkpoint = records.len() as u64;
+            s.bytes_since_checkpoint = 0;
+            Ok(Recovered {
+                base,
+                image: durable,
+                records,
+                truncated_bytes: 0,
+            })
+        })
+    }
+
+    fn append(&mut self, first: Lsn, records: &[Record]) -> Result<(), StoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut lsns = Vec::with_capacity(records.len());
+        let mut bodies = Vec::with_capacity(records.len());
+        let mut bytes = 0;
+        for (i, r) in records.iter().enumerate() {
+            let body = serde_json::to_vec(r).map_err(io)?;
+            bytes += body.len() as u64;
+            lsns.push((first + i as Lsn) as i64);
+            bodies.push(body);
+        }
+        self.run(|s| {
+            let t_log = s.t_log.clone();
+            let c = s.client()?;
+            let sql = format!(
+                "INSERT INTO {t_log} (lsn, record) SELECT * FROM UNNEST($1::int8[], $2::bytea[])"
+            );
+            match c.execute(&sql, &[&lsns, &bodies]) {
+                Ok(_) => {}
+                Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
+                    return Err(StoreError::Fenced(format!(
+                        "lsn {first} is taken: another node leads"
+                    )));
+                }
+                Err(e) => return Err(io(e)),
+            }
+            s.records_since_checkpoint += records.len() as u64;
+            s.bytes_since_checkpoint += bytes;
+            Ok(())
+        })
+    }
+
+    fn read_after(&mut self, after: Lsn, max: usize) -> Result<Tail, StoreError> {
+        self.run(|s| {
+            let (cp, rows) = s.read(Some(after), max)?;
+            if rows.first().is_some_and(|(lsn, _)| *lsn == after + 1)
+                || (rows.is_empty() && cp.is_none())
+            {
+                return Ok(Tail::Records(parse(after + 1, rows)?));
+            }
+            // What follows `after` was folded into a checkpoint and dropped.
+            match cp {
+                Some(_) => {
+                    let rec = s.recover()?;
+                    Ok(Tail::Reset(rec))
+                }
+                None => Err(corrupt(format!("log has a gap after lsn {after}"))),
+            }
+        })
+    }
+
+    fn wants_checkpoint(&self) -> bool {
+        self.records_since_checkpoint >= self.cfg.checkpoint_every_records
+            || self.bytes_since_checkpoint >= self.cfg.checkpoint_every_bytes
+    }
+
+    fn checkpoint(&mut self, lsn: Lsn, durable: &Durable) -> Result<(), StoreError> {
+        let body = serde_json::to_vec(durable).map_err(io)?;
+        self.run(|s| {
+            let (t_log, t_cp) = (s.t_log.clone(), s.t_checkpoint.clone());
+            let c = s.client()?;
+            let mut tx = c.transaction().map_err(io)?;
+            let prev: i64 = tx
+                .query_opt(
+                    &format!("SELECT lsn FROM {t_cp} WHERE id = 1 FOR UPDATE"),
+                    &[],
+                )
+                .map_err(io)?
+                .map_or(0, |r| r.get(0));
+            if prev >= lsn as i64 {
+                // A newer checkpoint exists (a deposed node is late): keep it.
+                tx.rollback().map_err(io)?;
+                return Ok(());
+            }
+            tx.execute(
+                &format!(
+                    "INSERT INTO {t_cp} (id, lsn, prev_lsn, image) VALUES (1, $1, $2, $3)
+                     ON CONFLICT (id) DO UPDATE SET lsn = $1, prev_lsn = $2, image = $3"
+                ),
+                &[&(lsn as i64), &prev, &body],
+            )
+            .map_err(io)?;
+            tx.execute(&format!("DELETE FROM {t_log} WHERE lsn <= $1"), &[&prev])
+                .map_err(io)?;
+            tx.commit().map_err(io)?;
+            s.records_since_checkpoint = 0;
+            s.bytes_since_checkpoint = 0;
+            Ok(())
+        })
+    }
+}
+
+impl Leadership for PgStore {
+    fn acquire(&mut self, node: &str, addr: &str, ttl_ms: u64) -> Result<Leader, StoreError> {
+        let ttl = ttl_ms as f64;
+        self.run(|s| {
+            let t = s.t_leader.clone();
+            let c = s.client()?;
+            let sql = format!(
+                "INSERT INTO {t} (id, node, addr, expires_at)
+                 VALUES (1, $1, $2, clock_timestamp() + $3 * interval '1 millisecond')
+                 ON CONFLICT (id) DO UPDATE
+                   SET node = EXCLUDED.node, addr = EXCLUDED.addr, expires_at = EXCLUDED.expires_at
+                   WHERE {t}.node = EXCLUDED.node OR {t}.expires_at < clock_timestamp()"
+            );
+            c.execute(&sql, &[&node, &addr, &ttl]).map_err(io)?;
+            let row = c
+                .query_one(&format!("SELECT node, addr FROM {t} WHERE id = 1"), &[])
+                .map_err(io)?;
+            Ok(Leader {
+                node: row.get(0),
+                addr: row.get(1),
+            })
+        })
+    }
+
+    fn release(&mut self, node: &str) -> Result<(), StoreError> {
+        self.run(|s| {
+            let t = s.t_leader.clone();
+            let c = s.client()?;
+            c.execute(
+                &format!("UPDATE {t} SET expires_at = clock_timestamp() - interval '1 second' WHERE node = $1"),
+                &[&node],
+            )
+            .map_err(io)?;
+            Ok(())
+        })
+    }
+}

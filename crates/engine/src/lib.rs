@@ -3,16 +3,21 @@
 //!
 //! - [`model`]: plain data (entities, records, wire types).
 //! - [`engine`]: the deterministic core (`decide_*` and `apply`).
-//! - [`wal`] and [`disk`]: the write-ahead log behind a disk port.
-//! - [`node`]: the shell that persists before it replies.
+//! - [`store`]: the storage port (a log of records at LSNs, checkpoints,
+//!   leader election), with the file WAL ([`wal`] on a [`disk`]) and a
+//!   simulated shared database ([`simstore`]) as adapters.
+//! - [`node`]: the shell: gated replies, group commit, roles.
 
 pub mod disk;
 pub mod engine;
 pub mod model;
 pub mod node;
+pub mod simstore;
+pub mod store;
 pub mod wal;
 
 pub use engine::{Config, Engine, EngineError, UpdateReply};
 pub use model::*;
-pub use node::{Node, NodeError};
+pub use node::{flush_and_checkpoint, Batch, Core, Gated, Node, NodeError, Role};
+pub use store::{Leader, Leadership, Lsn, Recovered, Store, StoreError, Tail};
 pub use wal::{Wal, WalConfig};

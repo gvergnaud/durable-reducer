@@ -6,7 +6,23 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "== rust: engine, WAL, simulation (${SIM_SEEDS:-150} seeds), kill -9"
+echo "== postgres (docker) for the Postgres store and HA tests"
+# A throwaway Postgres 16 on port 55432, reused between runs. Set
+# DURABLE_PG_URL yourself to use another one.
+if [ -z "${DURABLE_PG_URL:-}" ]; then
+  if ! docker ps --format '{{.Names}}' | grep -qx durable-pg; then
+    docker rm -f durable-pg >/dev/null 2>&1 || true
+    docker run -d --name durable-pg -e POSTGRES_PASSWORD=durable -e POSTGRES_USER=durable \
+      -e POSTGRES_DB=durable -p 55432:5432 postgres:16 >/dev/null
+  fi
+  for _ in $(seq 1 60); do
+    docker exec durable-pg pg_isready -U durable -q 2>/dev/null && break
+    sleep 0.5
+  done
+  export DURABLE_PG_URL="postgres://durable:durable@127.0.0.1:55432/durable"
+fi
+
+echo "== rust: engine, WAL, simulation (${SIM_SEEDS:-150} seeds), Postgres store, kill -9"
 cargo test --workspace --exclude durable-node --exclude durable-python --release
 
 echo "== typescript sdk"

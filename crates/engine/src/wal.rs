@@ -1,27 +1,24 @@
 //! The write-ahead log: segment files of checksummed records, plus a
-//! checkpoint of the engine's durable image that bounds recovery.
+//! checkpoint of the engine's durable image that bounds recovery. The
+//! single-node adapter of the `Store` port, on a real or simulated disk.
 //!
 //! Frame: `[len: u32 LE][crc32(json): u32 LE][json]`.
 //!
 //! Recovery reads the checkpoint, then the segments after it. A bad frame at
 //! the tail of the last segment is a torn write that was never acknowledged:
 //! it is truncated. A bad frame anywhere else is corruption: we refuse to start.
+//!
+//! Positions: the checkpoint stores the LSN it covers; the records after it
+//! are at the next LSNs, in segment order.
 
 use crate::disk::Disk;
 use crate::model::{Durable, Record};
+use crate::store::{Lsn, Recovered, Store, StoreError, Tail};
 use serde::{Deserialize, Serialize};
 use std::io;
 
 const CHECKPOINT: &str = "checkpoint";
 const CHECKPOINT_TMP: &str = "checkpoint.tmp";
-
-#[derive(Debug, thiserror::Error)]
-pub enum WalError {
-    #[error("io: {0}")]
-    Io(#[from] io::Error),
-    #[error("corrupt log: {0}")]
-    Corrupt(String),
-}
 
 #[derive(Clone, Debug)]
 pub struct WalConfig {
@@ -31,7 +28,10 @@ pub struct WalConfig {
 
 impl Default for WalConfig {
     fn default() -> Self {
-        Self { checkpoint_every_records: 50_000, checkpoint_every_bytes: 64 << 20 }
+        Self {
+            checkpoint_every_records: 50_000,
+            checkpoint_every_bytes: 64 << 20,
+        }
     }
 }
 
@@ -39,14 +39,10 @@ impl Default for WalConfig {
 struct Checkpoint {
     /// The first segment not covered by this image.
     next_segment: u64,
+    /// The position of the last record folded into this image.
+    #[serde(default)]
+    lsn: Lsn,
     durable: Durable,
-}
-
-pub struct Recovered {
-    pub durable: Durable,
-    pub records: Vec<Record>,
-    /// Bytes of torn tail dropped from the last segment.
-    pub truncated_bytes: u64,
 }
 
 pub struct Wal<D: Disk> {
@@ -54,6 +50,9 @@ pub struct Wal<D: Disk> {
     cfg: WalConfig,
     segment: u64,
     segment_created: bool,
+    /// The position of the last record written (or recovered).
+    last: Lsn,
+    recovered: bool,
     bytes_since_checkpoint: u64,
     records_since_checkpoint: u64,
 }
@@ -63,7 +62,10 @@ fn segment_name(n: u64) -> String {
 }
 
 fn segment_index(name: &str) -> Option<u64> {
-    name.strip_prefix("wal-")?.strip_suffix(".log")?.parse().ok()
+    name.strip_prefix("wal-")?
+        .strip_suffix(".log")?
+        .parse()
+        .ok()
 }
 
 pub fn frame(json: &[u8]) -> Vec<u8> {
@@ -81,7 +83,9 @@ fn read_frames(buf: &[u8]) -> (Vec<&[u8]>, usize) {
     while buf.len() - at >= 8 {
         let len = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap());
-        let Some(body) = buf.get(at + 8..at + 8 + len) else { break };
+        let Some(body) = buf.get(at + 8..at + 8 + len) else {
+            break;
+        };
         if crc32fast::hash(body) != crc {
             break;
         }
@@ -91,29 +95,47 @@ fn read_frames(buf: &[u8]) -> (Vec<&[u8]>, usize) {
     (frames, at)
 }
 
+fn io(e: io::Error) -> StoreError {
+    StoreError::Io(e.to_string())
+}
+
 impl<D: Disk> Wal<D> {
-    pub fn open(mut disk: D, cfg: WalConfig) -> Result<(Self, Recovered), WalError> {
-        let names = disk.list()?;
-        if names.iter().any(|n| n == CHECKPOINT_TMP) {
-            disk.remove(CHECKPOINT_TMP)?;
+    /// A WAL on this disk. Nothing is read until `recover`.
+    pub fn new(disk: D, cfg: WalConfig) -> Self {
+        Self {
+            disk,
+            cfg,
+            segment: 0,
+            segment_created: false,
+            last: 0,
+            recovered: false,
+            bytes_since_checkpoint: 0,
+            records_since_checkpoint: 0,
         }
-        let (durable, next_segment) = if names.iter().any(|n| n == CHECKPOINT) {
-            let buf = disk.read(CHECKPOINT)?;
+    }
+
+    fn read_all(&mut self) -> Result<Recovered, StoreError> {
+        let names = self.disk.list().map_err(io)?;
+        if names.iter().any(|n| n == CHECKPOINT_TMP) {
+            self.disk.remove(CHECKPOINT_TMP).map_err(io)?;
+        }
+        let (durable, next_segment, base) = if names.iter().any(|n| n == CHECKPOINT) {
+            let buf = self.disk.read(CHECKPOINT).map_err(io)?;
             let (frames, len) = read_frames(&buf);
             if frames.len() != 1 || len != buf.len() {
-                return Err(WalError::Corrupt("checkpoint frame is damaged".into()));
+                return Err(StoreError::Corrupt("checkpoint frame is damaged".into()));
             }
             let cp: Checkpoint = serde_json::from_slice(frames[0])
-                .map_err(|e| WalError::Corrupt(format!("checkpoint: {e}")))?;
-            (cp.durable, cp.next_segment)
+                .map_err(|e| StoreError::Corrupt(format!("checkpoint: {e}")))?;
+            (cp.durable, cp.next_segment, cp.lsn)
         } else {
-            (Durable::default(), 0)
+            (Durable::default(), 0, 0)
         };
 
         let mut segments: Vec<u64> = names.iter().filter_map(|n| segment_index(n)).collect();
         segments.sort_unstable();
         for &old in segments.iter().filter(|&&s| s < next_segment) {
-            disk.remove(&segment_name(old))?;
+            self.disk.remove(&segment_name(old)).map_err(io)?;
         }
         segments.retain(|&s| s >= next_segment);
 
@@ -121,7 +143,7 @@ impl<D: Disk> Wal<D> {
         let mut truncated_bytes = 0;
         for (i, &seg) in segments.iter().enumerate() {
             let name = segment_name(seg);
-            let buf = disk.read(&name)?;
+            let buf = self.disk.read(&name).map_err(io)?;
             let (frames, valid) = read_frames(&buf);
             let mut parsed = 0;
             for body in &frames {
@@ -136,71 +158,100 @@ impl<D: Disk> Wal<D> {
             debug_assert!(parsed <= valid);
             if parsed < buf.len() {
                 if i + 1 != segments.len() {
-                    return Err(WalError::Corrupt(format!(
+                    return Err(StoreError::Corrupt(format!(
                         "{name}: bad frame at byte {parsed} of {} in a sealed segment",
                         buf.len()
                     )));
                 }
                 truncated_bytes = (buf.len() - parsed) as u64;
-                disk.truncate(&name, parsed as u64)?;
-                disk.sync(&name)?;
+                self.disk.truncate(&name, parsed as u64).map_err(io)?;
+                self.disk.sync(&name).map_err(io)?;
             }
         }
 
         // Always continue in a fresh segment: a recovered one is sealed.
-        let segment = segments.last().map_or(next_segment, |s| s + 1);
-        let wal = Self {
-            disk,
-            cfg,
-            segment,
-            segment_created: false,
-            bytes_since_checkpoint: 0,
-            records_since_checkpoint: records.len() as u64,
+        self.segment = segments.last().map_or(next_segment, |s| s + 1);
+        self.segment_created = false;
+        self.bytes_since_checkpoint = 0;
+        self.records_since_checkpoint = records.len() as u64;
+        let rec = Recovered {
+            base,
+            image: durable,
+            records,
+            truncated_bytes,
         };
-        Ok((wal, Recovered { durable, records, truncated_bytes }))
+        self.last = rec.last();
+        Ok(rec)
+    }
+}
+
+impl<D: Disk> Store for Wal<D> {
+    fn recover(&mut self) -> Result<Recovered, StoreError> {
+        let rec = self.read_all()?;
+        self.recovered = true;
+        Ok(rec)
     }
 
     /// Append records and fsync. Returns only when they are durable.
-    pub fn append(&mut self, records: &[Record]) -> io::Result<()> {
+    fn append(&mut self, first: Lsn, records: &[Record]) -> Result<(), StoreError> {
+        assert!(self.recovered, "recover before appending");
+        if first != self.last + 1 {
+            // One process owns a data dir: a gap or an overlap is a bug.
+            return Err(StoreError::Fenced(format!(
+                "append at {first}, log ends at {}",
+                self.last
+            )));
+        }
         if records.is_empty() {
             return Ok(());
         }
         let mut buf = Vec::new();
         for r in records {
-            let json = serde_json::to_vec(r).map_err(io::Error::other)?;
+            let json = serde_json::to_vec(r).map_err(|e| StoreError::Io(e.to_string()))?;
             buf.extend_from_slice(&frame(&json));
         }
         let name = segment_name(self.segment);
-        self.disk.append(&name, &buf)?;
-        self.disk.sync(&name)?;
+        self.disk.append(&name, &buf).map_err(io)?;
+        self.disk.sync(&name).map_err(io)?;
         if !self.segment_created {
             // The new file's directory entry must be durable too.
-            self.disk.sync_dir()?;
+            self.disk.sync_dir().map_err(io)?;
             self.segment_created = true;
         }
+        self.last += records.len() as Lsn;
         self.bytes_since_checkpoint += buf.len() as u64;
         self.records_since_checkpoint += records.len() as u64;
         Ok(())
     }
 
-    pub fn needs_checkpoint(&self) -> bool {
+    /// One process owns a data dir: there are no followers.
+    fn read_after(&mut self, _after: Lsn, _max: usize) -> Result<Tail, StoreError> {
+        Err(StoreError::Io("a file WAL has no followers".into()))
+    }
+
+    fn wants_checkpoint(&self) -> bool {
         self.records_since_checkpoint >= self.cfg.checkpoint_every_records
             || self.bytes_since_checkpoint >= self.cfg.checkpoint_every_bytes
     }
 
     /// Write the durable image atomically (tmp, fsync, rename, fsync dir),
     /// then drop the segments it covers.
-    pub fn checkpoint(&mut self, durable: &Durable) -> io::Result<()> {
+    fn checkpoint(&mut self, lsn: Lsn, durable: &Durable) -> Result<(), StoreError> {
+        assert_eq!(lsn, self.last, "a checkpoint covers every record written");
         let next_segment = self.segment + 1;
-        let cp = Checkpoint { next_segment, durable: durable.clone() };
-        let json = serde_json::to_vec(&cp).map_err(io::Error::other)?;
-        self.disk.write(CHECKPOINT_TMP, &frame(&json))?;
-        self.disk.sync(CHECKPOINT_TMP)?;
-        self.disk.rename(CHECKPOINT_TMP, CHECKPOINT)?;
-        self.disk.sync_dir()?;
-        for name in self.disk.list()? {
+        let cp = Checkpoint {
+            next_segment,
+            lsn,
+            durable: durable.clone(),
+        };
+        let json = serde_json::to_vec(&cp).map_err(|e| StoreError::Io(e.to_string()))?;
+        self.disk.write(CHECKPOINT_TMP, &frame(&json)).map_err(io)?;
+        self.disk.sync(CHECKPOINT_TMP).map_err(io)?;
+        self.disk.rename(CHECKPOINT_TMP, CHECKPOINT).map_err(io)?;
+        self.disk.sync_dir().map_err(io)?;
+        for name in self.disk.list().map_err(io)? {
             if segment_index(&name).is_some_and(|s| s < next_segment) {
-                self.disk.remove(&name)?;
+                self.disk.remove(&name).map_err(io)?;
             }
         }
         self.segment = next_segment;

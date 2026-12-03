@@ -1,0 +1,99 @@
+//! The storage port: an ordered log of records at consecutive positions
+//! (LSNs), plus checkpoints of the engine's durable image that bound
+//! recovery. Two adapters live in this crate (the file WAL, `wal.rs`, on a
+//! real or simulated disk; and a simulated shared database, `simstore.rs`);
+//! the Postgres adapter lives in `durable-postgres`.
+//!
+//! The position is the fence. Records are appended at an explicit LSN, and
+//! an append whose first LSN is already taken fails with `Fenced` and writes
+//! nothing. A node only appends right after the last record it applied, so
+//! once another node has written past that point (a new leader writes its
+//! `Epoch` record there), every append of the old node is refused, whatever
+//! the clocks say.
+
+use crate::model::{Durable, Record};
+
+/// Log sequence number: the position of a record. The first record is 1;
+/// 0 means "before everything".
+pub type Lsn = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    /// Someone else wrote at this position: nothing of this append was
+    /// written. The node is deposed.
+    #[error("fenced: {0}")]
+    Fenced(String),
+    /// The outcome is unknown (I/O error, failed fsync, lost connection, a
+    /// commit whose reply never came): the records may or may not be
+    /// durable. The node must stop and recover from the store.
+    #[error("io: {0}")]
+    Io(String),
+    /// The stored data is damaged: refuse to start rather than lose data.
+    #[error("corrupt: {0}")]
+    Corrupt(String),
+}
+
+/// What recovery reads: the image of the last checkpoint, at `base`, and the
+/// records after it, at `base + 1`, `base + 2`, ...
+#[derive(Debug, Default)]
+pub struct Recovered {
+    pub base: Lsn,
+    pub image: Durable,
+    pub records: Vec<Record>,
+    /// Bytes of torn tail dropped (file WAL only).
+    pub truncated_bytes: u64,
+}
+
+impl Recovered {
+    /// The position of the last record.
+    pub fn last(&self) -> Lsn {
+        self.base + self.records.len() as Lsn
+    }
+}
+
+/// What a follower reads to catch up from `after`.
+#[derive(Debug)]
+pub enum Tail {
+    /// The records at `after + 1`, `after + 2`, ... (possibly none).
+    Records(Vec<Record>),
+    /// The records after `after` were folded into a checkpoint and dropped:
+    /// start over from this image.
+    Reset(Recovered),
+}
+
+pub trait Store: Send {
+    /// The last checkpoint and every record after it.
+    fn recover(&mut self) -> Result<Recovered, StoreError>;
+
+    /// Write `records` at `first`, `first + 1`, ... all or nothing, durably.
+    /// `first` must be the position right after the last record: if it is
+    /// taken, the append fails with `Fenced`.
+    fn append(&mut self, first: Lsn, records: &[Record]) -> Result<(), StoreError>;
+
+    /// The records after `after`, at most `max` of them, for a follower.
+    fn read_after(&mut self, after: Lsn, max: usize) -> Result<Tail, StoreError>;
+
+    /// True when enough was appended since the last checkpoint.
+    fn wants_checkpoint(&self) -> bool;
+
+    /// Store `image`, the fold of every record up to `lsn` (the last one
+    /// appended), and drop the records it covers.
+    fn checkpoint(&mut self, lsn: Lsn, image: &Durable) -> Result<(), StoreError>;
+}
+
+/// Leader election for nodes that share a store. Only liveness depends on
+/// it: safety comes from the LSN fence above. A lease is granted by the
+/// store's own clock, so the nodes' clocks never have to agree.
+pub trait Leadership: Send {
+    /// Take or renew the leadership for `ttl_ms`. Returns the current leader
+    /// (`node` itself when it holds the lease) and its advertised address.
+    fn acquire(&mut self, node: &str, addr: &str, ttl_ms: u64) -> Result<Leader, StoreError>;
+    /// Give the lease up (graceful shutdown) so another node takes over at once.
+    fn release(&mut self, node: &str) -> Result<(), StoreError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leader {
+    pub node: String,
+    pub addr: String,
+}
