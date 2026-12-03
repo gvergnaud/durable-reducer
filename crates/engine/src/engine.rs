@@ -689,7 +689,11 @@ impl Engine {
                             json!({ "effect_id": effect_id, "error": error, "failures": fx.failures }),
                         );
                         if let Some(ty) = fx.spec.on_err {
-                            let payload = json!({ "error": error, "attempts": fx.failures });
+                            let payload = json!({
+                                "error": error,
+                                "attempts": fx.failures,
+                                "input": fx.spec.input,
+                            });
                             self.push_item(&entity, Action { ty, payload }, Source::Effect { effect_id });
                         }
                     }

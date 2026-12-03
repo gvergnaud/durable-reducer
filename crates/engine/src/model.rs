@@ -247,15 +247,56 @@ pub struct UpdateRecord {
     pub status: UpdateStatus,
 }
 
+/// A value that carries its own map key, so a map of them can be written as
+/// a JSON list (JSON object keys must be strings).
+pub trait Keyed {
+    type Key: Ord;
+    fn key(&self) -> Self::Key;
+}
+
+impl Keyed for Entity {
+    type Key = EntityKey;
+    fn key(&self) -> EntityKey {
+        self.key.clone()
+    }
+}
+
+impl Keyed for Timer {
+    type Key = (EntityKey, String);
+    fn key(&self) -> (EntityKey, String) {
+        (self.entity.clone(), self.key.clone())
+    }
+}
+
+mod as_values {
+    use super::Keyed;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer, K, V: Serialize>(map: &BTreeMap<K, V>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map.values())
+    }
+
+    pub fn deserialize<'de, D, V>(d: D) -> Result<BTreeMap<V::Key, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de> + Keyed,
+    {
+        Ok(Vec::<V>::deserialize(d)?.into_iter().map(|v| (v.key(), v)).collect())
+    }
+}
+
 /// The durable image of the engine: what a checkpoint holds and what the WAL
 /// records rebuild. Only ordered maps, so that applying records is
 /// deterministic and checkpoints are byte-stable.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
     pub epoch: u32,
+    #[serde(with = "as_values")]
     pub entities: BTreeMap<EntityKey, Entity>,
     pub effects: BTreeMap<String, Effect>,
     /// (entity, timer key) -> timer.
+    #[serde(with = "as_values")]
     pub timers: BTreeMap<(EntityKey, String), Timer>,
     pub updates: BTreeMap<String, UpdateRecord>,
     /// Finished updates, oldest first, to bound their retention.

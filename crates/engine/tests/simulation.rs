@@ -1,0 +1,870 @@
+//! Deterministic simulation of the whole system: the real engine, node and
+//! WAL on a simulated disk, driven by one seeded RNG that plays clients,
+//! reducer workers, effect runners, the clock and the faults.
+//!
+//! Faults: power loss (unsynced bytes lost, torn writes), fsync failures,
+//! lost requests and lost replies, duplicate effect completions, workers
+//! paused past their lease, worker crashes, effect errors and timeouts.
+//!
+//! After a faulty phase and a calm phase that lets everything drain, the
+//! oracle checks the guarantees of docs/design.md section 6.
+//!
+//! `SIM_SEEDS=2000 cargo test --release --test simulation` runs more seeds;
+//! `SIM_SEED=1234` replays one.
+
+use durable_engine::disk::SimDisk;
+use durable_engine::*;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as Json};
+use std::collections::{BTreeMap, BTreeSet};
+
+// ---------------------------------------------------------------------------
+// The reducer under test: an account with a balance and traces of everything
+// it applied, so the oracle can check exactly-once delivery.
+// ---------------------------------------------------------------------------
+
+const TYPE: &str = "acct";
+const ENTITIES: usize = 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Acct {
+    balance: i64,
+    applied: Vec<String>,
+    notified: Vec<String>,
+    notify_failed: Vec<String>,
+    ticks: Vec<String>,
+}
+
+fn key(i: usize) -> EntityKey {
+    EntityKey::new(TYPE, format!("a{i}"))
+}
+
+fn s(v: &Json, field: &str) -> String {
+    v[field].as_str().unwrap_or_default().to_string()
+}
+
+/// One handler: the new state, or an error (the item is then rejected, or the
+/// update answered with an error). Effects, timers and sends go to `out`.
+fn handle(state: &Acct, item: &Item, out: &mut Outcome) -> Result<(Acct, Option<Json>), String> {
+    let p = &item.action.payload;
+    let mut st = state.clone();
+    let mut result = None;
+    match item.action.ty.as_str() {
+        "add" => {
+            let id = s(p, "id");
+            st.balance += p["n"].as_i64().unwrap();
+            st.applied.push(id.clone());
+            if p["notify"].as_bool() == Some(true) {
+                out.effects.push(EffectSpec {
+                    name: "notify".into(),
+                    input: json!({ "tag": id }),
+                    on_ok: Some("notified".into()),
+                    on_err: Some("notify_failed".into()),
+                    retry: RetryPolicy { max_attempts: 3, initial_backoff_ms: 50, max_backoff_ms: 400 },
+                    timeout_ms: 300,
+                });
+            }
+            if let Some(ms) = p["timer_ms"].as_u64() {
+                out.timers.push(TimerSpec {
+                    key: id.clone(),
+                    after_ms: ms,
+                    action: Action { ty: "tick".into(), payload: json!({ "id": id }) },
+                });
+            }
+        }
+        "transfer" => {
+            let id = s(p, "id");
+            let n = p["n"].as_i64().unwrap();
+            st.balance -= n;
+            st.applied.push(id.clone());
+            out.sends.push(SendSpec {
+                to: EntityKey::new(TYPE, s(p, "to")),
+                action: Action { ty: "add".into(), payload: json!({ "id": format!("{id}>rx"), "n": n }) },
+            });
+        }
+        "notified" => st.notified.push(s(p, "tag")),
+        "notify_failed" => st.notify_failed.push(s(&p["input"], "tag")),
+        "tick" => st.ticks.push(s(p, "id")),
+        "boom" => return Err("boom".into()),
+        "get" => {
+            st.applied.push(s(p, "id"));
+            result = Some(json!({ "balance": st.balance }));
+        }
+        "fail" => return Err("refused".into()),
+        other => return Err(format!("unknown action {other}")),
+    }
+    Ok((st, result))
+}
+
+fn reduce_batch(state: &Acct, items: &[Item]) -> (Acct, Outcome) {
+    let mut st = state.clone();
+    let mut outcome = Outcome::default();
+    for item in items {
+        let mut out = Outcome::default();
+        match handle(&st, item, &mut out) {
+            Ok((next, result)) => {
+                st = next;
+                outcome.effects.extend(out.effects);
+                outcome.timers.extend(out.timers);
+                outcome.sends.extend(out.sends);
+                if let Some(update_id) = &item.update_id {
+                    outcome.update_results.push(UpdateResult {
+                        update_id: update_id.clone(),
+                        outcome: UpdateOutcome::Ok { result: result.unwrap_or(Json::Null) },
+                    });
+                }
+            }
+            Err(error) => match &item.update_id {
+                Some(update_id) => outcome.update_results.push(UpdateResult {
+                    update_id: update_id.clone(),
+                    outcome: UpdateOutcome::Err { error },
+                }),
+                None => outcome.rejected.push(Rejection { seq: item.seq, error }),
+            },
+        }
+    }
+    (st, outcome)
+}
+
+fn hash(outcome: &Outcome) -> String {
+    let bytes = serde_json::to_vec(outcome).unwrap();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Snapshot + replay of the log, checking every outcome hash.
+fn rehydrate(r: &Rehydration) -> Acct {
+    let (mut st, mut version) = match &r.snapshot {
+        Some(snap) => (serde_json::from_value(snap.state.clone()).unwrap(), snap.version),
+        None => (Acct::default(), 0),
+    };
+    for entry in &r.log {
+        assert_eq!(entry.version, version + 1, "log versions are consecutive");
+        let (next, outcome) = reduce_batch(&st, &entry.items);
+        assert_eq!(hash(&outcome), entry.outcome_hash, "replay diverged at v{}", entry.version);
+        st = next;
+        version = entry.version;
+    }
+    assert_eq!(version, r.version, "snapshot + log reach the entity version");
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Actors
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum Op {
+    Send { entity: EntityKey, action: Action, id: String, acked: bool },
+    Update { entity: EntityKey, action: Action, id: String, registered: bool },
+}
+
+struct Client {
+    op: Option<Op>,
+    next_at: Millis,
+}
+
+struct PendingCommit {
+    req: CommitRequest,
+    state: Acct,
+    at: Millis,
+    tries: u32,
+}
+
+struct Worker {
+    name: String,
+    cache: BTreeMap<EntityKey, (u64, Acct)>,
+    pending: Option<PendingCommit>,
+    down_until: Millis,
+}
+
+struct Runner {
+    name: String,
+    task: Option<(EffectTask, EffectResult, Millis)>,
+}
+
+#[derive(Clone, Copy)]
+struct Faults {
+    crash: f64,
+    fsync_fail: f64,
+    torn: f64,
+    lost_request: f64,
+    lost_reply: f64,
+    pause: f64,
+    worker_crash: f64,
+    effect_error: f64,
+    effect_slow: f64,
+    duplicate_completion: f64,
+    give_up: f64,
+}
+
+impl Faults {
+    fn calm() -> Self {
+        Faults {
+            crash: 0.0,
+            fsync_fail: 0.0,
+            torn: 0.0,
+            lost_request: 0.0,
+            lost_reply: 0.0,
+            pause: 0.0,
+            worker_crash: 0.0,
+            effect_error: 0.1,
+            effect_slow: 0.0,
+            duplicate_completion: 0.1,
+            give_up: 0.0,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Oracle {
+    /// op id -> balance delta of the entity it applies to.
+    deltas: BTreeMap<String, (EntityKey, i64)>,
+    acked: BTreeMap<String, EntityKey>,
+    booms: BTreeSet<String>,
+    notify_ids: BTreeSet<String>,
+    timer_ids: BTreeSet<String>,
+    transfers: BTreeMap<String, EntityKey>,
+    /// Update results as observed by clients (every poll), and as committed.
+    observed: BTreeMap<String, Vec<UpdateOutcome>>,
+    committed_results: BTreeMap<String, UpdateOutcome>,
+    /// (entity, version) -> token of the commit that produced it.
+    commits: BTreeMap<(EntityKey, u64), u64>,
+    executed_tags: BTreeMap<String, u32>,
+}
+
+#[derive(Default, Debug)]
+struct Stats {
+    steps: u64,
+    crashes: u64,
+    fsync_crashes: u64,
+    commits: u64,
+    duplicate_commits: u64,
+    stale_commits: u64,
+    rehydrations: u64,
+    replayed: u64,
+    effects_run: u64,
+    worker_crashes: u64,
+    pauses: u64,
+    lost: u64,
+    truncated_bytes: u64,
+}
+
+struct Sim {
+    rng: ChaCha8Rng,
+    now: Millis,
+    disk: SimDisk,
+    node: Option<Node<SimDisk>>,
+    restart_at: Millis,
+    cfg: Config,
+    wal_cfg: WalConfig,
+    faults: Faults,
+    clients: Vec<Client>,
+    workers: Vec<Worker>,
+    runners: Vec<Runner>,
+    oracle: Oracle,
+    stats: Stats,
+    op_counter: u64,
+    new_ops: bool,
+}
+
+enum Net<T> {
+    Ok(T),
+    Rejected(EngineError),
+    /// The request or its reply was lost, or the node is down: unknown outcome.
+    Lost,
+}
+
+impl Sim {
+    fn new(seed: u64) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let disk = SimDisk::new(rng.gen());
+        let faults = Faults {
+            crash: 0.002,
+            fsync_fail: 0.002,
+            torn: 0.5,
+            lost_request: 0.04,
+            lost_reply: 0.04,
+            pause: 0.04,
+            worker_crash: 0.003,
+            effect_error: 0.2,
+            effect_slow: 0.1,
+            duplicate_completion: 0.1,
+            give_up: 0.05,
+        };
+        let cfg = Config {
+            lease_ttl_ms: 500,
+            max_batch: rng.gen_range(1..=8),
+            snapshot_every: rng.gen_range(1..=8),
+            snapshot_max_log_bytes: 1 << 20,
+            journal_cap: 32,
+            dedup_cap: 100_000,
+            ..Config::default()
+        };
+        let wal_cfg = WalConfig {
+            checkpoint_every_records: rng.gen_range(20..400),
+            checkpoint_every_bytes: 1 << 20,
+        };
+        let node = Some(Node::open(disk.clone(), cfg.clone(), wal_cfg.clone()).expect("first open"));
+        disk.set_faults(faults.fsync_fail, faults.torn);
+        Sim {
+            rng,
+            now: 1_000,
+            disk,
+            node,
+            restart_at: 0,
+            cfg,
+            wal_cfg,
+            faults,
+            clients: (0..4).map(|_| Client { op: None, next_at: 0 }).collect(),
+            workers: (0..3)
+                .map(|i| Worker {
+                    name: format!("w{i}"),
+                    cache: BTreeMap::new(),
+                    pending: None,
+                    down_until: 0,
+                })
+                .collect(),
+            runners: (0..2).map(|i| Runner { name: format!("r{i}"), task: None }).collect(),
+            oracle: Oracle::default(),
+            stats: Stats::default(),
+            op_counter: 0,
+            new_ops: true,
+        }
+    }
+
+    fn chance(&mut self, p: f64) -> bool {
+        p > 0.0 && self.rng.gen_bool(p)
+    }
+
+    /// A call over the simulated network: the request may be lost before the
+    /// node sees it, and the reply may be lost after the node acted on it.
+    fn call<T>(&mut self, f: impl FnOnce(&mut Node<SimDisk>, Millis) -> Result<T, NodeError>) -> Net<T> {
+        if self.chance(self.faults.lost_request) {
+            self.stats.lost += 1;
+            return Net::Lost;
+        }
+        let now = self.now;
+        let Some(node) = self.node.as_mut() else { return Net::Lost };
+        let result = f(node, now);
+        if self.chance(self.faults.lost_reply) {
+            self.stats.lost += 1;
+            return Net::Lost;
+        }
+        match result {
+            Ok(v) => Net::Ok(v),
+            Err(NodeError::Rejected(e)) => Net::Rejected(e),
+            Err(NodeError::Down(_)) => Net::Lost,
+        }
+    }
+
+    // --- the node -----------------------------------------------------
+
+    fn step_node(&mut self) {
+        if let Some(node) = &self.node {
+            if node.is_down().is_some() {
+                // A failed fsync: crash-only, recover from what the disk kept.
+                if std::env::var("SIM_DEBUG").is_ok() {
+                    eprintln!("node down at {}: {:?}", self.now, node.is_down());
+                }
+                self.stats.fsync_crashes += 1;
+                self.crash_node();
+                return;
+            }
+        }
+        if self.node.is_some() && self.chance(self.faults.crash) {
+            self.stats.crashes += 1;
+            self.crash_node();
+            return;
+        }
+        match &mut self.node {
+            Some(node) => {
+                let _ = node.tick(self.now);
+            }
+            None if self.now >= self.restart_at => {
+                match Node::open(self.disk.clone(), self.cfg.clone(), self.wal_cfg.clone()) {
+                    Ok(node) => {
+                        self.stats.truncated_bytes += node.truncated_bytes;
+                        self.node = Some(node);
+                    }
+                    Err(NodeError::Down(why)) if why.contains("corrupt") => {
+                        panic!("recovery found corruption: {why}")
+                    }
+                    // An fsync failed during recovery itself: power-cycle again.
+                    Err(e) => {
+                        if std::env::var("SIM_DEBUG").is_ok() {
+                            eprintln!("recovery failed at {}: {e}", self.now);
+                        }
+                        self.crash_node()
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn crash_node(&mut self) {
+        self.node = None;
+        self.disk.crash();
+        self.restart_at = self.now + self.rng.gen_range(0..1500);
+    }
+
+    // --- clients ------------------------------------------------------
+
+    fn new_op(&mut self) -> Op {
+        self.op_counter += 1;
+        let id = format!("op{}", self.op_counter);
+        let ei = self.rng.gen_range(0..ENTITIES);
+        let entity = key(ei);
+        let roll = self.rng.gen_range(0..100);
+        let (ty, payload, update) = match roll {
+            0..=44 => {
+                let n = self.rng.gen_range(1..100);
+                let notify = self.rng.gen_bool(0.4);
+                let timer = self.rng.gen_bool(0.25).then(|| self.rng.gen_range(0..800u64));
+                self.oracle.deltas.insert(id.clone(), (entity.clone(), n));
+                if notify {
+                    self.oracle.notify_ids.insert(id.clone());
+                }
+                if timer.is_some() {
+                    self.oracle.timer_ids.insert(id.clone());
+                }
+                ("add", json!({ "id": id, "n": n, "notify": notify, "timer_ms": timer }), false)
+            }
+            45..=64 => {
+                let to = (ei + self.rng.gen_range(1..ENTITIES)) % ENTITIES;
+                let n = self.rng.gen_range(1..50);
+                self.oracle.deltas.insert(id.clone(), (entity.clone(), -n));
+                self.oracle.deltas.insert(format!("{id}>rx"), (key(to), n));
+                self.oracle.transfers.insert(id.clone(), key(to));
+                ("transfer", json!({ "id": id, "to": format!("a{to}"), "n": n }), false)
+            }
+            65..=71 => {
+                self.oracle.booms.insert(id.clone());
+                ("boom", json!({ "id": id }), false)
+            }
+            72..=92 => {
+                self.oracle.deltas.insert(id.clone(), (entity.clone(), 0));
+                ("get", json!({ "id": id }), true)
+            }
+            _ => ("fail", json!({ "id": id }), true),
+        };
+        let action = Action { ty: ty.into(), payload };
+        if update {
+            Op::Update { entity, action, id, registered: false }
+        } else {
+            Op::Send { entity, action, id, acked: false }
+        }
+    }
+
+    fn step_client(&mut self, c: usize) {
+        if self.now < self.clients[c].next_at {
+            return;
+        }
+        self.clients[c].next_at = self.now + self.rng.gen_range(0..60);
+        let op = match self.clients[c].op.take() {
+            Some(op) => op,
+            None if self.new_ops => self.new_op(),
+            None => return,
+        };
+        let mut done = false;
+        let op = match op {
+            Op::Send { entity, action, id, acked } => {
+                let (e, a, k) = (entity.clone(), action.clone(), id.clone());
+                match self.call(move |n, now| n.send(now, &e, a, Some(k))) {
+                    Net::Ok(_) => {
+                        self.oracle.acked.insert(id.clone(), entity.clone());
+                        done = true;
+                    }
+                    Net::Rejected(e) => panic!("send rejected: {e}"),
+                    Net::Lost => {}
+                }
+                Op::Send { entity, action, id, acked }
+            }
+            Op::Update { entity, action, id, registered } => {
+                let (e, a, u) = (entity.clone(), action.clone(), id.clone());
+                // Registering again is idempotent: it returns the status.
+                match self.call(move |n, now| n.update(now, &e, a, u)) {
+                    Net::Ok(reply) => {
+                        self.oracle.acked.insert(id.clone(), entity.clone());
+                        if let UpdateReply::Done { outcome, .. } = reply {
+                            self.oracle.observed.entry(id.clone()).or_default().push(outcome);
+                            done = true;
+                        }
+                    }
+                    Net::Rejected(e) => panic!("update rejected: {e}"),
+                    Net::Lost => {}
+                }
+                Op::Update { entity, action, id, registered: registered || done }
+            }
+        };
+        // Giving up leaves an op that may or may not have been applied: it
+        // must then be applied at most once.
+        if !done && !self.chance(self.faults.give_up) {
+            self.clients[c].op = Some(op);
+        }
+    }
+
+    // --- reducer workers ----------------------------------------------
+
+    fn step_worker(&mut self, w: usize) {
+        if self.now < self.workers[w].down_until {
+            return;
+        }
+        if self.chance(self.faults.worker_crash) {
+            self.stats.worker_crashes += 1;
+            let worker = &mut self.workers[w];
+            worker.cache.clear();
+            worker.pending = None;
+            worker.down_until = self.now + self.rng.gen_range(0..1000);
+            return;
+        }
+        if let Some(p) = &self.workers[w].pending {
+            if self.now >= p.at {
+                self.try_commit(w);
+            }
+            return;
+        }
+        if self.chance(0.02) {
+            self.graceful_snapshot(w);
+            return;
+        }
+        let name = self.workers[w].name.clone();
+        let types = vec![TYPE.to_string()];
+        let act = match self.call(move |n, now| n.poll_activation(now, &name, &types)) {
+            Net::Ok(Some(a)) => a,
+            _ => return,
+        };
+        let cached = self.workers[w].cache.get(&act.entity).cloned();
+        let state = match cached {
+            Some((v, st)) if v == act.version => st,
+            _ => {
+                let e = act.entity.clone();
+                let r = match self.call(move |n, _| n.rehydrate(&e)) {
+                    Net::Ok(r) => r,
+                    _ => return, // the lease will expire
+                };
+                if r.version != act.version {
+                    return; // cannot happen under a live lease; be safe
+                }
+                self.stats.rehydrations += 1;
+                self.stats.replayed += r.log.len() as u64;
+                rehydrate(&r)
+            }
+        };
+        let (next, outcome) = reduce_batch(&state, &act.items);
+        let send_state = act.snapshot_required || self.chance(0.05);
+        let req = CommitRequest {
+            entity: act.entity.clone(),
+            token: act.token,
+            base_version: act.version,
+            through_seq: act.through_seq,
+            outcome_hash: hash(&outcome),
+            outcome,
+            state: send_state.then(|| StateBlob { schema: 1, state: serde_json::to_value(&next).unwrap() }),
+        };
+        let at = if self.chance(self.faults.pause) {
+            self.stats.pauses += 1;
+            self.now + self.cfg.lease_ttl_ms + self.rng.gen_range(0..1000)
+        } else {
+            self.now + self.rng.gen_range(0..40)
+        };
+        self.workers[w].pending = Some(PendingCommit { req, state: next, at, tries: 0 });
+    }
+
+    fn try_commit(&mut self, w: usize) {
+        let p = self.workers[w].pending.take().unwrap();
+        let req = p.req.clone();
+        match self.call(move |n, now| n.commit(now, req)) {
+            Net::Ok(reply) => {
+                let k = (p.req.entity.clone(), reply.version);
+                if let Some(prev) = self.oracle.commits.insert(k.clone(), p.req.token) {
+                    assert_eq!(prev, p.req.token, "two writers committed {k:?}");
+                }
+                if reply.duplicate {
+                    self.stats.duplicate_commits += 1;
+                } else {
+                    self.stats.commits += 1;
+                    for r in &p.req.outcome.update_results {
+                        let prev = self.oracle.committed_results.insert(r.update_id.clone(), r.outcome.clone());
+                        assert!(prev.is_none(), "update {} answered by two transitions", r.update_id);
+                    }
+                }
+                self.workers[w].cache.insert(p.req.entity.clone(), (reply.version, p.state));
+            }
+            Net::Rejected(_) => {
+                self.stats.stale_commits += 1;
+                self.workers[w].cache.remove(&p.req.entity);
+            }
+            Net::Lost if p.tries < 4 => {
+                let at = self.now + self.rng.gen_range(10..300);
+                self.workers[w].pending = Some(PendingCommit { at, tries: p.tries + 1, ..p });
+            }
+            Net::Lost => {
+                self.workers[w].cache.remove(&p.req.entity);
+            }
+        }
+    }
+
+    fn graceful_snapshot(&mut self, w: usize) {
+        let Some((entity, (version, st))) = self.workers[w].cache.iter().next().map(|(k, v)| (k.clone(), v.clone()))
+        else {
+            return;
+        };
+        let blob = StateBlob { schema: 1, state: serde_json::to_value(&st).unwrap() };
+        let _ = self.call(move |n, now| n.snapshot(now, &entity, version, blob));
+    }
+
+    // --- effect runners -------------------------------------------------
+
+    fn step_runner(&mut self, r: usize) {
+        if let Some((task, result, at)) = self.runners[r].task.clone() {
+            if self.now < at {
+                return;
+            }
+            self.runners[r].task = None;
+            let times = if self.chance(self.faults.duplicate_completion) { 2 } else { 1 };
+            for _ in 0..times {
+                let (id, attempt, res) = (task.effect_id.clone(), task.attempt, result.clone());
+                let _ = self.call(move |n, now| n.complete_effect(now, &id, attempt, res));
+            }
+            return;
+        }
+        let name = self.runners[r].name.clone();
+        let types = vec![TYPE.to_string()];
+        let Net::Ok(Some(task)) = self.call(move |n, now| n.poll_effect(now, &name, &types)) else {
+            return;
+        };
+        self.stats.effects_run += 1;
+        let tag = s(&task.input, "tag");
+        *self.oracle.executed_tags.entry(tag.clone()).or_default() += 1;
+        let result = if self.chance(self.faults.effect_error) {
+            EffectResult::Err { error: "provider said no".into(), retryable: self.rng.gen_bool(0.7) }
+        } else {
+            EffectResult::Ok { output: json!({ "tag": tag }) }
+        };
+        let delay = if self.chance(self.faults.effect_slow) {
+            self.rng.gen_range(300..900) // past the 300 ms timeout
+        } else {
+            self.rng.gen_range(0..100)
+        };
+        self.runners[r].task = Some((task, result, self.now + delay));
+    }
+
+    // --- driver -----------------------------------------------------------
+
+    fn step(&mut self) {
+        self.stats.steps += 1;
+        self.now += self.rng.gen_range(0..25);
+        let actors = 1 + self.clients.len() + self.workers.len() + self.runners.len();
+        let mut pick = self.rng.gen_range(0..actors);
+        if pick == 0 {
+            return self.step_node();
+        }
+        pick -= 1;
+        if pick < self.clients.len() {
+            return self.step_client(pick);
+        }
+        pick -= self.clients.len();
+        if pick < self.workers.len() {
+            return self.step_worker(pick);
+        }
+        pick -= self.workers.len();
+        self.step_runner(pick);
+    }
+
+    fn idle(&self) -> bool {
+        self.node.as_ref().is_some_and(|n| n.engine.is_quiescent())
+            && self.clients.iter().all(|c| c.op.is_none())
+            && self.workers.iter().all(|w| w.pending.is_none())
+            && self.runners.iter().all(|r| r.task.is_none())
+    }
+
+    fn run(&mut self, faulty_steps: u64) {
+        for _ in 0..faulty_steps {
+            self.step();
+        }
+        // Calm phase: no more faults (except benign effect errors), no new
+        // ops; everything in flight must drain.
+        self.faults = Faults::calm();
+        self.disk.set_faults(0.0, 0.0);
+        self.new_ops = false;
+        for _ in 0..200_000 {
+            if self.idle() {
+                return;
+            }
+            self.step();
+        }
+        panic!("the system did not drain: node={:?} now={} restart_at={} clients={} workers={} runners={}", self.node.as_ref().map(|n| (n.engine.is_quiescent(), n.engine.d.effects.len(), n.engine.d.timers.len(), n.engine.d.entities.values().map(|e| e.inbox.len()).sum::<usize>())), self.now, self.restart_at, self.clients.iter().filter(|c| c.op.is_some()).count(), self.workers.iter().filter(|w| w.pending.is_some()).count(), self.runners.iter().filter(|r| r.task.is_some()).count());
+    }
+
+    // --- the oracle ---------------------------------------------------------
+
+    fn check(&mut self) {
+        // Restart once more from disk, so the checks read recovered state.
+        self.crash_node();
+        let node = Node::open(self.disk.clone(), self.cfg.clone(), self.wal_cfg.clone()).expect("final recovery");
+        let mut states = BTreeMap::new();
+        for i in 0..ENTITIES {
+            let k = key(i);
+            let r = node.rehydrate(&k).unwrap();
+            let st = rehydrate(&r);
+            // Guarantee 7: a worker that kept its state in memory agrees with
+            // a cold rehydration from snapshot + log.
+            for w in &self.workers {
+                if let Some((v, cached)) = w.cache.get(&k) {
+                    if *v == r.version {
+                        assert_eq!(cached, &st, "{} cache of {k} differs from rehydration", w.name);
+                    }
+                }
+            }
+            let view = node.entity_view(&k).unwrap();
+            if let Some(v) = view {
+                assert!(v.inbox.is_empty(), "{k} inbox drained");
+            }
+            states.insert(k, st);
+        }
+        assert!(node.engine.d.effects.is_empty(), "outbox drained");
+        assert!(node.engine.d.timers.is_empty(), "timers drained");
+
+        // Guarantee 2: no item applied twice, ever (acked or not).
+        let mut applied: BTreeMap<String, EntityKey> = BTreeMap::new();
+        for (k, st) in &states {
+            for id in &st.applied {
+                assert!(applied.insert(id.clone(), k.clone()).is_none(), "{id} applied twice");
+            }
+            let mut seen = BTreeSet::new();
+            for t in st.notified.iter().chain(&st.notify_failed) {
+                assert!(seen.insert(t), "effect result for {t} applied twice in {k}");
+            }
+            let ticks: BTreeSet<_> = st.ticks.iter().collect();
+            assert_eq!(ticks.len(), st.ticks.len(), "a timer fired twice in {k}");
+            // No partial transition: the balance is the sum of what was applied.
+            let expected: i64 = st.applied.iter().map(|id| self.oracle.deltas[id].1).sum();
+            assert_eq!(st.balance, expected, "{k} balance");
+        }
+        // Guarantee 1: every acknowledged input was applied (exactly once).
+        for (id, k) in &self.oracle.acked {
+            if self.oracle.booms.contains(id) || id.starts_with("op") && self.is_fail(id) {
+                assert!(!applied.contains_key(id), "rejected {id} changed state");
+                continue;
+            }
+            assert_eq!(applied.get(id), Some(k), "acknowledged {id} lost");
+        }
+        for (id, to) in &self.oracle.transfers {
+            if applied.contains_key(id) {
+                assert_eq!(applied.get(&format!("{id}>rx")), Some(to), "send of {id} delivered once");
+            } else {
+                assert!(!applied.contains_key(&format!("{id}>rx")), "phantom send of {id}");
+            }
+        }
+        // Guarantee 4: effects of committed transitions ran at least once and
+        // their result was applied once; no effect ran for an uncommitted one.
+        for id in self.oracle.notify_ids.iter().filter(|id| applied.contains_key(*id)) {
+            let k = &applied[id];
+            let st = &states[k];
+            let n = st.notified.iter().chain(&st.notify_failed).filter(|t| *t == id).count();
+            assert_eq!(n, 1, "result of notify({id}) applied once");
+            // A success implies it ran. A final failure may come from
+            // deliveries that were all lost and timed out: that is the
+            // documented give-up path, not a lost effect.
+            if st.notified.contains(id) {
+                assert!(self.oracle.executed_tags.get(id).copied().unwrap_or(0) >= 1, "notify({id}) ran");
+            }
+        }
+        for tag in self.oracle.executed_tags.keys() {
+            assert!(applied.contains_key(tag), "effect {tag} ran but its transition never committed");
+        }
+        // Guarantee 5: timers of committed transitions fired exactly once.
+        for id in self.oracle.timer_ids.iter().filter(|id| applied.contains_key(*id)) {
+            assert!(states[&applied[id]].ticks.contains(id), "timer {id} fired");
+        }
+        // Guarantee 6: every observation of an update, across retries and
+        // crashes, is the result its transition recorded durably; and when a
+        // worker knows it committed that transition, it is the one it computed.
+        for (id, seen) in &self.oracle.observed {
+            let Some(UpdateReply::Done { outcome: truth, .. }) = node.engine.update_status(id) else {
+                panic!("update {id} was observed done but is not done after recovery");
+            };
+            if let Some(computed) = self.oracle.committed_results.get(id) {
+                assert_eq!(computed, &truth, "update {id}: recorded result is the computed one");
+            }
+            for o in seen {
+                assert_eq!(o, &truth, "update {id} result");
+            }
+        }
+        for id in self.oracle.acked.keys().filter(|id| self.oracle.deltas.get(*id).is_some_and(|d| d.1 == 0)) {
+            if !id.contains('>') {
+                assert!(
+                    matches!(node.engine.update_status(id), Some(UpdateReply::Done { .. })),
+                    "acknowledged update {id} is answered"
+                );
+            }
+        }
+    }
+
+    fn is_fail(&self, id: &str) -> bool {
+        // "fail" updates are the ones with no delta and not booms.
+        !self.oracle.deltas.contains_key(id) && !self.oracle.booms.contains(id)
+    }
+}
+
+fn run_seed(seed: u64, steps: u64) -> Stats {
+    let mut sim = Sim::new(seed);
+    sim.run(steps);
+    sim.check();
+    let disk = sim.disk.stats();
+    sim.stats.fsync_crashes = sim.stats.fsync_crashes.max(disk.fsync_failures.min(sim.stats.fsync_crashes));
+    sim.stats
+}
+
+fn env(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+#[test]
+fn simulation() {
+    let steps = env("SIM_STEPS").unwrap_or(4_000);
+    let seeds: Vec<u64> = match env("SIM_SEED") {
+        Some(seed) => vec![seed],
+        None => (0..env("SIM_SEEDS").unwrap_or(150)).collect(),
+    };
+    let mut total = Stats::default();
+    for &seed in &seeds {
+        let result = std::panic::catch_unwind(|| run_seed(seed, steps));
+        let stats = match result {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("\nseed {seed} failed; replay with SIM_SEED={seed}");
+                std::panic::resume_unwind(e);
+            }
+        };
+        total.steps += stats.steps;
+        total.crashes += stats.crashes;
+        total.fsync_crashes += stats.fsync_crashes;
+        total.commits += stats.commits;
+        total.duplicate_commits += stats.duplicate_commits;
+        total.stale_commits += stats.stale_commits;
+        total.rehydrations += stats.rehydrations;
+        total.replayed += stats.replayed;
+        total.effects_run += stats.effects_run;
+        total.worker_crashes += stats.worker_crashes;
+        total.pauses += stats.pauses;
+        total.lost += stats.lost;
+        total.truncated_bytes += stats.truncated_bytes;
+    }
+    eprintln!("{} seeds: {total:#?}", seeds.len());
+}
+
+#[test]
+fn same_seed_same_run() {
+    let a = run_seed(7, 1_500);
+    let b = run_seed(7, 1_500);
+    assert_eq!(format!("{a:?}"), format!("{b:?}"), "the simulation is deterministic");
+}
