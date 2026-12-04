@@ -124,3 +124,4 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).
 - bise page `agent-sdk-durable` (latest v10, HTML in durable-proto's `$TMPDIR/agent-sdk-durable-v10.html`): results for Gabriel.
 - bise page `durable-arch-review` v5: the architecture and the plan this list comes from.
+- #93480 body is shared with durable-synthesis: fetch fresh, edit, then diff against a second fresh fetch before `gh pr edit` (only your lines must differ).
