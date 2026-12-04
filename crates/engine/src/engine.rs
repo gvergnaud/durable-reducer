@@ -26,7 +26,19 @@ pub mod mutants {
         pub static SKIP_LEASE_TOKEN: Cell<bool> = const { Cell::new(false) };
         /// A hosted commit is not checked against the entity's version.
         pub static SKIP_HOSTED_VERSION: Cell<bool> = const { Cell::new(false) };
+        /// A send's dedup key is ignored: a retried send is enqueued again.
+        pub static SKIP_SEND_DEDUP: Cell<bool> = const { Cell::new(false) };
+        /// A page of events comes back newest first.
+        pub static REVERSE_EVENTS: Cell<bool> = const { Cell::new(false) };
+        /// Timers fire this many ms before they are due.
+        pub static EARLY_TIMERS_MS: Cell<u64> = const { Cell::new(0) };
     }
+}
+
+#[cfg(feature = "mutants")]
+fn mutant<T: Copy>(key: &'static std::thread::LocalKey<std::cell::Cell<T>>, off: T) -> T {
+    let _ = off;
+    key.with(|value| value.get())
 }
 
 fn skip_lease_token() -> bool {
@@ -41,6 +53,27 @@ fn skip_hosted_version() -> bool {
     return mutants::SKIP_HOSTED_VERSION.with(|on| on.get());
     #[cfg(not(feature = "mutants"))]
     false
+}
+
+fn skip_send_dedup() -> bool {
+    #[cfg(feature = "mutants")]
+    return mutant(&mutants::SKIP_SEND_DEDUP, false);
+    #[cfg(not(feature = "mutants"))]
+    false
+}
+
+fn reverse_events() -> bool {
+    #[cfg(feature = "mutants")]
+    return mutant(&mutants::REVERSE_EVENTS, false);
+    #[cfg(not(feature = "mutants"))]
+    false
+}
+
+fn early_timers_ms() -> Millis {
+    #[cfg(feature = "mutants")]
+    return mutant(&mutants::EARLY_TIMERS_MS, 0);
+    #[cfg(not(feature = "mutants"))]
+    0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,7 +269,7 @@ impl Engine {
         validate_action(&action)?;
         self.refuse_ended(entity)?;
         if let (Some(k), Some(e)) = (&dedup_key, self.d.entities.get(entity)) {
-            if let Some(seq) = e.dedup.get(k) {
+            if let Some(seq) = e.dedup.get(k).filter(|_| !skip_send_dedup()) {
                 return Ok(Plan::reply(SendReply {
                     seq: *seq,
                     duplicate: true,
@@ -895,6 +928,9 @@ impl Engine {
         };
         events.truncate(limit);
         let next = events.last().map_or(after, |ev| ev.cursor);
+        if reverse_events() {
+            events.reverse();
+        }
         Ok(EventsPage {
             events,
             next,
@@ -1191,7 +1227,7 @@ impl Engine {
     pub fn decide_tick(&self, now: Millis) -> Plan<()> {
         let mut records = Vec::new();
         for (fire_at, entity, key) in &self.timer_index {
-            if *fire_at > now {
+            if *fire_at > now + early_timers_ms() {
                 break;
             }
             records.push(Record::TimerFired {

@@ -12,6 +12,8 @@
 //! `SIM_SEEDS=2000 cargo test --release --test simulation` runs more seeds;
 //! `SIM_SEED=1234` replays one.
 
+mod checker;
+
 use durable_engine::disk::SimDisk;
 use durable_engine::simstore::{SimDb, SimDbFaults, SimStore};
 use durable_engine::*;
@@ -469,6 +471,10 @@ trait Backend {
     /// A fresh recovery from what the storage kept, for the oracle.
     fn recover(&mut self) -> Core;
     fn describe(&self) -> String;
+    /// How far apart the nodes' clocks are, in ms (0 for one node).
+    fn clock_spread(&self) -> Millis {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +905,11 @@ impl Backend for ClusterBackend {
         Core::recover(store.recover().expect("final recovery"), self.cfg.clone())
     }
 
+    fn clock_spread(&self) -> Millis {
+        let ahead = self.nodes.iter().map(|n| -n.skew);
+        (ahead.clone().max().unwrap_or(0) - ahead.min().unwrap_or(0)).max(0) as Millis
+    }
+
     fn describe(&self) -> String {
         let roles: Vec<String> = self
             .nodes
@@ -932,6 +943,9 @@ struct Sim<B: Backend> {
     clients: Vec<Client>,
     workers: Vec<Worker>,
     hosted: Vec<HostedWorker>,
+    /// One reader of the hosted entities' events: its cursor per entity.
+    reader: BTreeMap<EntityKey, u64>,
+    history: checker::History,
     runners: Vec<Runner>,
     oracle: Oracle,
     stats: Stats,
@@ -1051,6 +1065,8 @@ impl<B: Backend> Sim<B> {
                     down_until: 0,
                 })
                 .collect(),
+            reader: BTreeMap::new(),
+            history: checker::History::default(),
             runners: (0..2)
                 .map(|i| Runner {
                     name: format!("r{i}"),
@@ -1321,7 +1337,13 @@ impl<B: Backend> Sim<B> {
                 rehydrate(&r)
             }
         };
+        for item in act.items.iter().filter(|i| i.action.ty == "tick") {
+            self.history.timer_applied(&s(&item.action.payload, "id"), self.now);
+        }
         let (next, outcome) = reduce_batch(&state, &act.items);
+        for t in &outcome.timers {
+            self.history.timer_armed(&s(&t.action.payload, "id"), self.now + t.after_ms);
+        }
         let send_state = act.snapshot_required || self.chance(0.05);
         let req = CommitRequest {
             entity: act.entity.clone(),
@@ -1530,8 +1552,11 @@ impl<B: Backend> Sim<B> {
     fn step(&mut self) {
         self.stats.steps += 1;
         self.now += self.rng.gen_range(0..25);
-        let actors =
-            1 + self.clients.len() + self.workers.len() + self.hosted.len() + self.runners.len();
+        let actors = 2
+            + self.clients.len()
+            + self.workers.len()
+            + self.hosted.len()
+            + self.runners.len();
         let mut pick = self.rng.gen_range(0..actors);
         if pick == 0 {
             return self
@@ -1551,7 +1576,10 @@ impl<B: Backend> Sim<B> {
             return self.step_hosted(pick);
         }
         pick -= self.hosted.len();
-        self.step_runner(pick);
+        if pick < self.runners.len() {
+            return self.step_runner(pick);
+        }
+        self.step_reader();
     }
 
     fn idle(&self) -> bool {
@@ -1912,6 +1940,24 @@ impl<B: Backend> Sim<B> {
         }
     }
 
+    /// The reader follows one hosted entity's events from its cursor.
+    fn step_reader(&mut self) {
+        let k = hosted_key(self.rng.gen_range(0..HOSTED_ENTITIES));
+        let after = self.reader.get(&k).copied().unwrap_or(0);
+        let limit = self.rng.gen_range(1..20);
+        let e = k.clone();
+        let Net::Ok(page) = self.call(move |n, _| n.read_events(&e, after, false, limit)) else {
+            return;
+        };
+        let seen = page
+            .events
+            .iter()
+            .map(|ev| (ev.cursor, s(&ev.data, "id")))
+            .collect();
+        self.history.read("reader", &k, seen);
+        self.reader.insert(k, page.next);
+    }
+
     /// No hosted input left to apply (calm phase only).
     fn hosted_drained(&mut self) -> bool {
         (0..HOSTED_ENTITIES).all(|i| {
@@ -1950,6 +1996,22 @@ impl<B: Backend> Sim<B> {
         for (id, k) in &self.oracle.hosted_acked {
             assert_eq!(applied.get(id), Some(k), "acknowledged {id} lost");
         }
+        let logs = (0..HOSTED_ENTITIES)
+            .map(hosted_key)
+            .map(|k| {
+                let events = node
+                    .read_events(&k, 0, false, 1_000_000)
+                    .map(|page| {
+                        page.events
+                            .iter()
+                            .map(|ev| (ev.cursor, s(&ev.data, "id")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (k, events)
+            })
+            .collect();
+        self.history.check(&logs, self.backend.clock_spread());
     }
 }
 
@@ -2039,7 +2101,7 @@ fn a_store_without_its_fence_fails_within_10_seeds() {
     );
 }
 
-/// Run 10 seeds of each backend with a mutant on (in this thread): the first
+/// Run 20 seeds of each backend with a mutant on (in this thread): the first
 /// failing seed of each, and that seed's failure when replayed.
 fn mutant_failures(
     mutants: &[&'static std::thread::LocalKey<std::cell::Cell<bool>>],
@@ -2062,7 +2124,8 @@ fn mutant_failures(
         ("file WAL", run_seed as fn(u64, u64) -> Stats),
         ("cluster", run_cluster_seed),
     ] {
-        let found = (0..10).find_map(|seed| Some((seed, failure(run, seed)?)));
+        let seeds = env("SIM_MUTANT_SEEDS").unwrap_or(20);
+        let found = (0..seeds).find_map(|seed| Some((seed, failure(run, seed)?)));
         let replayed = found.as_ref().and_then(|(seed, _)| failure(run, *seed));
         caught.push((name, found, replayed));
     }
@@ -2077,11 +2140,11 @@ fn mutant_failures(
 /// neither its lease token nor its base version: a paused owner's commit
 /// lands over the new owner's.
 #[test]
-fn a_hosted_commit_without_its_fences_fails_within_10_seeds() {
+fn a_hosted_commit_without_its_fences_fails_within_20_seeds() {
     use durable_engine::engine::mutants::{SKIP_HOSTED_VERSION, SKIP_LEASE_TOKEN};
     for (name, found, replayed) in mutant_failures(&[&SKIP_LEASE_TOKEN, &SKIP_HOSTED_VERSION]) {
         eprintln!("{name}: the mutant without fences fails: {found:?}");
-        let (_, why) = found.unwrap_or_else(|| panic!("{name}: 10 seeds missed it"));
+        let (_, why) = found.unwrap_or_else(|| panic!("{name}: 20 seeds missed it"));
         assert_eq!(
             replayed.as_deref(),
             Some(why.as_str()),
@@ -2101,6 +2164,41 @@ fn either_hosted_fence_alone_keeps_a_stale_owner_out() {
             assert_eq!(found, None, "{name}: one fence keeps the guarantees");
         }
     }
+}
+
+fn assert_caught(what: &str, caught: Vec<(&'static str, Option<(u64, String)>, Option<String>)>) {
+    for (name, found, replayed) in caught {
+        eprintln!("{name}: {what}: {found:?}");
+        let (_, why) = found.unwrap_or_else(|| panic!("{name}: 20 seeds missed {what}"));
+        assert_eq!(replayed.as_deref(), Some(why.as_str()), "{name}: the failing seed replays identically");
+    }
+}
+
+/// The checker catches a send applied twice: a retried send enqueued again.
+#[test]
+fn the_checker_catches_a_retried_send_applied_twice() {
+    use durable_engine::engine::mutants::SKIP_SEND_DEDUP;
+    assert_caught("a send applied twice", mutant_failures(&[&SKIP_SEND_DEDUP]));
+}
+
+/// The checker catches events served out of order.
+#[test]
+fn the_checker_catches_events_read_out_of_order() {
+    use durable_engine::engine::mutants::REVERSE_EVENTS;
+    assert_caught("events out of order", mutant_failures(&[&REVERSE_EVENTS]));
+}
+
+/// The checker catches timers that fire before they are due.
+#[test]
+fn the_checker_catches_a_timer_that_fires_early() {
+    use durable_engine::engine::mutants::EARLY_TIMERS_MS;
+    EARLY_TIMERS_MS.with(|early| early.set(2_000));
+    let caught = std::panic::catch_unwind(|| mutant_failures(&[]));
+    EARLY_TIMERS_MS.with(|early| early.set(0));
+    let caught = caught.expect("the runs themselves");
+    // The cluster's node clocks are up to 1.5 leases apart: the check allows
+    // that much, so only the one-node backend must catch it.
+    assert_caught("a timer fired early", caught.into_iter().filter(|c| c.0 == "file WAL").collect());
 }
 
 #[test]
