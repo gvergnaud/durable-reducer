@@ -90,6 +90,7 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - burst's awaited commits (10.7/turn) are Update answers, not snapshots.
 - The bench runs controller, worker and clients in one Python process: it saturates at ~1 000 sleeping sessions on the Mac and ~300 on the VM, on both backends alike. Over that, numbers measure the bench (L03d).
 - macOS `kern.ipc.somaxconn` = 128: thousands of concurrent client streams get "All connection attempts failed"; the bench bounds its client calls (`BENCH_CLIENT_CONCURRENCY`, default 64).
+- Feedback loop: `cd agents/agents_controller && .venv/bin/python tests/workloads/loop.py quick` (~4.5 min on the Mac, `DURABLE_SERVER_BIN`, `TEMPORAL_TEST_*` set); `--runs 3` before deciding. One quick run vs another of the same code: up to ±35 % on a Mac.
 - The VM is noisy on p95 (vibebot_day 1 494–2 834 ms across 3 runs of the same code): never decide on one run.
 - Every timed wait > 0 is a server timer (`DURABLE_TIMER_MIN_SECONDS=0`).
 - A durable Session's clock is its server's: `session_binding._build_determinism_source` gives the Core `LocalDeterminismSource(time_unix_ms=_workflow_time_unix_ms)` (execution.now() = `ctx.now_ms`). It was the worker's wall clock: deadlines didn't hold across workers, and the dev clock exposed it.

@@ -119,7 +119,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: T23.
 
 ### L04 · the matrix command and stored results
-- status: todo
+- status: doing · DASH 5ec936091539, 8525329c3805: `tests/workloads/loop.py quick|full [--runs N] [--save-baseline]`, results in `tests/workloads/results/<date>-<commit>-<matrix>.json`, baseline `baseline-<matrix>.json`, a markdown table with REGRESSION flags. `loop quick` on the Mac: 268 s (5 workloads × 2 backends). Two quick runs of the same code differ by up to 35 % on a Mac, so the default threshold is 40 % for one run, 15 % for a median of 3. Left: `loop full` on the VM (lent to durable-synthesis until ~00:30); Temporal on Postgres is not in the bench (needs a Postgres dev server setup)
 - goal: one command runs workload × backend (Temporal SQLite, Temporal Postgres, durable; Restate and Kairos when T27/T28a land) at equal work and equal durability; writes JSON results into the repo (`bench/results/<date>-<commit>.json`), compares them with a baseline file, and flags regressions over a noise threshold (3 runs when a number decides).
 - touches: DASH `tests/workloads/`, `bench/` (results + baseline).
 - done when: `loop quick` (a small matrix) runs in under 5 min on the Mac and prints a regression table; `loop full` runs every workload on the VM.
