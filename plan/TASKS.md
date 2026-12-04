@@ -129,7 +129,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics skew the numbers they explain, so they run on a second pass, only for the rows that regressed.
 
 ### L05a · a regressed row explains itself
-- status: doing
+- status: done · DASH daeeb78ddd32: `loop` reruns each regressed row once with BENCH_TRACE, BENCH_COUNT_COMMITS (durable) and BENCH_PROFILE, stores `<stamp>-diagnostic-<workload>-<backend>.json` and prints calls per turn, top state-patch keys, top functions. Forced check (`--threshold 0`, vibebot_day): durable 32.6 commit_sent + 1.25 awaited commits/turn; state patch biggest `set:runtime/pending_actions/0/completion_request` 261 KB/turn (the conversation in the pending model request, T06); the bench process's top functions are the controller's (SQLAlchemy, event streams), which L03d moves out
 - goal: when `loop` flags a row, it runs it once more with `BENCH_TRACE`, `BENCH_COUNT_COMMITS` (durable) and `BENCH_PROFILE`, and attaches what changed: calls per turn and their time (worker.commit, commit_sent, controller.update...), state-patch bytes per turn by key, Update handler and answer-commit times, the worker's top functions by cumulative time.
 - touches: DASH `tests/workloads/loop.py`.
 - done when: a forced regression (a stub delay or `--threshold 0`) prints and stores that breakdown for its row, with no extra flag.
