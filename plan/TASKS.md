@@ -170,7 +170,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - touches: DR `crates/engine/tests/simulation.rs`, `simstore.rs`.
 
 ### L07b · simulation: hosted entities
-- status: todo
+- status: done · DR eeb0a7b: 2 hosted owners next to the workers (lease, inbox polls, a commit with the whole state and one event per input, pauses past the lease, crashes, releases); the oracle checks each acked send applied once by its entity, the event log = the applied inputs in order, two owners never land one version. 3 000 seeds × 2 backends green (58 s). Done-when fixed: the token check alone is not a guarantee: a stale owner is fenced by its token AND by its base version, so skipping one breaks nothing (`either_hosted_fence_alone_keeps_a_stale_owner_out`); skipping both fails at seed 0 on both backends and replays identically (`a_hosted_commit_without_its_fences_fails_within_10_seeds`). Mutants: engine feature `mutants` (thread-local switches, dev-dependency only). Timers and ephemeral events of hosted entities are not simulated yet (L08 can add them with the checker).
 - goal: the simulation also drives hosted entities: workers that claim leases, poll the inbox, commit with the lease token (state patches, events, update results, timers), renew and lose leases, crash between commits; the oracle checks each acked send/update applied once, no commit from a lost lease, timers fire once and never early, events seen only once durable.
 - touches: DR `crates/engine/tests/simulation.rs` (a hosted reducer next to `acct`).
 - done when: 3 000 seeds per backend green with hosted entities on; a mutant that skips the lease-token check on commit fails within 10 seeds; a failing seed replays identically.

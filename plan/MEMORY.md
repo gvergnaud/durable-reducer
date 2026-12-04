@@ -128,3 +128,5 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Bench turn ids: `SessionClient.run_turn` events carry the turn as `event.payload.turn.id` (no `turn_id` attribute); model requests carry `request.turn_id`. Awaited commits are timed per `HostedContext.key`, in the bench's process only (not with BENCH_WORKER_PROCESSES).
 - DR: never run `cargo fmt` either: the tree is not rustfmt-clean, it rewraps untouched files (engine.rs, model.rs, hosted.rs, timers.rs). Format by hand.
 - DR simulation: `SIM_SEEDS=3000 cargo test --release -p durable-engine --test simulation` ≈ 60 s on the Mac (both backends). Mutants go through `SimDbFaults` fields (test-only sim store), not production code.
+- DR engine mutants: feature `mutants` (on only through the engine's own dev-dependency), thread-local switches in `engine::mutants` (SKIP_LEASE_TOKEN, SKIP_HOSTED_VERSION); simulation helper `mutant_failures(&[..])` runs 10 seeds per backend and replays the first failure.
+- A hosted owner can get `NotFound` on commit after a failover: the deposed leader granted a lease on an entity whose first send never became durable. Treat it as a lost lease.
