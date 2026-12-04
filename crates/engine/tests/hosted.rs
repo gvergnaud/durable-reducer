@@ -281,6 +281,86 @@ fn owner_commits_without_items_and_keeps_its_lease() {
     );
 }
 
+/// Start `entity`, take its lease, and answer each of `ids` as an Update of it.
+fn answer_updates(core: &mut Core, now: &mut u64, entity: &EntityKey, ids: &[&str]) {
+    let plan = core.engine.decide_send(*now, entity, act("start"), None);
+    core.run(plan).unwrap();
+    let a = core
+        .engine
+        .poll_hosted_activation(*now, "w1", &["session".into()])
+        .expect("activation");
+    assert_eq!(&a.entity, entity);
+    let mut base = a.version;
+    let mut after = a.through_seq;
+    let plan = core.engine.decide_commit(
+        *now,
+        commit(&a, base, a.through_seq, Outcome::default(), Some(json!({}))),
+    );
+    base = core.run(plan).unwrap().version;
+    for id in ids {
+        *now += 1;
+        let plan = core.engine.decide_update(*now, entity, act("ask"), (*id).into());
+        core.run(plan).unwrap();
+        let batch = core
+            .engine
+            .poll_inbox(
+                *now,
+                &InboxPoll {
+                    entity: entity.clone(),
+                    token: a.token,
+                    after_seq: after,
+                },
+            )
+            .unwrap();
+        let seq = batch.items[0].seq;
+        after = seq;
+        let answer = Outcome {
+            update_results: vec![UpdateResult {
+                update_id: (*id).into(),
+                outcome: UpdateOutcome::Ok { result: json!(id) },
+            }],
+            ..Default::default()
+        };
+        let plan = core.engine.decide_commit(*now, commit(&a, base, seq, answer, None));
+        base = core.run(plan).unwrap().version;
+    }
+    let plan = core.engine.decide_commit(
+        *now,
+        CommitRequest {
+            outcome: Outcome {
+                active: Some(false),
+                ..Default::default()
+            },
+            ..commit(&a, base, after, Outcome::default(), None)
+        },
+    );
+    core.run(plan).unwrap();
+    core.engine.release(entity, a.token);
+}
+
+#[test]
+fn each_entity_keeps_its_own_update_results_whatever_the_others_answer() {
+    let mut core = Core {
+        engine: Engine::new(
+            Durable::default(),
+            Config {
+                update_retention: 2,
+                ..Config::default()
+            },
+        ),
+        records: vec![],
+    };
+    let (quiet, busy) = (EntityKey::new("session", "quiet"), EntityKey::new("session", "busy"));
+    let mut now = 0;
+    answer_updates(&mut core, &mut now, &quiet, &["q1"]);
+    // Another entity answers many more Updates than the retention.
+    answer_updates(&mut core, &mut now, &busy, &["b1", "b2", "b3", "b4", "b5"]);
+    let done = |core: &Core, id: &str| matches!(core.engine.update_status(id), Some(UpdateReply::Done { .. }));
+    assert!(done(&core, "q1"), "a retry of q1 still gets its result");
+    assert!(!done(&core, "b1") && !done(&core, "b3"));
+    assert!(done(&core, "b4") && done(&core, "b5"));
+}
+
 #[test]
 fn new_items_reach_the_owner_and_updates_are_answered_later() {
     let (mut core, a) = start_core();

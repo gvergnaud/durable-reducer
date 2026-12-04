@@ -27,6 +27,8 @@ pub struct Config {
     pub max_effects_per_commit: usize,
     pub journal_cap: usize,
     pub dedup_cap: usize,
+    /// Finished Update results kept per entity: a retry of an Update among
+    /// its entity's last this many gets its result again.
     pub update_retention: usize,
     /// Durable events kept per entity before the oldest are dropped, read or
     /// not (consumers normally trim them first).
@@ -52,7 +54,7 @@ impl Default for Config {
             max_effects_per_commit: 1024,
             journal_cap: 256,
             dedup_cap: 4096,
-            update_retention: 100_000,
+            update_retention: 10_000,
             event_retention: 100_000,
             ephemeral_retention: 10_000,
             timer_window: None,
@@ -1237,13 +1239,19 @@ impl Engine {
         seq
     }
 
+    /// Keep the result with its entity: each entity holds its own last
+    /// `update_retention`, so another entity's Updates never push it out.
     fn finish_update(&mut self, update_id: &str, outcome: UpdateOutcome, version: u64) {
-        if let Some(u) = self.d.updates.get_mut(update_id) {
-            u.status = UpdateStatus::Done { outcome, version };
-            self.d.done_updates.push_back(update_id.to_string());
-        }
-        while self.d.done_updates.len() > self.cfg.update_retention {
-            if let Some(old) = self.d.done_updates.pop_front() {
+        let Some(u) = self.d.updates.get_mut(update_id) else {
+            return;
+        };
+        u.status = UpdateStatus::Done { outcome, version };
+        let Some(e) = self.d.entities.get_mut(&u.entity) else {
+            return;
+        };
+        e.done_updates.push_back(update_id.to_string());
+        while e.done_updates.len() > self.cfg.update_retention {
+            if let Some(old) = e.done_updates.pop_front() {
                 self.d.updates.remove(&old);
             }
         }

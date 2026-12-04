@@ -257,6 +257,11 @@ pub struct Entity {
     /// The seq the next event gets; events before `events[0].seq` are gone.
     #[serde(default = "first_seq")]
     pub next_event_seq: u64,
+    /// This entity's finished Updates, oldest first: each entity keeps its
+    /// own last `update_retention` results, as a Temporal Workflow keeps its
+    /// own, so a busy entity never drops another's.
+    #[serde(default)]
+    pub done_updates: VecDeque<String>,
 }
 
 fn first_seq() -> u64 {
@@ -282,6 +287,7 @@ impl Entity {
             ended: None,
             events: VecDeque::new(),
             next_event_seq: 1,
+            done_updates: VecDeque::new(),
         }
     }
 }
