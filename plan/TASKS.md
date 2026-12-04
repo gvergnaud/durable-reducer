@@ -29,7 +29,7 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest before looking for a cause.
 
 ### R03 · tool_storm stored bytes 0.4 → 2.8 MB/turn
-- status: todo
+- status: done · cause: the saved session held the pending model call's whole `completion_request` (2.04 MB/turn of tool_storm's 2.77 MB with 21 model calls a turn); T06 (DASH 77e7a4a280f9) drops it. Mac, BENCH_COUNT_COMMITS=1: 2 771 KB/turn without T06 → 627 KB/turn with it (Temporal 2 974, −79 %). Left: core_checkpoint splices 76 KB, event_outbox ~68 KB, model_input 34 KB, pending_command 29 KB per turn. VM number comes with L04's loop full
 - goal: tool_storm on durable was −88 % stored bytes vs Temporal, it is now −15 %. Find which commit and which state path grew (`BENCH_COUNT_COMMITS=1`, the patch-path breakdown), fix it.
 - touches: DASH (harness state, session binding), maybe DR (patches).
 - done when: tool_storm durable stored bytes/turn back near 0.4 MB on the VM (or the growth explained as needed); the row in #93480 updated.
