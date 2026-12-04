@@ -599,6 +599,16 @@ pub enum PatchOp {
     Append { path: Vec<Json>, values: Vec<Json> },
     /// Remove the key at `path` from its object.
     Remove { path: Vec<Json> },
+    /// Replace `delete` characters of the string at `path`, from character
+    /// `at`, with `insert`: the change to a long string (a serialized
+    /// checkpoint, a growing text) without sending all of it. Characters are
+    /// Unicode scalar values, as Python counts them.
+    Splice {
+        path: Vec<Json>,
+        at: usize,
+        delete: usize,
+        insert: String,
+    },
 }
 
 impl StatePatch {
@@ -635,6 +645,28 @@ impl StatePatch {
                         _ => return Err("remove needs an object".into()),
                     },
                     _ => return Err("remove needs an object key".into()),
+                },
+                PatchOp::Splice {
+                    path,
+                    at,
+                    delete,
+                    insert,
+                } => match walk(state, path)? {
+                    Json::String(text) => {
+                        let byte = |chars: usize| {
+                            text.char_indices()
+                                .map(|(i, _)| i)
+                                .chain(std::iter::once(text.len()))
+                                .nth(chars)
+                        };
+                        let start = byte(*at).ok_or("splice starts past the end")?;
+                        let end = at
+                            .checked_add(*delete)
+                            .and_then(byte)
+                            .ok_or("splice deletes past the end")?;
+                        text.replace_range(start..end, insert);
+                    }
+                    _ => return Err("splice needs a string".into()),
                 },
             }
         }

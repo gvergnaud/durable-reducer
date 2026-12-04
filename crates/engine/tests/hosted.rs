@@ -86,6 +86,47 @@ fn patched(act: &Activation, base: u64, ops: serde_json::Value) -> CommitRequest
 }
 
 #[test]
+fn a_splice_changes_part_of_a_long_string_by_characters() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        commit(
+            &a,
+            0,
+            a.through_seq,
+            Outcome::default(),
+            Some(json!({"checkpoint": "{\"messages\":[\"héllo\"]}"})),
+        ),
+    );
+    core.run(plan).unwrap();
+    // Insert before the closing `]}`, after a two-byte character: counted in characters.
+    let plan = core.engine.decide_commit(
+        2,
+        patched(
+            &a,
+            1,
+            json!([{"op": "splice", "path": ["checkpoint"], "at": 20, "delete": 0, "insert": ",\"wörld\""}]),
+        ),
+    );
+    assert_eq!(core.run(plan).unwrap().version, 2);
+    let expected = json!({"checkpoint": "{\"messages\":[\"héllo\",\"wörld\"]}"});
+    let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
+    assert_eq!(stored(&core).state, expected);
+    assert_eq!(stored(&core.restart()).state, expected);
+    // A splice past the end is refused and records nothing.
+    let plan = core.engine.decide_commit(
+        3,
+        patched(
+            &a,
+            2,
+            json!([{"op": "splice", "path": ["checkpoint"], "at": 40, "delete": 1, "insert": ""}]),
+        ),
+    );
+    assert!(core.run(plan).is_err());
+    assert_eq!(stored(&core).state, expected);
+}
+
+#[test]
 fn a_state_patch_changes_the_stored_state_and_survives_a_restart() {
     let (mut core, a) = start_core();
     let plan = core.engine.decide_commit(
