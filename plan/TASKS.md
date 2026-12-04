@@ -254,7 +254,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main` (12 commits behind). The file WAL (dev server, one-node simulation) stays full-image (`paged = false`, nothing evicted); only the Postgres store pages.
 
 ### T10 · metrics
-- status: todo
+- status: done · DR 53ddc3d: `GET /metrics` (Prometheus text, no new dependency): counters appends, appended records (group commit size = records / appends), commits, timers fired; histogram append seconds (fsync or Postgres); gauges from `Engine::gauges(now)` at scrape time: entities, leases, hosted leases, ready, inbox items, timers in memory / due / oldest due lateness, effects in flight / queued, pending updates, update waiters, epoch, role, durable and applied LSN. `crates/server/tests/metrics.rs`: 20 sends, a waiting update, 10 owners committing with a 50 ms timer: every series moves (10 commits, 10 timers fired). Not wired for the Postgres cluster node yet (same handler, its flusher has no append timing).
 - goal: a Prometheus `/metrics` on each node: commits/s, group commit size, append latency (fsync or PG), resident entities, leases, inbox depth, timers due and late, update waiters, leader term. Needed to measure T11-T20.
 - touches: DR `crates/server`, `crates/engine` (counters only).
 - done when: a server test scrapes `/metrics` under load and sees each series move.
