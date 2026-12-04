@@ -83,14 +83,21 @@ Comes before the rest of the optimization work: every later task measures with i
 L03 was too big for one task (split 4 Dec): sleepers first, then routines and triggers, then builds (needs T23). Waits of days on a simulated clock are already proven by T04's test; the bench runs real time on both backends (`temporal server start-dev` cannot skip time), so its sleepers sleep minutes.
 
 ### L03a · workload: many sleeping sessions
-- status: doing
+- status: done · DASH 1192110be30c: `sleepers` (send + poll, no client stream; `BENCH_CLIENT_CONCURRENCY`; wake lateness read in the worker; `BENCH_TRACEMALLOC`). Mac 300 sessions × 30 s: both 300/300, same transcript; wake late p50/p95 D 180/529 ms vs T 4.7/6.7 s; durable holds 0 sessions in worker memory; RSS per sleeper D 403–503 KB vs T 240–324 KB, Python-held ~61 vs ~53 KB (tracemalloc: pydantic/controller objects, no per-session leak found; the RSS gap is unexplained). 1 000 on Mac and 300 on the VM saturate the one bench process on both backends (VM 300: T 191/300 done, wake late p50 15.8 s; D 156/300, 1.6 s): the controller must leave the process to go further → L03d
 - goal: `sleepers`: N sessions (1 000 Mac, 10 000 VM) each run a turn whose model calls `wait` for `sleep_s` (an approval waiting on a person), then reply. Record worker RSS while all sleep (per sleeping session), timer lateness at the wake (fired − deadline), and the turn's end.
 - touches: DASH `tests/workloads/sleepers.py`, bench (`sleep_s` field, RSS sampled mid-sleep, lateness).
 - done when: runs on both backends with the same transcript; RSS per sleeping session recorded for both; durable holds no session in worker memory while they sleep.
 - depends on: L02.
 
-### L03b · workloads: routines and trigger bursts
+### L03d · bench: controller and worker out of the client's process
 - status: todo
+- goal: the bench's controller (FastAPI, SQLAlchemy) and worker run in their own processes, as in prod, so the clients' polls no longer starve the worker; then sleepers at 10 000 on the VM, and the RSS gap of L03a measured in the worker process alone.
+- touches: DASH `tests/support/durable_session_backend.py`, `session_api_fixture.py`, bench.
+- done when: VM sleepers 10 000 on both backends, no timeouts from the bench itself; worker RSS per sleeping session for both.
+- depends on: L03a.
+
+### L03b · workloads: routines and trigger bursts
+- status: doing
 - goal: `routines` (sessions woken by a timer every N minutes, a cron), `triggers` (a webhook burst fanned out to many sessions: Slack/GitHub/Linear shapes).
 - touches: DASH `tests/workloads/`, bench.
 - done when: each runs on both backends with the same transcript.
