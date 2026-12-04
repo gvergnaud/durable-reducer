@@ -97,11 +97,12 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - done when: routines 10 × 10 runs and the full routines workload pass on durable with no timeout; `test_durable_waits.py`, durable suites green.
 - depends on: L03b.
 
-### L03d · bench: controller and worker out of the client's process
+### L03d · bench: controller and worker out of the client's process (absorbs T08)
 - status: doing
-- goal: the bench's controller (FastAPI, SQLAlchemy) and worker run in their own processes, as in prod, so the clients' polls no longer starve the worker; then sleepers at 10 000 on the VM, and the RSS gap of L03a measured in the worker process alone.
-- touches: DASH `tests/support/durable_session_backend.py`, `session_api_fixture.py`, bench.
-- done when: VM sleepers 10 000 on both backends, no timeouts from the bench itself; worker RSS per sleeping session for both.
+- goal: the bench's worker runs in N processes of its own (sessions spread by the server's leases on durable, by the task queue on Temporal), the controller stays with the clients, as in prod the controller and workers are apart; so the clients' polls and the controller no longer starve the worker. Then sleepers at 10 000 on the VM, the RSS gap of L03a in the worker process alone, and T08's many_sessions at N = 1, 2, 4.
+- design: the stub model and its counters move to `tests/workloads/stub.py` (importable); `tests/workloads/worker_proc.py <spec.json>` installs the stub, builds the same workflow (name, control-plane binding with the fixture's signing key) and runs a durable worker or a Temporal worker until SIGTERM, then writes its counters; the fixture gets `external_workers=N` (starts none itself, hands out the spec); the bench merges the workers' counters.
+- touches: DASH bench, `tests/workloads/`, `session_api_fixture.py`, `support/durable_session_backend.py`.
+- done when: `BENCH_WORKER_PROCESSES=N` runs vibebot_day and sleepers on both backends with the same transcripts as in-process; VM sleepers 10 000 on both, no timeouts from the bench itself; worker RSS per sleeping session for both; many_sessions at N = 1, 2, 4 on the VM in #93480.
 - depends on: L03a.
 
 ### L03b · workloads: routines and trigger bursts
@@ -215,7 +216,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: T06.
 
 ### T08 · bench: N worker processes, controller apart
-- status: todo
+- status: merged into L03d (4 Dec)
 - goal: `bench_runtime_perf.py` runs the controller in its own process and N worker processes (sessions spread by the server's leases), like prod.
 - touches: DASH `tests/bench_runtime_perf.py`, `tests/support/durable_session_backend.py`.
 - done when: many_sessions measured on the VM with N = 1, 2, 4 on durable and Temporal (`synchronous=FULL`): throughput, turn p50/p95, CPU per turn, in #93480.
