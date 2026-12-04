@@ -1181,6 +1181,9 @@ async fn publish_ephemeral(
         n.publish_ephemeral(now, &b.entity, b.token, b.data)
     })
     .await?;
+    // It applies no record, so `exec` wakes no one: wake the readers tailing
+    // the entity, or they would see it only with its next durable event.
+    s.changed.notify_waiters();
     Ok(Json(json!({ "cursor": cursor })))
 }
 

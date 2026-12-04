@@ -20,9 +20,55 @@ def apply(state, ops):
         elif op["op"] == "remove":
             del at[last]
         elif op["op"] == "splice":
-            text = at[last]
-            at[last] = text[: op["at"]] + op["insert"] + text[op["at"] + op["delete"] :]
+            value = at[last]
+            assert op["at"] + op["delete"] <= len(value)
+            at[last] = value[: op["at"]] + op["insert"] + value[op["at"] + op["delete"] :]
     return state
+
+
+def test_a_list_that_drops_its_first_item_sends_only_the_removal():
+    old = {"pending": [{"id": n, "body": "x" * 500} for n in range(4)]}
+    new = {"pending": old["pending"][1:]}
+
+    ops = state_patch(old, new)
+
+    assert ops == [{"op": "splice", "path": ["pending"], "at": 0, "delete": 1, "insert": []}]
+    assert apply(old, ops) == new
+
+
+def test_an_item_inserted_in_the_middle_travels_alone():
+    old = {"history": ["a" * 300, "b" * 300, "c" * 300]}
+    new = {"history": ["a" * 300, "new", "b" * 300, "c" * 300]}
+
+    ops = state_patch(old, new)
+
+    assert ops == [{"op": "splice", "path": ["history"], "at": 1, "delete": 0, "insert": ["new"]}]
+    assert apply(old, ops) == new
+
+
+def test_items_changed_in_place_send_their_own_change_then_the_extra_ones():
+    old = {"items": [{"n": 1, "text": "y" * 400}, "gone", "kept"]}
+    new = {"items": [{"n": 2, "text": "y" * 400}, "kept"]}
+
+    ops = state_patch(old, new)
+
+    assert ops == [
+        {"op": "set", "path": ["items", 0, "n"], "value": 2},
+        {"op": "splice", "path": ["items"], "at": 1, "delete": 1, "insert": []},
+    ]
+    assert apply(old, ops) == new
+    grown = {"items": [*new["items"], "tail"]}
+    assert state_patch(new, grown) == [{"op": "append", "path": ["items"], "values": ["tail"]}]
+
+
+def test_any_list_change_applies():
+    import random
+
+    rng = random.Random(7)
+    for _ in range(300):
+        old = [rng.randrange(5) for _ in range(rng.randrange(8))]
+        new = [rng.randrange(5) for _ in range(rng.randrange(8))]
+        assert apply({"l": old}, state_patch({"l": old}, {"l": new})) == {"l": new}
 
 
 def test_a_long_string_changed_in_one_place_sends_only_that_place():

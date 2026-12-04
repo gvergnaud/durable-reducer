@@ -600,14 +600,17 @@ pub enum PatchOp {
     /// Remove the key at `path` from its object.
     Remove { path: Vec<Json> },
     /// Replace `delete` characters of the string at `path`, from character
-    /// `at`, with `insert`: the change to a long string (a serialized
-    /// checkpoint, a growing text) without sending all of it. Characters are
-    /// Unicode scalar values, as Python counts them.
+    /// `at`, with the text `insert`: the change to a long string (a
+    /// serialized checkpoint, a growing text) without sending all of it.
+    /// Characters are Unicode scalar values, as Python counts them. On an
+    /// array, replace `delete` items from index `at` with the items `insert`:
+    /// an item inserted or removed anywhere in a list without sending the
+    /// rest of it.
     Splice {
         path: Vec<Json>,
         at: usize,
         delete: usize,
-        insert: String,
+        insert: Json,
     },
 }
 
@@ -651,8 +654,15 @@ impl StatePatch {
                     at,
                     delete,
                     insert,
-                } => match walk(state, path)? {
-                    Json::String(text) => {
+                } => match (walk(state, path)?, insert) {
+                    (Json::Array(items), Json::Array(values)) => {
+                        let end = at
+                            .checked_add(*delete)
+                            .filter(|end| *end <= items.len())
+                            .ok_or("splice deletes past the end")?;
+                        items.splice(*at..end, values.iter().cloned());
+                    }
+                    (Json::String(text), Json::String(insert)) => {
                         let byte = |chars: usize| {
                             text.char_indices()
                                 .map(|(i, _)| i)
@@ -666,7 +676,7 @@ impl StatePatch {
                             .ok_or("splice deletes past the end")?;
                         text.replace_range(start..end, insert);
                     }
-                    _ => return Err("splice needs a string".into()),
+                    _ => return Err("splice needs a string and text, or an array and items".into()),
                 },
             }
         }

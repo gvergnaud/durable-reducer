@@ -36,19 +36,56 @@ def _diff(old: Any, new: Any, path: List[Any], ops: Patch) -> None:
             elif not _same(old[key], value):
                 _diff(old[key], value, [*path, key], ops)
     elif isinstance(new, list):
-        if len(new) < len(old):
-            ops.append({"op": "set", "path": list(path), "value": new})
-            return
-        for index, (before, after) in enumerate(zip(old, new)):
-            if not _same(before, after):
-                _diff(before, after, [*path, index], ops)
-        if len(new) > len(old):
-            ops.append({"op": "append", "path": list(path), "values": new[len(old) :]})
+        _list_change(old, new, path, ops)
     elif isinstance(new, str) and len(new) >= SPLICE_MIN_CHARS:
         if old != new:
             ops.append(_string_change(old, new, path))
     elif not _same(old, new):
         ops.append({"op": "set", "path": list(path), "value": new})
+
+
+def _list_change(old: List[Any], new: List[Any], path: List[Any], ops: Patch) -> None:
+    """Item by item: the items both lists start and end with stay; between them, the items at the same place
+    change in place (a growing item sends its own change), then the extra ones are inserted or removed there.
+    A pending list that drops its first item, or a history that gains one in the middle, sends that item alone."""
+    old_size, new_size = len(old), len(new)
+    limit = min(old_size, new_size)
+    prefix = 0
+    while prefix < limit and _same(old[prefix], new[prefix]):
+        prefix += 1
+    suffix = 0
+    while suffix < limit - prefix and _same(old[old_size - 1 - suffix], new[new_size - 1 - suffix]):
+        suffix += 1
+    old_middle = old_size - prefix - suffix
+    new_middle = new_size - prefix - suffix
+    paired = min(old_middle, new_middle)
+    for index in range(prefix, prefix + paired):
+        _diff(old[index], new[index], [*path, index], ops)
+    at = prefix + paired
+    if new_middle > paired:
+        added = new[at : at + new_middle - paired]
+        if at == old_size:
+            ops.append({"op": "append", "path": list(path), "values": added})
+        else:
+            ops.append(
+                {
+                    "op": "splice",
+                    "path": list(path),
+                    "at": at,
+                    "delete": 0,
+                    "insert": added,
+                }
+            )
+    elif old_middle > paired:
+        ops.append(
+            {
+                "op": "splice",
+                "path": list(path),
+                "at": at,
+                "delete": old_middle - paired,
+                "insert": [],
+            }
+        )
 
 
 # A string this long that changes sends only its changed part: a serialized checkpoint or a growing text
@@ -78,4 +115,10 @@ def _string_change(old: str, new: str, path: List[Any]) -> Dict[str, Any]:
     insert = new[prefix : len(new) - suffix]
     if len(insert) * 2 > len(new):
         return {"op": "set", "path": list(path), "value": new}
-    return {"op": "splice", "path": list(path), "at": prefix, "delete": len(old) - prefix - suffix, "insert": insert}
+    return {
+        "op": "splice",
+        "path": list(path),
+        "at": prefix,
+        "delete": len(old) - prefix - suffix,
+        "insert": insert,
+    }

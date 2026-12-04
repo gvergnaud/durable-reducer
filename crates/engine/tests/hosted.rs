@@ -127,6 +127,42 @@ fn a_splice_changes_part_of_a_long_string_by_characters() {
 }
 
 #[test]
+fn a_splice_inserts_and_removes_items_anywhere_in_an_array() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"pending": ["a", "b", "c"]}))),
+    );
+    core.run(plan).unwrap();
+    // The first item leaves, one comes in after the second: only those travel.
+    let plan = core.engine.decide_commit(
+        2,
+        patched(
+            &a,
+            1,
+            json!([
+                {"op": "splice", "path": ["pending"], "at": 0, "delete": 1, "insert": []},
+                {"op": "splice", "path": ["pending"], "at": 1, "delete": 0, "insert": [{"x": 1}]},
+            ]),
+        ),
+    );
+    assert_eq!(core.run(plan).unwrap().version, 2);
+    let expected = json!({"pending": ["b", {"x": 1}, "c"]});
+    let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
+    assert_eq!(stored(&core).state, expected);
+    assert_eq!(stored(&core.restart()).state, expected);
+    // Past the end, or items into a string, is refused and records nothing.
+    for op in [
+        json!({"op": "splice", "path": ["pending"], "at": 2, "delete": 2, "insert": []}),
+        json!({"op": "splice", "path": ["pending"], "at": 0, "delete": 0, "insert": "text"}),
+    ] {
+        let plan = core.engine.decide_commit(3, patched(&a, 2, json!([op])));
+        assert!(core.run(plan).is_err());
+        assert_eq!(stored(&core).state, expected);
+    }
+}
+
+#[test]
 fn a_state_patch_changes_the_stored_state_and_survives_a_restart() {
     let (mut core, a) = start_core();
     let plan = core.engine.decide_commit(

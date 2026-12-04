@@ -246,6 +246,27 @@ class HostedContext:
         try:
             while self._pending:
                 group = self._take_group()
+                ephemeral = group[0][0].get("ephemeral", _UNCHANGED)
+                if ephemeral is not _UNCHANGED:
+                    landed = group[0][1]
+                    try:
+                        cursor = await self._publish(ephemeral)
+                    except LeaseLost as e:
+                        # Nothing after it can land either.
+                        for future in (landed, *(f for _, f in self._pending)):
+                            if not future.done():
+                                future.set_exception(e)
+                                future.exception()
+                        self._pending.clear()
+                        continue
+                    except Exception as e:  # noqa: BLE001 - lost to its readers only
+                        if not landed.done():
+                            landed.set_exception(e)
+                            landed.exception()
+                        continue
+                    if not landed.done():
+                        landed.set_result(cursor)
+                    continue
                 try:
                     version = await self._send([change for change, _ in group])
                 except BaseException as e:
@@ -275,7 +296,8 @@ class HostedContext:
     def _take_group(self) -> List[tuple[Dict[str, Any], "asyncio.Future[int]"]]:
         def alone(change: Mapping[str, Any]) -> bool:
             return (
-                change["end"] is not None
+                "ephemeral" in change
+                or change["end"] is not None
                 or change["active"] is not None
                 or bool(change["timers"])
                 or bool(change["cancel_timers"])
@@ -355,11 +377,39 @@ class HostedContext:
             self.ended = True
         return self.version
 
-    async def publish_ephemeral(self, data: Any) -> None:
-        """An event readers tailing the entity see in order, never stored."""
+    async def publish_ephemeral(self, data: Any) -> int:
+        """An event readers tailing the entity see in order, never stored; returns its cursor once the server
+        has it. See ``publish_ephemeral_nowait``."""
+        return await asyncio.shield(self.publish_ephemeral_nowait(data))
+
+    def publish_ephemeral_nowait(self, data: Any) -> "asyncio.Future[int]":
+        """Queue an event that readers tailing the entity see but the server never stores: a stream delta, a
+        progress tick, whose final state a durable event carries later. It leaves in call order with the
+        commits, after those queued before it, so a reader sees it after the events committed before it.
+
+        The server keeps the last ones in memory for readers that come late, and loses them on a restart or a
+        failover, as a broker drops what it keeps. A failed publish fails only its own future (lease lost
+        aside): nothing durable depends on it."""
+        if self.lost.is_set():
+            raise LeaseLost(self.key)
+        landed: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
+        self._pending.append(({"ephemeral": data}, landed))
+        if self._flusher is None:
+            self._flusher = asyncio.create_task(self._flush(), name=f"commit {self.key}")
+        return landed
+
+    async def _publish(self, data: Any) -> int:
+        if self.lost.is_set():
+            raise LeaseLost(self.key)
         try:
-            await self._host._call(
-                self._host._client.publish_ephemeral, self.type, self.id, self.token, json.dumps(data)
+            return int(
+                await self._host._call(
+                    self._host._client.publish_ephemeral,
+                    self.type,
+                    self.id,
+                    self.token,
+                    json.dumps(data),
+                )
             )
         except DurableError as e:
             if _code(e) == "stale_lease":
@@ -415,7 +465,10 @@ class Host:
                 continue
             try:
                 raw = await self._call(
-                    self._client.poll_hosted_activation, self.name, list(self.types), self.poll_wait_ms
+                    self._client.poll_hosted_activation,
+                    self.name,
+                    list(self.types),
+                    self.poll_wait_ms,
                 )
                 backoff = 0.05
             except Exception as e:  # noqa: BLE001 - the loop must survive
@@ -457,7 +510,12 @@ class Host:
         try:
             r = json.loads(await self._call(self._client.rehydrate, ty, id))
             snap = r.get("snapshot")
-            ctx = HostedContext(self, act, snap["state"] if snap else None, snap["schema"] if snap else None)
+            ctx = HostedContext(
+                self,
+                act,
+                snap["state"] if snap else None,
+                snap["schema"] if snap else None,
+            )
             if r["version"] != ctx.version:
                 raise RuntimeError(f"{key}: rehydration at v{r['version']}, activation at v{ctx.version}")
             self._log("owned", entity=key, version=ctx.version, items=len(act["items"]))
@@ -495,7 +553,12 @@ class Host:
         while not ctx.lost.is_set():
             try:
                 raw = await self._call(
-                    self._client.poll_inbox, ctx.type, ctx.id, ctx.token, ctx._delivered, self.renew_wait_ms
+                    self._client.poll_inbox,
+                    ctx.type,
+                    ctx.id,
+                    ctx.token,
+                    ctx._delivered,
+                    self.renew_wait_ms,
                 )
                 failures = 0
             except DurableError as e:
