@@ -24,6 +24,31 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 | G8 (part): lease TTL 30 → 10 s, renew every 3 s | DR 7875cea, DASH adb8729a5eb7 | durable_faults asserts handover < TTL + 3 s |
 | G1: Postgres primary lost, sync standby promoted, under load | DR 5a37c4a | `standby.rs`: 4 542 acked before the kill, 6 697 total, writes back in 676 ms, nothing lost |
 
+## Regressions from the VM re-measure (durable-synthesis, PoC b215914 + DR 5a37c4a)
+
+Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest before looking for a cause.
+
+### R03 · tool_storm stored bytes 0.4 → 2.8 MB/turn
+- status: todo
+- goal: tool_storm on durable was −88 % stored bytes vs Temporal, it is now −15 %. Find which commit and which state path grew (`BENCH_COUNT_COMMITS=1`, the patch-path breakdown), fix it.
+- touches: DASH (harness state, session binding), maybe DR (patches).
+- done when: tool_storm durable stored bytes/turn back near 0.4 MB on the VM (or the growth explained as needed); the row in #93480 updated.
+- depends on: none.
+
+### R04 · S3 time to first token +40 %, durable latency grows over 300 turns
+- status: todo
+- goal: find why S3's TTFT is 40 % above Temporal and why durable's turn latency climbs over a 300-turn run (state, log or memory that grows per turn), fix it.
+- touches: DASH, maybe DR.
+- done when: S3 TTFT within 10 % of Temporal; turn p50 of turns 250-300 within 10 % of turns 1-50 on the VM; the rows in #93480 updated.
+- depends on: none.
+
+### R05 · sleepers: durable turns time out after waking, 255 vs 90 KB per sleeping session
+- status: todo
+- goal: 109-139 of 300 durable turns time out after waking (likely R02: re-check on the latest first), and a sleeping session stores 255 KB vs Temporal's 90. Fix both.
+- touches: DASH, maybe DR.
+- done when: sleepers 300/300 on durable on the VM, stored KB per sleeping session at or below Temporal's (or the gap explained); the rows in #93480 updated.
+- depends on: none.
+
 ## Phase A: close the durability gaps (G1 to G9)
 
 ### T01 · G2 part 1: timer deadlines survive a rerun
@@ -261,7 +286,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T05.
 
 ### T11 · R2: incremental checkpoints, one row per dirty entity
-- status: todo
+- status: doing
 - goal: a checkpoint writes the entities changed since the last one, not the whole image. Postgres: rows `<prefix>_entities(key, ckpt_lsn, live, ended_at, body)` (body = the entity at that checkpoint, with its inbox, timers, Update results) plus a small meta image (epoch, global effects, timers beyond the page), written in one transaction per checkpoint, dirty rows only, refused if its LSN ≤ the previous checkpoint's. The log is trimmed to the last checkpoint. Checkpoints become cheap: make them frequent, to keep the replayed tail short.
 - also: Update results move into each Entity (G5 started it; drop the vestigial global `done_updates`), and `GET /v1/update/{id}` takes the entity (no client uses it today).
 - touches: DR `crates/engine/src/store.rs` (the `Store` port), `model.rs` (`Durable`), `crates/postgres`, `simstore.rs`.
