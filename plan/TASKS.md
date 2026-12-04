@@ -54,6 +54,87 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 - done when: a test sleeps 1 h mid-turn on a simulated clock; the session is unloaded (not in the worker's memory), `kill -9` of the worker, the turn resumes on another worker at the deadline, never early; suites green; G2 closed in #93480.
 - depends on: T01.
 
+## Phase L: workloads, exhaustive tests, the feedback loop (added 4 Dec, Gabriel: "tooling interne et une feedback loop extrêmement bonne")
+
+Comes before the rest of the optimization work: every later task measures with it. Small tasks, each one green on its own.
+
+### L01 · workload spec and runner
+- status: todo
+- goal: one workload format (a Python module per workload: sessions, turns, model latency, tool outputs, messages, timers, faults) that the bench runs on any backend; the 5 current scenarios ported to it unchanged (same numbers within noise).
+- touches: DASH `tests/bench_runtime_perf.py` → `tests/workloads/` (+ a thin runner).
+- done when: `workloads run <name> --backend temporal|durable` reproduces vibebot_day, big_outputs, tool_storm, many_sessions, burst within 10 % of their last VM numbers.
+- depends on: T04.
+
+### L02 · workloads modeled on real cases (first batch)
+- status: todo
+- goal: Vibebot multi-agent (main thread + subagents, messages between threads and between bots, steering mid-turn), cancel and interrupt mid-turn, long session (300 turns, 6-24 MB history), huge tool outputs. Each says which real case it mimics (pod hfgh8, vb-event-audit, vb-mem-profile).
+- touches: DASH `tests/workloads/`.
+- done when: each runs on Temporal and durable with the same final transcript.
+- depends on: L01.
+
+### L03 · workloads: schedulers, triggers, waits for days
+- status: todo
+- goal: routines (a timer every N minutes, cron), 10 000 sleeping sessions, approvals that wait days (simulated clock), trigger bursts (Slack/GitHub/Linear webhooks fanned out to many sessions), build upgrade and rollback mid-traffic.
+- touches: DASH `tests/workloads/`; durable dev clock; Temporal time skipping.
+- done when: each runs on both backends; sleeping sessions hold no worker memory on durable (RSS per sleeping session recorded).
+- depends on: L02.
+
+### L04 · the matrix command and stored results
+- status: todo
+- goal: one command runs workload × backend (Temporal SQLite, Temporal Postgres, durable; Restate and Kairos when T27/T28a land) at equal work and equal durability; writes JSON results into the repo (`bench/results/<date>-<commit>.json`), compares them with a baseline file, and flags regressions over a noise threshold (3 runs when a number decides).
+- touches: DASH `tests/workloads/`, `bench/` (results + baseline).
+- done when: `loop quick` (a small matrix) runs in under 5 min on the Mac and prints a regression table; `loop full` runs every workload on the VM.
+- depends on: L01.
+
+### L05 · automatic diagnostics
+- status: todo
+- goal: each run attaches py-spy flamegraphs of the worker and controller, pprof/perf of durable-server, bytes written per turn by category (state patch, events, envelopes, outbox, timers), latency histograms per data flow (send→accept, update→answer, commit→durable, event→reader, timer due→fired), and a "why this turn was slow" breakdown (model, tools, commits, queueing, GC) for the p95 turns.
+- touches: DASH bench harness (`BENCH_TRACE`, `BENCH_COUNT_COMMITS`, `BENCH_PROFILE` folded in); DR server (pprof endpoint behind a flag).
+- done when: one `loop quick` run produces all of these for every row, without extra flags.
+- depends on: L04.
+
+### L06 · report page and nightly run
+- status: todo
+- goal: the loop writes an HTML report (matrix, deltas vs baseline, links to flamegraphs and breakdowns) publishable as a bise page; a nightly `loop full` on the Blokhus VM (cron there) commits its JSON.
+- touches: DASH `bench/`, VM cron.
+- done when: one nightly result is committed and its report published; the report flags an injected regression (a 50 ms sleep added to commits).
+- depends on: L05.
+
+### L07 · deterministic simulation: crashes at every commit point
+- status: todo
+- goal: extend the engine simulation (simulated clock, network, disk) so each seed can crash a node or a worker at every commit point and every fsync, seeded and replayable (`SIM_SEED=<n>` reruns one exactly), including hosted entities (leases, inbox, commits, timers, ephemeral events).
+- touches: DR `crates/engine/tests/simulation.rs`, `simstore.rs`.
+- done when: 3 000 seeds per backend green; a mutant (skip the lease fence) fails within 10 seeds; a failing seed replays identically.
+- depends on: T04.
+
+### L08 · history checker (Elle-style)
+- status: todo
+- goal: record every client operation (send, update, commit, event read, timer fire) with invoke/complete times and check: exactly-once application of acked sends and updates, per-entity ordering of events, no event seen before it is durable, timers never early, monotonic reads across failover.
+- touches: DR `crates/engine/tests/checker.rs` (new), used by the simulation and by `failover.rs`/`standby.rs`.
+- done when: the checker runs on every simulation seed and on the failover tests; seeded mutants (duplicate apply, reorder events, early timer) are each caught.
+- depends on: L07.
+
+### L09 · property-based tests
+- status: todo
+- goal: proptest for state patches (diff then apply = target, splice and list ops), the commit queue order, idempotency windows, the timer index paging, and the Python `_patch.py` against the Rust apply.
+- touches: DR `crates/engine` (proptest), `packages/python/tests` (hypothesis).
+- done when: each property runs 10 000 cases in CI time; one seeded bug in each is caught.
+- depends on: L07.
+
+### L10 · wire fuzzing
+- status: todo
+- goal: fuzz the HTTP API bodies and the hosted poll/commit protocol (cargo-fuzz on the decoders, a stateful fuzzer on the server): no panic, no state corruption, errors are typed.
+- touches: DR `fuzz/` (new).
+- done when: 1 h of fuzzing per target with no crash; found bugs fixed with a regression test.
+- depends on: L08.
+
+### L11 · lease and fencing model check
+- status: todo
+- goal: a small model (TLA+ or a Rust stateright model) of leases, renewals, fencing tokens, handover and the commit fence, checked exhaustively for 2 nodes × 3 workers × 2 entities: never two owners commit, no acked commit lost on handover.
+- touches: DR `model/` (new).
+- done when: the model checks clean; removing the fence or the token check yields a counterexample.
+- depends on: L07.
+
 ### T05 · G4, G6, G9: write down what stays different
 - status: todo
 - goal: G4 (work since the last Runtime commit reruns: at least once, like an activity), G6 (Workflow Task retry: no equivalent; worker versioning: T21-T23) and G9 (scale and ops: T10-T20) each get a short, honest row in #93480 pointing to their task here.
