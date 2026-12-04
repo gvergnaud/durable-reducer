@@ -475,7 +475,8 @@ pub fn flush_and_checkpoint<S: Store + ?Sized>(
         }
     }
     if core.down.is_none() && store.wants_checkpoint() {
-        if let Err(e) = store.checkpoint(core.durable, &core.engine.d) {
+        let image = core.engine.checkpoint_image(store.checkpoints_by_entity());
+        if let Err(e) = store.write_checkpoint(core.durable, &image) {
             core.fail(&e);
         }
     }

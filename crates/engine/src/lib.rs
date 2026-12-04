@@ -16,7 +16,7 @@ pub mod simstore;
 pub mod store;
 pub mod wal;
 
-pub use engine::{Config, Engine, EngineError, UpdateReply};
+pub use engine::{CheckpointImage, Config, Engine, EngineError, UpdateReply};
 pub use model::*;
 pub use node::{flush_and_checkpoint, page_timers, Batch, Core, Gated, Node, NodeError, Role};
 pub use store::{Leader, Leadership, Lsn, Recovered, Store, StoreError, Tail};

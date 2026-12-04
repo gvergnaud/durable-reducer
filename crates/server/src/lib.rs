@@ -566,12 +566,15 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
             let image = {
                 let Some(mut t) = ours() else { return };
                 match flush_now(&mut t.core, store.as_mut()) {
-                    Ok(()) => Some((t.core.durable(), t.core.engine.d.clone())),
+                    Ok(()) => {
+                        let by_entity = store.checkpoints_by_entity();
+                        Some((t.core.durable(), t.core.engine.checkpoint_image(by_entity)))
+                    }
                     Err(_) => None,
                 }
             };
             let result = match &image {
-                Some((lsn, d)) => store.checkpoint(*lsn, d),
+                Some((lsn, image)) => store.write_checkpoint(*lsn, image),
                 None => Ok(()),
             };
             let Some(mut t) = ours() else { return };

@@ -26,7 +26,7 @@
 //! and recovers from the database.
 
 use durable_engine::{
-    timer_changes, Durable, EntityKey, Leader, Leadership, Lsn, Record, Recovered, Store,
+    timer_changes, Durable, Entity, EntityKey, Leader, Leadership, Lsn, Record, Recovered, Store,
     StoreError, Tail, Timer, TimerChange, TimerPos,
 };
 use std::collections::BTreeMap;
@@ -42,6 +42,9 @@ pub struct PgConfig {
     pub prefix: String,
     pub checkpoint_every_records: u64,
     pub checkpoint_every_bytes: u64,
+    /// Checkpoint one row per entity (`<p>_entities`), writing only the
+    /// entities changed since the last checkpoint.
+    pub checkpoint_by_entity: bool,
 }
 
 impl PgConfig {
@@ -51,6 +54,7 @@ impl PgConfig {
             prefix: "durable".into(),
             checkpoint_every_records: 50_000,
             checkpoint_every_bytes: 64 << 20,
+            checkpoint_by_entity: true,
         }
     }
 }
@@ -60,10 +64,12 @@ pub struct PgStore {
     client: Option<Client>,
     records_since_checkpoint: u64,
     bytes_since_checkpoint: u64,
+    checkpoint_bytes: u64,
     t_log: String,
     t_checkpoint: String,
     t_leader: String,
     t_timers: String,
+    t_entities: String,
 }
 
 fn io(e: impl std::fmt::Display) -> StoreError {
@@ -95,10 +101,12 @@ impl PgStore {
             client: None,
             records_since_checkpoint: 0,
             bytes_since_checkpoint: 0,
+            checkpoint_bytes: 0,
             t_log: format!("{p}_log"),
             t_checkpoint: format!("{p}_checkpoint"),
             t_leader: format!("{p}_leader"),
             t_timers: format!("{p}_timers"),
+            t_entities: format!("{p}_entities"),
         })
     }
 
@@ -132,11 +140,18 @@ impl PgStore {
                      timer BYTEA NOT NULL,
                      PRIMARY KEY (entity_type, entity_id, key));
                  CREATE INDEX IF NOT EXISTS {timers}_order
-                     ON {timers} (fire_at, entity_type, entity_id, key);",
+                     ON {timers} (fire_at, entity_type, entity_id, key);
+                 CREATE TABLE IF NOT EXISTS {entities} (
+                     entity_type TEXT COLLATE \"C\" NOT NULL,
+                     entity_id TEXT COLLATE \"C\" NOT NULL,
+                     ckpt_lsn BIGINT NOT NULL,
+                     body BYTEA NOT NULL,
+                     PRIMARY KEY (entity_type, entity_id));",
                 log = self.t_log,
                 cp = self.t_checkpoint,
                 leader = self.t_leader,
                 timers = self.t_timers,
+                entities = self.t_entities,
             );
             let mut tx = c.transaction().map_err(io)?;
             tx.batch_execute(&ddl).map_err(io)?;
@@ -164,8 +179,9 @@ impl PgStore {
         &mut self,
         after: Option<Lsn>,
         max: usize,
-    ) -> Result<(Option<(Lsn, Vec<u8>)>, Vec<(Lsn, Vec<u8>)>), StoreError> {
+    ) -> Result<(Option<Checkpoint>, Vec<(Lsn, Vec<u8>)>), StoreError> {
         let (t_log, t_cp) = (self.t_log.clone(), self.t_checkpoint.clone());
+        let t_entities = self.t_entities.clone();
         let c = self.client()?;
         let mut tx = c
             .build_transaction()
@@ -178,6 +194,19 @@ impl PgStore {
             .map_err(io)?
             .map(|row| (row.get::<_, i64>(0) as Lsn, row.get::<_, Vec<u8>>(1)));
         let cp_lsn = cp.as_ref().map_or(0, |c| c.0);
+        let wants_image = after.is_none_or(|a| a < cp_lsn);
+        let entities = if cp.is_some() && wants_image {
+            tx.query(
+                &format!("SELECT body FROM {t_entities} ORDER BY entity_type, entity_id"),
+                &[],
+            )
+            .map_err(io)?
+            .into_iter()
+            .map(|r| r.get::<_, Vec<u8>>(0))
+            .collect()
+        } else {
+            Vec::new()
+        };
         let from = after.unwrap_or(cp_lsn);
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
         let rows = tx
@@ -192,19 +221,19 @@ impl PgStore {
             .map(|r| (r.get::<_, i64>(0) as Lsn, r.get::<_, Vec<u8>>(1)))
             .collect();
         // The image is only needed when recovering from it.
-        let cp = if after.is_none() || after.is_some_and(|a| a < cp_lsn) {
-            cp
-        } else {
-            None
-        };
+        let cp = cp.filter(|_| wants_image).map(|(lsn, image)| Checkpoint {
+            lsn,
+            image,
+            entities,
+        });
         Ok((cp, records))
     }
 
     /// Wipe this prefix's tables (tests).
     pub fn reset(&mut self) -> Result<(), StoreError> {
         let sql = format!(
-            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
-            self.t_log, self.t_checkpoint, self.t_leader, self.t_timers
+            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
+            self.t_log, self.t_checkpoint, self.t_leader, self.t_timers, self.t_entities
         );
         self.client = None;
         let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
@@ -239,8 +268,24 @@ fn parse(first: Lsn, rows: Vec<(Lsn, Vec<u8>)>) -> Result<Vec<Record>, StoreErro
     Ok(out)
 }
 
-fn image(lsn: Lsn, bytes: &[u8]) -> Result<Durable, StoreError> {
-    serde_json::from_slice(bytes).map_err(|e| corrupt(format!("checkpoint {lsn}: {e}")))
+/// A checkpoint as read: the image and, for per-entity checkpoints, every
+/// entity row (an image written whole holds its entities itself).
+struct Checkpoint {
+    lsn: Lsn,
+    image: Vec<u8>,
+    entities: Vec<Vec<u8>>,
+}
+
+fn image(cp: &Checkpoint) -> Result<Durable, StoreError> {
+    let lsn = cp.lsn;
+    let mut d: Durable = serde_json::from_slice(&cp.image)
+        .map_err(|e| corrupt(format!("checkpoint {lsn}: {e}")))?;
+    for body in &cp.entities {
+        let e: Entity =
+            serde_json::from_slice(body).map_err(|e| corrupt(format!("entity row: {e}")))?;
+        d.entities.insert(e.key.clone(), e);
+    }
+    Ok(d)
 }
 
 impl Store for PgStore {
@@ -248,7 +293,7 @@ impl Store for PgStore {
         self.run(|s| {
             let (cp, rows) = s.read(None, usize::MAX)?;
             let (base, durable) = match cp {
-                Some((lsn, bytes)) => (lsn, image(lsn, &bytes)?),
+                Some(cp) => (cp.lsn, image(&cp)?),
                 None => (0, Durable::default()),
             };
             let records = parse(base + 1, rows)?;
@@ -424,9 +469,43 @@ impl Store for PgStore {
     }
 
     fn checkpoint(&mut self, lsn: Lsn, durable: &Durable) -> Result<(), StoreError> {
+        self.write_checkpoint_rows(lsn, durable, None)
+    }
+
+    fn checkpoints_by_entity(&self) -> bool {
+        self.cfg.checkpoint_by_entity
+    }
+
+    fn checkpoint_entities(
+        &mut self,
+        lsn: Lsn,
+        meta: &Durable,
+        changed: &[(EntityKey, Entity)],
+    ) -> Result<(), StoreError> {
+        self.write_checkpoint_rows(lsn, meta, Some(changed))
+    }
+}
+
+impl PgStore {
+    /// One checkpoint in one transaction: the image (by entity: the image
+    /// without its entities, and the changed entity rows), then the records
+    /// the previous checkpoint covered dropped. A whole image drops the rows.
+    fn write_checkpoint_rows(
+        &mut self,
+        lsn: Lsn,
+        durable: &Durable,
+        changed: Option<&[(EntityKey, Entity)]>,
+    ) -> Result<(), StoreError> {
         let body = serde_json::to_vec(durable).map_err(io)?;
+        let (mut types, mut ids, mut bodies) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, e) in changed.unwrap_or_default() {
+            types.push(k.ty.clone());
+            ids.push(k.id.clone());
+            bodies.push(serde_json::to_vec(e).map_err(io)?);
+        }
         self.run(|s| {
             let (t_log, t_cp) = (s.t_log.clone(), s.t_checkpoint.clone());
+            let t_entities = s.t_entities.clone();
             let c = s.client()?;
             let mut tx = c.transaction().map_err(io)?;
             let prev: i64 = tx
@@ -449,13 +528,35 @@ impl Store for PgStore {
                 &[&(lsn as i64), &prev, &body],
             )
             .map_err(io)?;
+            if changed.is_none() {
+                tx.execute(&format!("DELETE FROM {t_entities}"), &[]).map_err(io)?;
+            }
+            if !types.is_empty() {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {t_entities} (entity_type, entity_id, ckpt_lsn, body)
+                         SELECT d.ty, d.id, $4, d.body
+                         FROM UNNEST($1::text[], $2::text[], $3::bytea[]) AS d(ty, id, body)
+                         ON CONFLICT (entity_type, entity_id)
+                         DO UPDATE SET ckpt_lsn = EXCLUDED.ckpt_lsn, body = EXCLUDED.body"
+                    ),
+                    &[&types, &ids, &bodies, &(lsn as i64)],
+                )
+                .map_err(io)?;
+            }
             tx.execute(&format!("DELETE FROM {t_log} WHERE lsn <= $1"), &[&prev])
                 .map_err(io)?;
             tx.commit().map_err(io)?;
             s.records_since_checkpoint = 0;
             s.bytes_since_checkpoint = 0;
+            s.checkpoint_bytes += (body.len() + bodies.iter().map(Vec::len).sum::<usize>()) as u64;
             Ok(())
         })
+    }
+
+    /// Bytes written by checkpoints through this handle (images and rows).
+    pub fn checkpoint_bytes(&self) -> u64 {
+        self.checkpoint_bytes
     }
 }
 

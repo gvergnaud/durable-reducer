@@ -659,7 +659,10 @@ struct ClusterBackend {
 
 impl ClusterBackend {
     fn new(rng: &mut ChaCha8Rng, cfg: &Config) -> Self {
-        let db = SimDb::new(rng.gen());
+        let db_seed: u64 = rng.gen();
+        let db = SimDb::new(db_seed);
+        // Half the runs checkpoint one row per entity, as Postgres does.
+        db.set_by_entity(db_seed % 2 == 0);
         let lease_ms = rng.gen_range(300..1200);
         let nodes = (0..NODES)
             .map(|i| ClusterNode {

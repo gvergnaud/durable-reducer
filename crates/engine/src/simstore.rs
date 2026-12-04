@@ -13,7 +13,7 @@
 //! The simulator owns the clock (`set_now`) and the faults; every node gets
 //! its own handle.
 
-use crate::model::{timer_changes, Durable, EntityKey, Millis, Record, Timer, TimerChange, TimerPos};
+use crate::model::{timer_changes, Durable, Entity, EntityKey, Millis, Record, Timer, TimerChange, TimerPos};
 use crate::store::{Leader, Leadership, Lsn, Recovered, Store, StoreError, Tail};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -39,6 +39,9 @@ pub struct SimDbStats {
     pub unreachable: u64,
     pub checkpoints: u64,
     pub resets: u64,
+    /// Bytes written by checkpoints: images, and entity rows.
+    pub image_bytes: u64,
+    pub entity_bytes: u64,
 }
 
 struct LeaderRow {
@@ -54,6 +57,10 @@ struct Db {
     timers: BTreeMap<TimerPos, Timer>,
     timer_at: BTreeMap<(EntityKey, String), TimerPos>,
     checkpoint: Option<(Lsn, Vec<u8>)>,
+    /// Per-entity checkpoints: one row per entity (the Postgres
+    /// `<p>_entities` table); `checkpoint` then holds the rest.
+    by_entity: bool,
+    entities: BTreeMap<EntityKey, Vec<u8>>,
     leader: Option<LeaderRow>,
     now: Millis,
     down_until: Millis,
@@ -77,6 +84,8 @@ impl SimDb {
                 timers: BTreeMap::new(),
                 timer_at: BTreeMap::new(),
                 checkpoint: None,
+                by_entity: false,
+                entities: BTreeMap::new(),
                 leader: None,
                 now: 0,
                 down_until: 0,
@@ -97,6 +106,14 @@ impl SimDb {
         }
     }
 
+    /// Checkpoint one row per entity, as the Postgres store does.
+    pub fn set_by_entity(&self, on: bool) {
+        self.db.lock().unwrap().by_entity = on;
+    }
+    /// Bytes of entity rows written by checkpoints so far.
+    pub fn entity_bytes_written(&self) -> u64 {
+        self.db.lock().unwrap().stats.entity_bytes
+    }
     pub fn set_now(&self, now: Millis) {
         self.db.lock().unwrap().now = now;
     }
@@ -197,13 +214,18 @@ impl Db {
     }
 
     fn recovered(&self) -> Result<Recovered, StoreError> {
-        let (base, image) = match &self.checkpoint {
+        let (base, mut image): (Lsn, Durable) = match &self.checkpoint {
             Some((lsn, bytes)) => (
                 *lsn,
                 serde_json::from_slice(bytes).map_err(|e| corrupt(format!("checkpoint: {e}")))?,
             ),
             None => (0, Durable::default()),
         };
+        for (key, bytes) in &self.entities {
+            let e = serde_json::from_slice(bytes)
+                .map_err(|e| corrupt(format!("entity {key:?}: {e}")))?;
+            image.entities.insert(key.clone(), e);
+        }
         let records = self.records_after(base, usize::MAX)?;
         Ok(Recovered {
             base,
@@ -310,7 +332,39 @@ impl Store for SimStore {
     }
 
     fn checkpoint(&mut self, lsn: Lsn, image: &Durable) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(image).map_err(|e| StoreError::Io(e.to_string()))?;
+        self.write(lsn, image, None)
+    }
+
+    fn checkpoints_by_entity(&self) -> bool {
+        self.db.db.lock().unwrap().by_entity
+    }
+
+    fn checkpoint_entities(
+        &mut self,
+        lsn: Lsn,
+        meta: &Durable,
+        changed: &[(EntityKey, Entity)],
+    ) -> Result<(), StoreError> {
+        self.write(lsn, meta, Some(changed))
+    }
+}
+
+impl SimStore {
+    /// One checkpoint, all or nothing: the image (or, by entity, the image
+    /// without its entities and the changed rows), then the log trimmed.
+    fn write(
+        &mut self,
+        lsn: Lsn,
+        image: &Durable,
+        changed: Option<&[(EntityKey, Entity)]>,
+    ) -> Result<(), StoreError> {
+        let io = |e: serde_json::Error| StoreError::Io(e.to_string());
+        let bytes = serde_json::to_vec(image).map_err(io)?;
+        let rows: Vec<(EntityKey, Vec<u8>)> = changed
+            .unwrap_or_default()
+            .iter()
+            .map(|(k, e)| Ok((k.clone(), serde_json::to_vec(e).map_err(io)?)))
+            .collect::<Result<_, StoreError>>()?;
         let mut db = self.db.db.lock().unwrap();
         db.reachable(&self.node)?;
         let prev = db.checkpoint.as_ref().map_or(0, |c| c.0);
@@ -322,7 +376,15 @@ impl Store for SimStore {
             db.log.contains_key(&lsn),
             "a checkpoint covers records that are in the log"
         );
+        db.stats.image_bytes += bytes.len() as u64;
         db.checkpoint = Some((lsn, bytes));
+        if changed.is_none() {
+            db.entities.clear();
+        }
+        for (k, body) in rows {
+            db.stats.entity_bytes += body.len() as u64;
+            db.entities.insert(k, body);
+        }
         db.log = db.log.split_off(&(prev + 1));
         db.stats.checkpoints += 1;
         Ok(())

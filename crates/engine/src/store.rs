@@ -11,7 +11,8 @@
 //! `Epoch` record there), every append of the old node is refused, whatever
 //! the clocks say.
 
-use crate::model::{Durable, EntityKey, Record, Timer, TimerPos};
+use crate::engine::CheckpointImage;
+use crate::model::{Durable, Entity, EntityKey, Record, Timer, TimerPos};
 
 /// Log sequence number: the position of a record. The first record is 1;
 /// 0 means "before everything".
@@ -79,6 +80,36 @@ pub trait Store: Send {
     /// Store `image`, the fold of every record up to `lsn` (the last one
     /// appended), and drop the records it covers.
     fn checkpoint(&mut self, lsn: Lsn, image: &Durable) -> Result<(), StoreError>;
+
+    /// Whether this store keeps one row per entity, so that a checkpoint
+    /// writes only the entities changed since the last one
+    /// (`checkpoint_entities`) instead of the whole image.
+    fn checkpoints_by_entity(&self) -> bool {
+        false
+    }
+
+    /// Per-entity checkpoint at `lsn`: `meta` is the image without its
+    /// entities, `changed` the entities changed since the last checkpoint
+    /// (entities are never removed). Recovery reads `meta` with every row.
+    fn checkpoint_entities(
+        &mut self,
+        lsn: Lsn,
+        meta: &Durable,
+        changed: &[(EntityKey, Entity)],
+    ) -> Result<(), StoreError> {
+        let _ = (lsn, meta, changed);
+        Err(StoreError::Io("this store does not checkpoint by entity".into()))
+    }
+
+    /// Write a checkpoint made by `Engine::checkpoint_image`.
+    fn write_checkpoint(&mut self, lsn: Lsn, image: &CheckpointImage) -> Result<(), StoreError> {
+        match image {
+            CheckpointImage::Full(d) => self.checkpoint(lsn, d),
+            CheckpointImage::ByEntity { meta, changed } => {
+                self.checkpoint_entities(lsn, meta, changed)
+            }
+        }
+    }
 
     /// Whether this store keeps every pending timer itself (applying each
     /// appended record's `timer_changes` in the same write), so the engine

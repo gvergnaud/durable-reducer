@@ -206,6 +206,24 @@ pub struct Engine {
     token_counter: u32,
     /// Ephemeral events, by entity: lost on restart, by design.
     ephemeral: BTreeMap<EntityKey, VecDeque<EventRead>>,
+    /// The entities changed since the last per-entity checkpoint (`None`:
+    /// all of them, until the first one after a start).
+    dirty: Option<BTreeSet<EntityKey>>,
+}
+
+/// What a checkpoint writes: the whole image, or (stores that keep one row
+/// per entity) the rest of the image and the entities changed since the
+/// last checkpoint.
+#[derive(Clone, Debug)]
+pub enum CheckpointImage {
+    Full(Durable),
+    ByEntity {
+        /// The image without its entities.
+        meta: Durable,
+        /// Every entity changed since the last checkpoint (all of them on
+        /// the first one after a start).
+        changed: Vec<(EntityKey, Entity)>,
+    },
 }
 
 /// A snapshot of the engine's sizes, for metrics.
@@ -247,6 +265,7 @@ impl Engine {
             timer_index: BTreeSet::new(),
             token_counter: 0,
             ephemeral: BTreeMap::new(),
+            dirty: None,
         };
         let keys: Vec<EntityKey> = engine.d.entities.keys().cloned().collect();
         for key in keys {
@@ -1442,7 +1461,61 @@ impl Engine {
         Some(t)
     }
 
+    /// The image a checkpoint at the current position writes. `by_entity`:
+    /// the store keeps one row per entity; the changed set starts over.
+    pub fn checkpoint_image(&mut self, by_entity: bool) -> CheckpointImage {
+        if !by_entity {
+            return CheckpointImage::Full(self.d.clone());
+        }
+        let changed = match self.dirty.replace(BTreeSet::new()) {
+            None => self.d.entities.iter().map(|(k, e)| (k.clone(), e.clone())).collect(),
+            Some(keys) => keys
+                .into_iter()
+                .filter_map(|k| self.d.entities.get(&k).map(|e| (k, e.clone())))
+                .collect(),
+        };
+        let meta = Durable {
+            epoch: self.d.epoch,
+            entities: BTreeMap::new(),
+            effects: self.d.effects.clone(),
+            timers: self.d.timers.clone(),
+            timers_beyond: self.d.timers_beyond.clone(),
+            updates: self.d.updates.clone(),
+            done_updates: self.d.done_updates.clone(),
+        };
+        CheckpointImage::ByEntity { meta, changed }
+    }
+
+    /// The entities `record` changes, for per-entity checkpoints. Read before
+    /// applying it (an effect's entity is gone after).
+    fn touched(&self, record: &Record) -> Vec<EntityKey> {
+        match record {
+            Record::Epoch { .. } | Record::TimersPaged { .. } => vec![],
+            Record::Enqueued { entity, .. }
+            | Record::Terminated { entity, .. }
+            | Record::EventsTrimmed { entity, .. }
+            | Record::Snapshotted { entity, .. }
+            | Record::TimerFired { entity, .. }
+            | Record::Blocked { entity, .. }
+            | Record::Unblocked { entity, .. } => vec![entity.clone()],
+            Record::Committed {
+                entity, outcome, ..
+            } => std::iter::once(entity.clone())
+                .chain(outcome.sends.iter().map(|s| s.to.clone()))
+                .collect(),
+            Record::EffectCompleted { effect_id, .. } | Record::EffectFailed { effect_id, .. } => {
+                self.d.effects.get(effect_id).map(|fx| fx.entity.clone()).into_iter().collect()
+            }
+        }
+    }
+
     pub fn apply(&mut self, record: &Record) {
+        if self.dirty.is_some() {
+            let touched = self.touched(record);
+            if let Some(dirty) = self.dirty.as_mut() {
+                dirty.extend(touched);
+            }
+        }
         match record.clone() {
             Record::Epoch { epoch } => {
                 assert!(epoch > self.d.epoch, "epochs only grow");
