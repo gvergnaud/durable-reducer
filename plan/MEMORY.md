@@ -132,3 +132,5 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - A hosted owner can get `NotFound` on commit after a failover: the deposed leader granted a lease on an entity whose first send never became durable. Treat it as a lost lease.
 - Python JSON equality traps: `True == 1`, `1 == 1.0`, also nested (`[True] == [1]`). Compare JSON with types (`_patch._same`) or `json.dumps(sort_keys=True)` in tests.
 - DR python tests: `packages/python/.venv/bin/python -m pytest -q -p no:cacheprovider tests/` (40 tests, ~30 s); hypothesis installed there; `PATCH_CASES` sets the patch property's case count.
+- The durable session snapshot comes from `session_binding.snapshot_for_continuation()` (Agents SDK), not from `hosted_session.snapshot_continuation()` alone: it takes the runtime sink's latest state. Changes to what a saved state carries must go through `RuntimeSessionState.without_model_input()`, which both use now.
+- `BENCH_COUNT_COMMITS=1` + `durable_commits.patch_bytes_per_turn` names the state keys that cost the bytes: the fastest way to find what to cut.

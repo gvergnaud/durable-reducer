@@ -222,7 +222,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 ## Phase B: worker, no new Rust (chunk 3)
 
 ### T06 · R4: store the model's response, rebuild its request
-- status: todo
+- status: done on the Mac (VM number still to take) · DASH 77e7a4a280f9: `RuntimeSessionState.without_model_input()` also drops each pending model call's `completion_request`; the Agents SDK's `snapshot_for_continuation` / `close_for_continuation` now go through it (they only emptied the model-input cache: that was why the request stayed). The restore already renders the request from Core (`_rebuild_model_call_requests`). `tests/test_rebuilt_model_request.py`: the rebuilt request equals the dispatched one. vibebot_day (8 turns, Mac) stored KB/turn durable 643 → 275.5 (Temporal 483.8, unchanged): the 261 KB/turn of `pending_actions/0/completion_request` patches is gone. Suites green: 9 durable, Temporal recovery/results/callbacks/interrupts, 134 harness restore tests (4 sandbox-helper tests in test_workflow_processes fail the same without the change: local helper install). Temporal's continue-as-new payload drops the request too.
 - goal: `PendingLLMAction.completion_request` (the whole conversation, ~20 KB/turn in S1) leaves the session state; the request is rebuilt from the Core state when a call restarts. Agreed split: durable-proto owns this, not the turn journal (T25).
 - touches: DASH harness `runtime/session/state.py` (`RuntimeSessionState`, ~456), the model-call path, `transaction.py` only if needed.
 - done when: S1 bytes/turn on the VM drop by ~20 KB (from 48.6); a restarted model call sends the same request (test compares the rebuilt request with the original); suites green.
