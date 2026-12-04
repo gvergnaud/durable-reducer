@@ -89,6 +89,14 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - done when: runs on both backends with the same transcript; RSS per sleeping session recorded for both; durable holds no session in worker memory while they sleep.
 - depends on: L02.
 
+### R02 · a routine's wait is lost after a few unloads (found by L03b)
+- status: doing
+- found: `routines` on durable, 10 sessions × 5 runs, wait 8 s, unload after 3 s idle: runs 0-3 wake 65 ms late (p50), but 5 of 50 later runs (turn 3, 4) never wake: the model is called again only ~300 s later and the client times out. Full Mac run: 55/300 timeouts, all at turn 2. Temporal: 300/300.
+- goal: find why a kept timer stops firing after repeated Continue-As-New/reload (T01/T04 adoption? a timer key reused? a disarm landing after the re-arm?), fix it at the root, with a test that runs many wait → unload → reload cycles.
+- touches: DASH `sessions.py` (arm/disarm/forget, restored timers), harness `hosts/execution.py`; maybe DR server timers.
+- done when: routines 10 × 10 runs and the full routines workload pass on durable with no timeout; `test_durable_waits.py`, durable suites green.
+- depends on: L03b.
+
 ### L03d · bench: controller and worker out of the client's process
 - status: todo
 - goal: the bench's controller (FastAPI, SQLAlchemy) and worker run in their own processes, as in prod, so the clients' polls no longer starve the worker; then sleepers at 10 000 on the VM, and the RSS gap of L03a measured in the worker process alone.
