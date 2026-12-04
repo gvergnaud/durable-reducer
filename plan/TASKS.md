@@ -106,7 +106,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: L03a.
 
 ### L03e · bench: Temporal workers in processes of their own
-- status: doing
+- status: done · a worker process posts its events to the fixture (`ForwardingEventsPublisher` → `/__bench/worker-events` → `bridge_handler`), the dev server declares `OtelTraceId`. Temporal, 2 worker processes: vibebot_day 4×3 12/12 turns, 128 tool calls (same as durable); sleepers 20×15 s 20/20, wake late p50 414 ms (durable 35 ms), worker RSS per sleeper 212 KB (durable 647 KB; 20 sessions is too few for RSS). In-process Temporal suites callbacks 7/7, results 9/9
 - found: a Temporal worker process fails its event activities ("Workflow event context is unavailable": the fixture's `real_workflow_events_bridge` is an in-process EventContext publisher) and the dev server refuses the `OtelTraceId` search attribute the worker sets.
 - goal: a cross-process events bridge (the worker process's EventContext publisher posts to a small endpoint of the fixture, which feeds `FakeWorkflowEventsClient` as the in-process bridge does) and the search attribute registered on the dev server.
 - touches: DASH `tests/support/local_events_bridge.py`, `external_workers.py`, `workloads/worker_proc.py`, bench `_environment`.
