@@ -59,14 +59,21 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 Comes before the rest of the optimization work: every later task measures with it. Small tasks, each one green on its own.
 
 ### L01 · workload spec and runner
-- status: todo
+- status: done · DASH a71b8c25a43c: `tests/workloads/<name>.py` + `python tests/workloads/run.py <names> --backends ...` (equal durability defaults). VM, same work: Temporal reproduces (vibebot_day p50/p95 1 180/1 901 vs 1 197/1 866; many_sessions p50 13.4 s vs 12.8). Durable regressed since 0da6db7: vibebot_day 1 260/2 429 (was 988/1 472), burst0 11.9 s (was 9.9), big_outputs 352 (was 327) → task R01. Results in VM `/work/l01/`
 - goal: one workload format (a Python module per workload: sessions, turns, model latency, tool outputs, messages, timers, faults) that the bench runs on any backend; the 5 current scenarios ported to it unchanged (same numbers within noise).
 - touches: DASH `tests/bench_runtime_perf.py` → `tests/workloads/` (+ a thin runner).
 - done when: `workloads run <name> --backend temporal|durable` reproduces vibebot_day, big_outputs, tool_storm, many_sessions, burst within 10 % of their last VM numbers.
 - depends on: T04.
 
-### L02 · workloads modeled on real cases (first batch)
+### R01 · fix the durable regression L01 found
 - status: todo
+- goal: vibebot_day durable p50/p95 back to ≤ 988/1 472 ms on the VM (burst0, big_outputs back too) with G3, T01 and T04 kept. Suspect: every timed wait > 0 now arms and disarms a server timer (2 commits, each with a state patch since T01); count timer commits per turn first (`BENCH_COUNT_COMMITS`), find which waits arm them, then batch or skip what needs no durability (e.g. a wait whose predicate is in-process and whose loss on restart costs nothing) without reopening G3.
+- touches: DASH harness `hosts/execution.py`, `sessions.py`; maybe DR client (arm/disarm in the same commit as the state).
+- done when: VM vibebot_day, burst0, big_outputs durable within 10 % of the 0da6db7 numbers; `test_durable_waits.py` and the durable suites green.
+- depends on: L01.
+
+### L02 · workloads modeled on real cases (first batch)
+- status: done · DASH e810d7cd13a8, 2dffddfedab5: steer_mid_turn, interrupt, multi_agent (main thread spawns 3 workers, reports by message between threads), long_session (300 turns), huge_outputs (1 MB tools). Mac smoke: same transcripts on both backends for steer (8/8 steered) and interrupt (interrupted turns end `cancelled`), same tool counts for multi_agent; huge_outputs: the Temporal session fails after turn 1 (payload limit), durable 3/3
 - goal: Vibebot multi-agent (main thread + subagents, messages between threads and between bots, steering mid-turn), cancel and interrupt mid-turn, long session (300 turns, 6-24 MB history), huge tool outputs. Each says which real case it mimics (pod hfgh8, vb-event-audit, vb-mem-profile).
 - touches: DASH `tests/workloads/`.
 - done when: each runs on Temporal and durable with the same final transcript.
