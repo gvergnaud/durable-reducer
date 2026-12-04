@@ -286,12 +286,19 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T05.
 
 ### T11 · R2: incremental checkpoints, one row per dirty entity
-- status: doing
+- status: done · DR 1d22b32: `Store::checkpoints_by_entity` / `checkpoint_entities`, `Engine::checkpoint_image` (dirty set from `apply`, all entities on the first checkpoint after a start); Postgres table `<p>_entities(entity_type, entity_id, ckpt_lsn, body)` + meta image in one transaction, on by default (`PgConfig::checkpoint_by_entity`); `crates/engine/tests/checkpoints.rs`: 10 000 entities, 10 changed → 10 rows, under 1/500 of the full bytes, recovery equal. SIM_SEEDS=3000 green (half the cluster runs by entity), pg.rs, timers_pg, failover, standby green. The Update-results part moved to T11b
 - goal: a checkpoint writes the entities changed since the last one, not the whole image. Postgres: rows `<prefix>_entities(key, ckpt_lsn, live, ended_at, body)` (body = the entity at that checkpoint, with its inbox, timers, Update results) plus a small meta image (epoch, global effects, timers beyond the page), written in one transaction per checkpoint, dirty rows only, refused if its LSN ≤ the previous checkpoint's. The log is trimmed to the last checkpoint. Checkpoints become cheap: make them frequent, to keep the replayed tail short.
-- also: Update results move into each Entity (G5 started it; drop the vestigial global `done_updates`), and `GET /v1/update/{id}` takes the entity (no client uses it today).
+- also (moved to T11b): Update results move into each Entity (G5 started it; drop the vestigial global `done_updates`), and `GET /v1/update/{id}` takes the entity (no client uses it today).
 - touches: DR `crates/engine/src/store.rs` (the `Store` port), `model.rs` (`Durable`), `crates/postgres`, `simstore.rs`.
 - done when: cluster and one-node simulations green (`SIM_SEEDS=3000`), `pg.rs`, `failover.rs`, `standby.rs`; checkpoint bytes proportional to dirty entities (a test with 10 000 entities, 10 dirty).
 - depends on: T10.
+
+### T11b · Update results in the entity
+- status: todo
+- goal: Update results move into each Entity (G5 started it); drop the global `updates` map's finished entries and `done_updates`, so the checkpoint meta stays small; `GET /v1/update/{id}` takes the entity (no client uses it today).
+- touches: DR `model.rs`, `engine.rs`, `crates/server` (route), the SDKs' update client if any.
+- done when: the meta image no longer grows with finished updates (a test with 10 000 finished updates); SIM_SEEDS=3000, pg.rs, failover green.
+- depends on: T11.
 
 ### T12 · R2: entities loaded on demand, evicted when idle
 - status: todo
