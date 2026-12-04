@@ -98,7 +98,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: L03b.
 
 ### L03d · bench: controller and worker out of the client's process
-- status: todo
+- status: doing
 - goal: the bench's controller (FastAPI, SQLAlchemy) and worker run in their own processes, as in prod, so the clients' polls no longer starve the worker; then sleepers at 10 000 on the VM, and the RSS gap of L03a measured in the worker process alone.
 - touches: DASH `tests/support/durable_session_backend.py`, `session_api_fixture.py`, bench.
 - done when: VM sleepers 10 000 on both backends, no timeouts from the bench itself; worker RSS per sleeping session for both.
