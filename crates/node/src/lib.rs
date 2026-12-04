@@ -5,7 +5,9 @@
 //! objects so they are serialized only for snapshots.
 
 use durable_client::{Client, ClientError};
-use durable_engine::{Action, CommitRequest, Config, EffectResult, EntityKey, WalConfig};
+use durable_engine::{
+    Action, CommitRequest, Config, EagerClaim, EffectResult, EntityKey, WalConfig,
+};
 use durable_server::{Running, ServerConfig};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -196,6 +198,27 @@ impl NativeClient {
             .complete_effect(&effect_id, attempt, &result)
             .await
             .map_err(err)
+    }
+
+    /// `complete_effect`, also asking for the effect's entity's lease (eager).
+    /// Returns `CompleteReply` JSON: `accepted`, and `activation` when granted.
+    #[napi]
+    pub async fn complete_effect_eager(
+        &self,
+        effect_id: String,
+        attempt: u32,
+        result: String,
+        worker: String,
+        types: Vec<String>,
+    ) -> Result<String> {
+        let result: EffectResult = parse("result", &result)?;
+        let activate = EagerClaim { worker, types };
+        let r = self
+            .inner
+            .complete_effect_eager(&effect_id, attempt, &result, &activate)
+            .await
+            .map_err(err)?;
+        Ok(to_json(&r))
     }
 
     #[napi]

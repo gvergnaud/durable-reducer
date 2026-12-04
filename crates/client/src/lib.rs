@@ -340,6 +340,21 @@ impl Client {
         Ok(v["accepted"].as_bool().unwrap_or(false))
     }
 
+    /// `complete_effect`, asking for the effect's entity's lease when the
+    /// result made it ready and nobody holds it (eager: no dispatch hop).
+    pub async fn complete_effect_eager(
+        &self,
+        effect_id: &str,
+        attempt: u32,
+        result: &EffectResult,
+        activate: &EagerClaim,
+    ) -> Result<CompleteReply, ClientError> {
+        let body = json!({
+            "effect_id": effect_id, "attempt": attempt, "result": result, "activate": activate,
+        });
+        self.call("/v1/effects/complete", &body, 0).await
+    }
+
     pub async fn heartbeat_effect(
         &self,
         effect_id: &str,

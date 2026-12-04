@@ -69,6 +69,7 @@ fn commit(
         outcome_hash: String::new(),
         state: state.map(|state| StateBlob { schema: 1, state }),
         hosted: true,
+        eager: None,
     }
 }
 

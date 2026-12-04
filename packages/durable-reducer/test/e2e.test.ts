@@ -154,6 +154,30 @@ describe('durable-reducer end to end', () => {
     await w.stop();
   });
 
+  for (const eager of [true, false]) {
+    test(`effects ${eager ? 'run eagerly on the committing worker' : 'go through dispatch'}, same outcome`, async () => {
+      const w = worker({ eager });
+      try {
+        const e = client.entity(account, `erin-${eager}`);
+        // One at a time: nothing else leases the entity when the receipt's result comes back.
+        for (let i = 0; i < 5; i++) {
+          await e.send('deposit', { id: `e${i}`, amount: 1, receipt: true });
+          await until(`receipt ${i}`, async () => (await e.journal()).filter((j) => j.event === 'effect_ok').length === i + 1);
+        }
+        assert.equal(await e.update('balance', {}), 5);
+        if (eager) {
+          assert.equal(w.stats.eagerEffects, 5, 'every receipt claimed at its commit');
+          assert.ok(w.stats.eagerActivations >= 1, 'results applied on the returned lease');
+        } else {
+          assert.equal(w.stats.eagerEffects, 0);
+          assert.equal(w.stats.eagerActivations, 0);
+        }
+      } finally {
+        await w.stop();
+      }
+    });
+  }
+
   test('an update is exactly once: same id, same result, applied once', async () => {
     const w = worker();
     const b = client.entity(account, 'bob');

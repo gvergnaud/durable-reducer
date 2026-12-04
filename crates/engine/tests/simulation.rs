@@ -219,6 +219,11 @@ struct Worker {
     cache: BTreeMap<EntityKey, (u64, Acct)>,
     pending: Option<PendingCommit>,
     down_until: Millis,
+    /// Effects its own commits claimed (eager), with their result and when it
+    /// completes them.
+    eager_tasks: Vec<(EffectTask, EffectResult, Millis)>,
+    /// A lease an eager completion handed it: it reduces that entity next.
+    eager_activation: Option<Activation>,
 }
 
 struct Runner {
@@ -303,6 +308,12 @@ struct Stats {
     rehydrations: u64,
     replayed: u64,
     effects_run: u64,
+    /// Effects claimed by the worker that committed them.
+    eager_claimed: u64,
+    /// Eagerly claimed effects their worker never completed (crash).
+    eager_lost: u64,
+    /// Entities reduced on a lease an eager completion handed over.
+    eager_activations: u64,
     worker_crashes: u64,
     pauses: u64,
     lost: u64,
@@ -328,6 +339,9 @@ impl Stats {
         self.rehydrations += s.rehydrations;
         self.replayed += s.replayed;
         self.effects_run += s.effects_run;
+        self.eager_claimed += s.eager_claimed;
+        self.eager_lost += s.eager_lost;
+        self.eager_activations += s.eager_activations;
         self.worker_crashes += s.worker_crashes;
         self.pauses += s.pauses;
         self.lost += s.lost;
@@ -958,6 +972,8 @@ impl<B: Backend> Sim<B> {
                     cache: BTreeMap::new(),
                     pending: None,
                     down_until: 0,
+                    eager_tasks: Vec::new(),
+                    eager_activation: None,
                 })
                 .collect(),
             runners: (0..2)
@@ -1162,6 +1178,10 @@ impl<B: Backend> Sim<B> {
             let worker = &mut self.workers[w];
             worker.cache.clear();
             worker.pending = None;
+            // Claimed effects die with it (eager); their deadline brings them back.
+            self.stats.eager_lost += worker.eager_tasks.len() as u64;
+            worker.eager_tasks.clear();
+            worker.eager_activation = None;
             worker.down_until = self.now + self.rng.gen_range(0..1000);
             return;
         }
@@ -1171,15 +1191,26 @@ impl<B: Backend> Sim<B> {
             }
             return;
         }
+        if self.complete_eager_effect(w) {
+            return;
+        }
         if self.chance(0.02) {
             self.graceful_snapshot(w);
             return;
         }
-        let name = self.workers[w].name.clone();
-        let types = vec![TYPE.to_string()];
-        let act = match self.call(move |n, now| n.poll_activation(now, &name, &types)) {
-            Net::Ok(Some(a)) => a,
-            _ => return,
+        let act = match self.workers[w].eager_activation.take() {
+            Some(a) => {
+                self.stats.eager_activations += 1;
+                a
+            }
+            None => {
+                let name = self.workers[w].name.clone();
+                let types = vec![TYPE.to_string()];
+                match self.call(move |n, now| n.poll_activation(now, &name, &types)) {
+                    Net::Ok(Some(a)) => a,
+                    _ => return,
+                }
+            }
         };
         let cached = self.workers[w].cache.get(&act.entity).cloned();
         let state = match cached {
@@ -1212,6 +1243,11 @@ impl<B: Backend> Sim<B> {
                 state: serde_json::to_value(&next).unwrap(),
             }),
             hosted: false,
+            // Half the commits claim their effects for this worker.
+            eager: self.chance(0.5).then(|| EagerClaim {
+                worker: self.workers[w].name.clone(),
+                types: vec![TYPE.to_string()],
+            }),
         };
         let at = if self.chance(self.faults.pause) {
             self.stats.pauses += 1;
@@ -1255,6 +1291,18 @@ impl<B: Backend> Sim<B> {
                 self.workers[w]
                     .cache
                     .insert(p.req.entity.clone(), (reply.version, p.state));
+                if !reply.effects.is_empty() {
+                    self.stats.eager_claimed += reply.effects.len() as u64;
+                    if self.chance(0.1) {
+                        // It crashed between the commit and starting them.
+                        self.stats.eager_lost += reply.effects.len() as u64;
+                    } else {
+                        for task in reply.effects {
+                            let (result, at) = self.run_effect(&task);
+                            self.workers[w].eager_tasks.push((task, result, at));
+                        }
+                    }
+                }
             }
             Net::Rejected(_) => {
                 self.stats.stale_commits += 1;
@@ -1314,6 +1362,12 @@ impl<B: Backend> Sim<B> {
         let Net::Ok(Some(task)) = self.call(move |n, now| n.poll_effect(now, &name, &types)) else {
             return;
         };
+        let (result, at) = self.run_effect(&task);
+        self.runners[r].task = Some((task, result, at));
+    }
+
+    /// Run an effect: its result, and when the runner reports it.
+    fn run_effect(&mut self, task: &EffectTask) -> (EffectResult, Millis) {
         self.stats.effects_run += 1;
         let tag = s(&task.input, "tag");
         *self.oracle.executed_tags.entry(tag.clone()).or_default() += 1;
@@ -1332,7 +1386,50 @@ impl<B: Backend> Sim<B> {
         } else {
             self.rng.gen_range(0..100)
         };
-        self.runners[r].task = Some((task, result, self.now + delay));
+        (result, self.now + delay)
+    }
+
+    /// Complete one due effect this worker claimed eagerly, asking for its
+    /// entity's lease when the result makes it ready. Whether it did work.
+    fn complete_eager_effect(&mut self, w: usize) -> bool {
+        let now = self.now;
+        let Some(i) = self.workers[w]
+            .eager_tasks
+            .iter()
+            .position(|(_, _, at)| *at <= now)
+        else {
+            return false;
+        };
+        let (task, result, _) = self.workers[w].eager_tasks.remove(i);
+        let times = if self.chance(self.faults.duplicate_completion) {
+            2
+        } else {
+            1
+        };
+        // One lease at a time: a worker that holds one handed over already asks for none.
+        let wants = self.workers[w].eager_activation.is_none() && self.chance(0.7);
+        let activate = wants.then(|| EagerClaim {
+            worker: self.workers[w].name.clone(),
+            types: vec![TYPE.to_string()],
+        });
+        for _ in 0..times {
+            let (id, attempt, res, activate) = (
+                task.effect_id.clone(),
+                task.attempt,
+                result.clone(),
+                activate.clone(),
+            );
+            if let Net::Ok(reply) = self.call(move |n, now| {
+                n.complete_effect_eager(now, &id, attempt, res, activate.as_ref())
+            }) {
+                if let Some(activation) = reply.activation {
+                    // A second activation cannot come: the first holds the lease.
+                    assert!(self.workers[w].eager_activation.is_none());
+                    self.workers[w].eager_activation = Some(activation);
+                }
+            }
+        }
+        true
     }
 
     // --- driver -----------------------------------------------------------

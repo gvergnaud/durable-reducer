@@ -354,6 +354,11 @@ impl Engine {
             }
             i += 1;
         };
+        Some(self.grant(now, worker, key, hosted))
+    }
+
+    /// Lease `key` to `worker` with its next batch of items.
+    fn grant(&mut self, now: Millis, worker: &str, key: EntityKey, hosted: bool) -> Activation {
         self.token_counter = self
             .token_counter
             .checked_add(1)
@@ -389,7 +394,7 @@ impl Engine {
                 hosted,
             },
         );
-        Some(activation)
+        activation
     }
 
     pub fn lease(&self, key: &EntityKey) -> Option<&Lease> {
@@ -428,6 +433,7 @@ impl Engine {
             return Ok(Plan::reply(CommitReply {
                 version: e.version,
                 duplicate: true,
+                effects: Vec::new(),
             }));
         }
         if let Some(reason) = &e.blocked {
@@ -545,6 +551,7 @@ impl Engine {
             CommitReply {
                 version,
                 duplicate: false,
+                effects: Vec::new(),
             },
         ))
     }
@@ -621,6 +628,7 @@ impl Engine {
             CommitReply {
                 version,
                 duplicate: false,
+                effects: Vec::new(),
             },
         ))
     }
@@ -954,6 +962,47 @@ impl Engine {
             .take_while(|(at, _)| *at <= now)
             .find(|(_, id)| type_matches(types, &self.d.effects[id].entity.ty))
             .cloned()?;
+        Some(self.claim_effect(now, worker, ready_at, id))
+    }
+
+    /// Claim, for the worker that committed them, the effects a commit just
+    /// scheduled (`<entity>/<version>/<i>`), as `poll_effect` would hand them
+    /// to it: nothing about them becomes durable, so a worker that never
+    /// completes one loses it at its deadline and the effect is retried.
+    pub fn claim_committed_effects(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        entity: &EntityKey,
+        version: u64,
+        count: usize,
+    ) -> Vec<EffectTask> {
+        let mut claimed = Vec::new();
+        for i in 0..count {
+            let id = format!("{entity}/{version}/{i}");
+            let Some(fx) = self.d.effects.get(&id) else {
+                continue;
+            };
+            let ready_at = fx.ready_at;
+            if ready_at > now
+                || !type_matches(types, &entity.ty)
+                || !self.effect_queue.contains(&(ready_at, id.clone()))
+            {
+                continue;
+            }
+            claimed.push(self.claim_effect(now, worker, ready_at, id));
+        }
+        claimed
+    }
+
+    fn claim_effect(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        ready_at: Millis,
+        id: String,
+    ) -> EffectTask {
         self.effect_queue.remove(&(ready_at, id.clone()));
         let fx = &self.d.effects[&id];
         let attempt = fx.failures + 1;
@@ -966,14 +1015,47 @@ impl Engine {
                 deadline,
             },
         );
-        Some(EffectTask {
+        EffectTask {
             effect_id: id,
             entity: fx.entity.clone(),
             name: fx.spec.name.clone(),
             input: fx.spec.input.clone(),
             attempt,
             deadline,
-        })
+        }
+    }
+
+    /// The entity an outstanding effect belongs to.
+    pub fn effect_entity(&self, effect_id: &str) -> Option<EntityKey> {
+        self.d.effects.get(effect_id).map(|fx| fx.entity.clone())
+    }
+
+    /// Lease `entity` to `worker` if an effect result just made it ready and
+    /// nobody holds it: the eager path of `complete_effect`. Otherwise the
+    /// item waits for whoever leases the entity, as always.
+    pub fn activate_entity(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        entity: &EntityKey,
+    ) -> Option<Activation> {
+        self.expire_leases(now);
+        if !type_matches(types, &entity.ty)
+            || self.leases.contains_key(entity)
+            || !self.eligible(entity)
+            || self
+                .d
+                .entities
+                .get(entity)
+                .is_none_or(|e| e.inbox.is_empty())
+        {
+            return None;
+        }
+        if self.in_ready.remove(entity) {
+            self.ready.retain(|k| k != entity);
+        }
+        Some(self.grant(now, worker, entity.clone(), false))
     }
 
     pub fn heartbeat_effect(&mut self, now: Millis, effect_id: &str, attempt: u32) -> bool {

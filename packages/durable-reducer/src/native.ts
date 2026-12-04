@@ -15,6 +15,7 @@ export interface NativeClient {
   unblock(type: string, id: string): Promise<void>;
   pollEffect(worker: string, types: string[], waitMs: number): Promise<string | null>;
   completeEffect(effectId: string, attempt: number, result: string): Promise<boolean>;
+  completeEffectEager(effectId: string, attempt: number, result: string, worker: string, types: string[]): Promise<string>;
   heartbeatEffect(effectId: string, attempt: number): Promise<boolean>;
   entity(type: string, id: string): Promise<string | null>;
   journal(type: string, id: string): Promise<string>;

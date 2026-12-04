@@ -1015,17 +1015,21 @@ pub struct CompleteBody {
     pub effect_id: String,
     pub attempt: u32,
     pub result: EffectResult,
+    /// Eager: lease the effect's entity to this worker when the result made it
+    /// ready and nobody holds it (`CompleteReply::activation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activate: Option<EagerClaim>,
 }
 
 async fn complete_effect(
     State(s): State<Arc<Shared>>,
     Json(b): Json<CompleteBody>,
-) -> ApiResult<Value> {
-    let accepted = exec(&s, move |c, now| {
-        c.complete_effect(now, &b.effect_id, b.attempt, b.result)
+) -> ApiResult<CompleteReply> {
+    exec(&s, move |c, now| {
+        c.complete_effect_eager(now, &b.effect_id, b.attempt, b.result, b.activate.as_ref())
     })
-    .await?;
-    Ok(Json(json!({ "accepted": accepted })))
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize, Serialize)]

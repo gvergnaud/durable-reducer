@@ -493,6 +493,18 @@ pub struct CommitRequest {
     /// An owner commit of a hosted entity (see `Activation::hosted`).
     #[serde(default)]
     pub hosted: bool,
+    /// Eager effects: the committing worker runs the effects this commit
+    /// schedules itself, claimed in the same call (see `CommitReply::effects`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eager: Option<EagerClaim>,
+}
+
+/// Who claims work eagerly, and which effect or entity types it serves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EagerClaim {
+    pub worker: String,
+    #[serde(default)]
+    pub types: Vec<String>,
 }
 
 /// The owner of a hosted entity asks for the items after `after_seq`; the
@@ -554,6 +566,22 @@ pub struct CommitReply {
     pub version: u64,
     /// True when this was a retry of a commit that had already landed.
     pub duplicate: bool,
+    /// With `CommitRequest::eager`: the effects this commit scheduled, claimed
+    /// for the committing worker as `poll_effect` claims them. They stay in the
+    /// durable outbox: a worker that never completes one loses it at its
+    /// deadline, and the effect is retried by any worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EffectTask>,
+}
+
+/// The answer to an effect completion. With `activate`, the completing
+/// worker also gets the entity's lease when the result made it ready and
+/// nobody holds it: it applies the result itself, with no dispatch hop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompleteReply {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<Activation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

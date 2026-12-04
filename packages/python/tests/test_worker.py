@@ -67,6 +67,29 @@ def test_actions_updates_effects_timers(client: Client, start: Callable[..., Run
     assert view is not None and view["inbox"] == [] and view["effects"] == []
 
 
+@pytest.mark.parametrize("eager", [True, False], ids=["eager", "dispatched"])
+def test_effects_run_eagerly_on_the_committing_worker(server: DevServer, client: Client, eager: bool) -> None:
+    """With eager on, the worker runs its own commits' effects and applies their results on the lease its
+    completion gets back; off, every effect and result goes through the server's dispatch. Same outcome."""
+    account = make_account()
+    running = Running(Worker(server.url, entities=[account], poll_wait_ms=200, eager=eager))
+    try:
+        a = client.entity(account, "erin")
+        # One at a time: nothing else leases the entity when the receipt's result comes back.
+        for i in range(5):
+            a.send("deposit", {"id": f"e{i}", "amount": 1, "receipt": True})
+            wait_until(f"receipt {i}", lambda: len(a.update("snapshot_state", {})["receipts"]) == i + 1)
+        assert sorted(a.update("snapshot_state", {})["receipts"]) == [f"e{i}" for i in range(5)]
+        stats = running.worker.stats
+        if eager:
+            assert stats.eager_effects == 5
+            assert stats.eager_activations >= 1
+        else:
+            assert stats.eager_effects == 0 and stats.eager_activations == 0
+    finally:
+        running.stop(snapshot=False)
+
+
 def test_an_update_is_exactly_once(client: Client, start: Callable[..., Running]) -> None:
     start()
     b = client.entity("account", "bob")

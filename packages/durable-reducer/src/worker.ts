@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { applyBatch, migrate, type AnyEffectsDef, type AnyEntityDef } from './entity.js';
 import { native, type NativeClient } from './native.js';
 import { NonRetryableError, toDurableError, type EffectContext } from './types.js';
-import type { Activation, CommitReply, EffectTask, Rehydration } from './wire.js';
+import type { Activation, CommitReply, CompleteReply, EffectTask, Rehydration } from './wire.js';
 
 export interface WorkerOptions {
   url: string;
@@ -23,6 +23,14 @@ export interface WorkerOptions {
   retryForMs?: number;
   /** Entity states kept in memory. Least recently used are dropped. Default 10000. */
   maxCachedEntities?: number;
+  /**
+   * Run the effects of this worker's own commits at once, and apply their
+   * results on the lease the completion gets back, instead of waiting for the
+   * server to dispatch each (Temporal's eager activities). The effects stay in
+   * the durable outbox: one this worker never completes is retried by any
+   * worker at its deadline. Default true.
+   */
+  eager?: boolean;
   log?: (event: string, detail?: Record<string, unknown>) => void;
 }
 
@@ -37,6 +45,10 @@ export interface WorkerStats {
   effectsRun: number;
   effectsFailed: number;
   nondeterminism: number;
+  /** Effects this worker's own commits claimed and it ran with no dispatch hop. */
+  eagerEffects: number;
+  /** Effect results this worker applied itself, on the lease its completion got back. */
+  eagerActivations: number;
 }
 
 interface Cached {
@@ -63,7 +75,11 @@ export class Worker {
     effectsRun: 0,
     effectsFailed: 0,
     nondeterminism: 0,
+    eagerEffects: 0,
+    eagerActivations: 0,
   };
+  private readonly eager: boolean;
+  private readonly eagerRuns = new Set<Promise<void>>();
   private readonly client: NativeClient;
   private readonly defs = new Map<string, AnyEntityDef>();
   private readonly effects = new Map<string, AnyEffectsDef>();
@@ -76,6 +92,7 @@ export class Worker {
     this.client = new native.NativeClient(options.url, options.retryForMs ?? 30_000);
     for (const def of options.entities) this.defs.set(def.type, def);
     for (const fx of options.effects ?? []) this.effects.set(fx.type, fx);
+    this.eager = options.eager ?? true;
   }
 
   start(): this {
@@ -96,6 +113,7 @@ export class Worker {
   async stop({ snapshot = true }: { snapshot?: boolean } = {}): Promise<void> {
     this.running = false;
     await Promise.all(this.loops);
+    await Promise.allSettled([...this.eagerRuns]);
     this.loops = [];
     if (!snapshot) return;
     for (const [key, cached] of this.cache) {
@@ -166,9 +184,13 @@ export class Worker {
     const { state: next, outcome } = applyBatch(def, act.entity, state, act.items);
     const outcomeJson = JSON.stringify(outcome);
     const snapshot = act.snapshot_required ? `,"state":{"schema":${def.schema},"state":${JSON.stringify(next) ?? 'null'}}` : '';
+    const eager =
+      this.eager && this.effects.has(act.entity.type)
+        ? `,"eager":${JSON.stringify({ worker: this.name, types: [...this.effects.keys()] })}`
+        : '';
     const request =
       `{"entity":${JSON.stringify(act.entity)},"token":${act.token},"base_version":${act.version},` +
-      `"through_seq":${act.through_seq},"outcome":${outcomeJson},"outcome_hash":"${native.hash(canonicalJson(outcome))}"${snapshot}}`;
+      `"through_seq":${act.through_seq},"outcome":${outcomeJson},"outcome_hash":"${native.hash(canonicalJson(outcome))}"${snapshot}${eager}}`;
     let reply: CommitReply;
     try {
       reply = JSON.parse(await this.client.commit(request)) as CommitReply;
@@ -188,6 +210,19 @@ export class Worker {
       this.cache.set(key, { version: reply.version, state: next });
       this.evict();
     }
+    for (const task of reply.effects ?? []) this.startEager(task);
+  }
+
+  /** Run an effect this worker's own commit claimed (eager), in the background. */
+  private startEager(task: EffectTask): void {
+    this.stats.eagerEffects++;
+    const run: Promise<void> = this.runEffect(task)
+      .catch((e: unknown) => {
+        // Its deadline brings the effect back to any worker.
+        this.log('eager_effect_error', { effect_id: task.effect_id, error: String(e) });
+      })
+      .finally(() => this.eagerRuns.delete(run));
+    this.eagerRuns.add(run);
   }
 
   /** Snapshot + log since, replayed; every replayed outcome must hash the same. */
@@ -225,7 +260,10 @@ export class Worker {
   private async pollEffect(): Promise<void> {
     const raw = await this.client.pollEffect(this.name, [...this.effects.keys()], this.options.pollWaitMs ?? 5_000);
     if (!raw) return;
-    const task = JSON.parse(raw) as EffectTask;
+    await this.runEffect(JSON.parse(raw) as EffectTask);
+  }
+
+  private async runEffect(task: EffectTask): Promise<void> {
     this.stats.effectsRun++;
     const handler = (this.effects.get(task.entity.type)?.handlers as Record<string, Function> | undefined)?.[task.name];
     let result: unknown;
@@ -255,7 +293,21 @@ export class Worker {
     } finally {
       clearInterval(timer);
     }
-    await this.client.completeEffect(task.effect_id, task.attempt, JSON.stringify(result));
+    if (!this.eager) {
+      await this.client.completeEffect(task.effect_id, task.attempt, JSON.stringify(result));
+      return;
+    }
+    // Eager: when the result makes the entity ready and nobody leases it, the lease comes back in the
+    // same call and this worker applies the result itself, with no dispatch hop.
+    const reply = JSON.parse(
+      await this.client.completeEffectEager(task.effect_id, task.attempt, JSON.stringify(result), this.name, [
+        ...this.defs.keys(),
+      ]),
+    ) as CompleteReply;
+    if (reply.activation) {
+      this.stats.eagerActivations++;
+      await this.activate(reply.activation);
+    }
   }
 }
 

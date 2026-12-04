@@ -41,6 +41,10 @@ class WorkerStats:
     snapshots_sent: int = 0
     effects_run: int = 0
     effects_failed: int = 0
+    eager_effects: int = 0
+    """Effects this worker's own commits claimed and it ran with no dispatch hop."""
+    eager_activations: int = 0
+    """Effect results this worker applied itself, on the lease its completion got back."""
     nondeterminism: int = 0
 
 
@@ -68,9 +72,15 @@ class Worker:
     retry_for_ms: int = 30_000
     max_cached_entities: int = 10_000
     log: Optional[Callable[[str, Dict[str, Any]], None]] = None
+    eager: bool = True
+    """Run the effects of this worker's own commits at once, and apply their results on the lease the completion
+    gets back, instead of waiting for the server to dispatch each (Temporal's eager activities). The effects stay in
+    the durable outbox: one this worker never completes is retried by any worker at its deadline."""
 
     def __post_init__(self) -> None:
         self.stats = WorkerStats()
+        self._eager: "set[asyncio.Task[None]]" = set()
+        self._eager_slots = asyncio.Semaphore(self.effect_concurrency)
         self._client = NativeClient(self.url, self.retry_for_ms)
         self._defs: Dict[str, Entity[Any]] = {e.type: e for e in self.entities}
         self._effect_types = [e.type for e in self.entities if e.effects]
@@ -115,7 +125,7 @@ class Worker:
                 self._stopped.set()
 
     async def _stop(self, snapshot: bool) -> None:
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._tasks, *self._eager, return_exceptions=True)
         self._tasks = []
         if snapshot:
             for key, cached in list(self._cache.items()):
@@ -190,9 +200,12 @@ class Worker:
         snapshot = ""
         if act["snapshot_required"]:
             snapshot = f',"state":{{"schema":{entity.schema},"state":{json.dumps(next_state, separators=(",", ":"))}}}'
+        eager = ""
+        if self.eager and entity.effects:
+            eager = f',"eager":{json.dumps({"worker": self.name, "types": self._effect_types})}'
         request = (
             f'{{"entity":{json.dumps(act["entity"])},"token":{act["token"]},"base_version":{act["version"]},'
-            f'"through_seq":{act["through_seq"]},"outcome":{body},"outcome_hash":"{native_hash(outcome_digest_json(outcome))}"{snapshot}}}'
+            f'"through_seq":{act["through_seq"]},"outcome":{body},"outcome_hash":"{native_hash(outcome_digest_json(outcome))}"{snapshot}{eager}}}'
         )
         try:
             reply = json.loads(await self._call(self._client.commit, request))
@@ -212,6 +225,7 @@ class Worker:
             self._cache[key] = _Cached(reply["version"], next_state)
             while len(self._cache) > self.max_cached_entities:
                 self._cache.popitem(last=False)
+        self._start_eager(reply.get("effects") or [])
 
     async def _rehydrate(self, entity: Entity[Any], act: Dict[str, Any]) -> Any:
         """Snapshot + log since, replayed; every replayed outcome must hash the
@@ -239,7 +253,24 @@ class Worker:
         raw = await self._call(self._client.poll_effect, self.name, self._effect_types, self.poll_wait_ms)
         if raw is None:
             return
-        task = json.loads(raw)
+        await self._run_effect(json.loads(raw))
+
+    def _start_eager(self, tasks: List[Dict[str, Any]]) -> None:
+        """Run the effects a commit of this worker claimed (eager), in the background."""
+        for task in tasks:
+            self.stats.eager_effects += 1
+            running = asyncio.create_task(self._run_eager(task))
+            self._eager.add(running)
+            running.add_done_callback(self._eager.discard)
+
+    async def _run_eager(self, task: Dict[str, Any]) -> None:
+        async with self._eager_slots:
+            try:
+                await self._run_effect(task)
+            except Exception as e:  # noqa: BLE001 - the effect's deadline brings it back
+                self._log("eager_effect_error", effect_id=task["effect_id"], error=repr(e))
+
+    async def _run_effect(self, task: Dict[str, Any]) -> None:
         self.stats.effects_run += 1
         entity = self._defs.get(task["entity"]["type"])
         effect = entity.effects.get(task["name"]) if entity else None
@@ -282,4 +313,16 @@ class Worker:
             }
         finally:
             beat.cancel()
-        await self._call(self._client.complete_effect, effect_id, attempt, json.dumps(result))
+        if not self.eager:
+            await self._call(self._client.complete_effect, effect_id, attempt, json.dumps(result))
+            return
+        # Eager: when the result makes the entity ready and nobody leases it, the lease comes back
+        # in the same call and this worker applies the result itself, with no dispatch hop.
+        reply = json.loads(
+            await self._call(
+                self._client.complete_effect_eager, effect_id, attempt, json.dumps(result), self.name, list(self._defs)
+            )
+        )
+        if reply.get("activation") is not None:
+            self.stats.eager_activations += 1
+            await self._activate(reply["activation"])

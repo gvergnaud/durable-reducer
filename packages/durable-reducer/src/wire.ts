@@ -82,6 +82,14 @@ export interface Rehydration {
 export interface CommitReply {
   version: number;
   duplicate: boolean;
+  /** Eager: the effects this commit scheduled, claimed for the committing worker. */
+  effects?: EffectTask[];
+}
+
+/** An effect completion; with eager, the entity's lease when the result made it ready. */
+export interface CompleteReply {
+  accepted: boolean;
+  activation?: Activation;
 }
 
 export interface EffectTask {

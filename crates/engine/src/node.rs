@@ -256,7 +256,24 @@ impl Core {
     }
 
     pub fn commit(&mut self, now: Millis, req: CommitRequest) -> Gated<CommitReply> {
-        self.run(|e| e.decide_commit(now, req))
+        let eager = req.eager.clone();
+        let (entity, count) = (req.entity.clone(), req.outcome.effects.len());
+        let mut gated = self.run(|e| e.decide_commit(now, req));
+        // Claimed in the same call, after the commit applied: the effects are in
+        // the durable outbox already; the reply waits for the commit's flush.
+        if let (Some(claim), Ok(reply)) = (eager, gated.result.as_mut()) {
+            if !reply.duplicate && count > 0 {
+                reply.effects = self.engine.claim_committed_effects(
+                    now,
+                    &claim.worker,
+                    &claim.types,
+                    &entity,
+                    reply.version,
+                    count,
+                );
+            }
+        }
+        gated
     }
 
     pub fn snapshot(
@@ -298,6 +315,43 @@ impl Core {
         result: EffectResult,
     ) -> Gated<bool> {
         self.run(|e| Ok(e.decide_complete_effect(now, effect_id, attempt, result)))
+    }
+
+    /// `complete_effect`, then, when the result made its entity ready and
+    /// nobody leases it, a lease for `activate`'s worker in the same call.
+    pub fn complete_effect_eager(
+        &mut self,
+        now: Millis,
+        effect_id: &str,
+        attempt: u32,
+        result: EffectResult,
+        activate: Option<&EagerClaim>,
+    ) -> Gated<CompleteReply> {
+        let entity = self.engine.effect_entity(effect_id);
+        let gated = self.run(|e| Ok(e.decide_complete_effect(now, effect_id, attempt, result)));
+        let accepted = match gated.result {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                return Gated {
+                    lsn: gated.lsn,
+                    result: Err(error),
+                }
+            }
+        };
+        let activation = match (accepted, activate, entity) {
+            (true, Some(claim), Some(entity)) => {
+                self.engine
+                    .activate_entity(now, &claim.worker, &claim.types, &entity)
+            }
+            _ => None,
+        };
+        Gated {
+            lsn: gated.lsn,
+            result: Ok(CompleteReply {
+                accepted,
+                activation,
+            }),
+        }
     }
 
     pub fn tick(&mut self, now: Millis) -> Gated<()> {
@@ -523,6 +577,16 @@ impl<S: Store> Node<S> {
         result: EffectResult,
     ) -> Result<bool, NodeError> {
         self.exec(|c| c.complete_effect(now, effect_id, attempt, result))
+    }
+    pub fn complete_effect_eager(
+        &mut self,
+        now: Millis,
+        effect_id: &str,
+        attempt: u32,
+        result: EffectResult,
+        activate: Option<&EagerClaim>,
+    ) -> Result<CompleteReply, NodeError> {
+        self.exec(|c| c.complete_effect_eager(now, effect_id, attempt, result, activate))
     }
     pub fn tick(&mut self, now: Millis) -> Result<(), NodeError> {
         self.exec(|c| c.tick(now))

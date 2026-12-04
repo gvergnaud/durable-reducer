@@ -122,6 +122,7 @@ pub async fn worker(client: Client, name: String, stop: Arc<AtomicBool>) {
                 state: serde_json::to_value(&next).unwrap(),
             }),
             hosted: false,
+            eager: None,
         };
         match client.commit(&req).await {
             Ok(r) => {

@@ -5,7 +5,7 @@
 
 use durable_client::{Client, ClientError};
 use durable_engine::{
-    Action, CommitRequest, Config, EffectResult, EntityKey, InboxPoll, WalConfig,
+    Action, CommitRequest, Config, EagerClaim, EffectResult, EntityKey, InboxPoll, WalConfig,
 };
 use durable_server::{Running, ServerConfig};
 use pyo3::create_exception;
@@ -207,6 +207,30 @@ impl NativeClient {
         let result: EffectResult = parse("result", result)?;
         py.detach(|| runtime().block_on(self.inner.complete_effect(&effect_id, attempt, &result)))
             .map_err(err)
+    }
+
+    /// `complete_effect`, also asking for the effect's entity's lease (eager).
+    /// Returns `CompleteReply` JSON: `accepted`, and `activation` when granted.
+    fn complete_effect_eager(
+        &self,
+        py: Python<'_>,
+        effect_id: String,
+        attempt: u32,
+        result: &str,
+        worker: String,
+        types: Vec<String>,
+    ) -> PyResult<String> {
+        let result: EffectResult = parse("result", result)?;
+        let activate = EagerClaim { worker, types };
+        let r = py
+            .detach(|| {
+                runtime().block_on(
+                    self.inner
+                        .complete_effect_eager(&effect_id, attempt, &result, &activate),
+                )
+            })
+            .map_err(err)?;
+        Ok(to_json(&r))
     }
 
     fn heartbeat_effect(&self, py: Python<'_>, effect_id: String, attempt: u32) -> PyResult<bool> {
