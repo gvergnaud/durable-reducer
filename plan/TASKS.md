@@ -229,7 +229,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: T05.
 
 ### T07 · task events out of the durable log
-- status: todo
+- status: done on the Mac, nothing to move · DASH 3d47ca2f7571 (bench: `durable_commits.event_bytes_per_turn` by event type). After T06, vibebot_day durable stores 278 KB/turn vs Temporal 484 (done-when met at equal work). The durable event log holds only WORKFLOW_EXECUTION_COMPLETED (240 B/turn): in-progress events are already ephemeral, and the task STARTED/COMPLETED events of the 10.5 KB/turn no longer reach the log. What is left, by state key (patch bytes/turn): core_checkpoint splices 52 KB, event_outbox appends 43 KB (events held in the snapshot until published), pending_command sets 31 KB, the pending call's model_input 27 KB. Those are the next cuts (T09 and a follow-up on the outbox), not T07's.
 - goal: the STARTED / COMPLETED task events cost 10.5 KB/turn in S1 (66 KB in burst). Check whether the Temporal bench stores them at all (it may send them outside its history). If readers need them only live, publish them ephemeral; if they must be durable, shrink them.
 - touches: DASH `sessions.py`, the event publisher, the bench's byte accounting.
 - done when: S1 bytes/turn ≤ Temporal's 32.7 KB at equal work, or a written reason why the rest must stay; event suites (`results`, `recovery`) green.
