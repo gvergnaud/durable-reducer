@@ -246,6 +246,24 @@ Design: `plan/handoff/restate-bench.md`. A yardstick: where Restate beats durabl
 - done when: a table (CPU, RSS, bytes/turn, latency, throughput) for the three backends in #93480 and on the page, with one line per row on where Restate wins and why.
 - depends on: T27.
 
+## Phase G2: Kairos as a yardstick (added 4 Dec, Gabriel: "Ajouter Kairos comme étalon, comme Restate")
+
+Kairos is Paul Cacheux's Temporal server in Rust, wire-compatible with Temporal, in `dashboard/kairos` (analysis: page `kairos-review`). No session code change: the sessions speak Temporal's protocol to it. A yardstick, like Restate; the plan stays to build durable-reducer (phases C and D are not held).
+
+### T28a · session suites on kairos-test-server
+- status: todo
+- goal: run the correctness suites (callbacks, results, messaging, recovery, interrupts, encryption, public_controls) with the Temporal backend pointed at `kairos-test-server` instead of Temporal's test server.
+- touches: DASH test env only (`TEMPORAL_TEST_SERVER_PATH` or the fixture's server address); no session code.
+- done when: each suite's pass/fail count on Kairos next to Temporal's, failures explained (Kairos gap or test assumption).
+- depends on: T28.
+
+### T28b · bench Kairos on Postgres, plus Temporal on Postgres
+- status: todo
+- goal: the 5 scenarios on the VM with Kairos on Postgres, and a Temporal-on-Postgres row (not SQLite), at equal work and equal durability (`synchronous_commit = on`, `BENCH_MODEL_MS=500`).
+- touches: DASH `tests/bench_runtime_perf.py` (server process lookup for Kairos), VM setup.
+- done when: a table (CPU, RSS, bytes/turn, latency, throughput) with Temporal-SQLite, Temporal-Postgres, Kairos-Postgres, durable (and Restate from T28) in #93480 and on the page, one line per row on where each wins and why.
+- depends on: T28a.
+
 ## Phase H: the Rust worker host (chunk 4, R10), last
 
 ### T29 · gate: is the Rust worker host worth it?
