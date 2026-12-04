@@ -201,7 +201,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: L07.
 
 ### T05 · G4, G6, G9: write down what stays different
-- status: todo
+- status: doing
 - goal: G4 (work since the last Runtime commit reruns: at least once, like an activity), G6 (Workflow Task retry: no equivalent; worker versioning: T21-T23) and G9 (scale and ops: T10-T20) each get a short, honest row in #93480 pointing to their task here.
 - touches: #93480 body only.
 - done when: the gap table has no row without a test or a task id.
