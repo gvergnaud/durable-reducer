@@ -126,11 +126,28 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: L01.
 
 ### L05 · automatic diagnostics
-- status: todo
-- goal: each run attaches py-spy flamegraphs of the worker and controller, pprof/perf of durable-server, bytes written per turn by category (state patch, events, envelopes, outbox, timers), latency histograms per data flow (send→accept, update→answer, commit→durable, event→reader, timer due→fired), and a "why this turn was slow" breakdown (model, tools, commits, queueing, GC) for the p95 turns.
-- touches: DASH bench harness (`BENCH_TRACE`, `BENCH_COUNT_COMMITS`, `BENCH_PROFILE` folded in); DR server (pprof endpoint behind a flag).
-- done when: one `loop quick` run produces all of these for every row, without extra flags.
+Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics skew the numbers they explain, so they run on a second pass, only for the rows that regressed.
+
+### L05a · a regressed row explains itself
+- status: doing
+- goal: when `loop` flags a row, it runs it once more with `BENCH_TRACE`, `BENCH_COUNT_COMMITS` (durable) and `BENCH_PROFILE`, and attaches what changed: calls per turn and their time (worker.commit, commit_sent, controller.update...), state-patch bytes per turn by key, Update handler and answer-commit times, the worker's top functions by cumulative time.
+- touches: DASH `tests/workloads/loop.py`.
+- done when: a forced regression (a stub delay or `--threshold 0`) prints and stores that breakdown for its row, with no extra flag.
 - depends on: L04.
+
+### L05b · flamegraphs and server profiles
+- status: todo
+- goal: py-spy flamegraphs of the worker and controller processes, perf/pprof of durable-server (an endpoint behind a flag), attached to a regressed row; needs py-spy (uv tool) and L03d's separate processes to mean something.
+- touches: DASH loop, DR server.
+- done when: a regressed row has an SVG flamegraph per process.
+- depends on: L05a, L03d.
+
+### L05c · why the p95 turns were slow
+- status: todo
+- goal: per turn, time split into model, tools, awaited commits, queueing (waiting for the event loop), GC pauses; the p95 turns' breakdown in the row.
+- touches: DASH bench (per-turn spans).
+- done when: each row of `loop` carries the p95 turns' breakdown.
+- depends on: L05a.
 
 ### L06 · report page and nightly run
 - status: todo
