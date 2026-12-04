@@ -24,6 +24,13 @@ export interface WorkerOptions {
   /** Entity states kept in memory. Least recently used are dropped. Default 10000. */
   maxCachedEntities?: number;
   /**
+   * An entity with no activation for this long leaves the cache, its state
+   * handed to the server as a snapshot first: one that sleeps on a timer for
+   * days holds no memory while it waits, and wakes from its snapshot.
+   * Default 300000.
+   */
+  cacheIdleMs?: number;
+  /**
    * Run the effects of this worker's own commits at once, and apply their
    * results on the lease the completion gets back, instead of waiting for the
    * server to dispatch each (Temporal's eager activities). The effects stay in
@@ -49,11 +56,14 @@ export interface WorkerStats {
   eagerEffects: number;
   /** Effect results this worker applied itself, on the lease its completion got back. */
   eagerActivations: number;
+  /** States dropped from the cache after `cacheIdleMs` without an activation (each handed over as a snapshot first). */
+  idleEvictions: number;
 }
 
 interface Cached {
   version: number;
   state: unknown;
+  touched: number;
 }
 
 export class NonDeterminismError extends Error {
@@ -77,6 +87,7 @@ export class Worker {
     nondeterminism: 0,
     eagerEffects: 0,
     eagerActivations: 0,
+    idleEvictions: 0,
   };
   private readonly eager: boolean;
   private readonly eagerRuns = new Set<Promise<void>>();
@@ -116,19 +127,38 @@ export class Worker {
     await Promise.allSettled([...this.eagerRuns]);
     this.loops = [];
     if (!snapshot) return;
-    for (const [key, cached] of this.cache) {
-      const [type, id] = splitKey(key);
-      const def = this.defs.get(type);
-      if (!def || cached.version === 0) continue;
-      try {
-        if (await this.client.snapshot(type, id, cached.version, def.schema, JSON.stringify(cached.state))) {
-          this.stats.snapshotsSent++;
-        }
-      } catch {
-        // The entity moved on since: its newer owner has the state.
-      }
-    }
+    for (const [key, cached] of this.cache) await this.handOver(key, cached);
     this.cache.clear();
+  }
+
+  /** The `type/id` of each state held in memory. */
+  get cachedEntities(): string[] {
+    return [...this.cache.keys()];
+  }
+
+  /** Give the server this state as a snapshot, so the next activation, here or elsewhere, replays nothing. */
+  private async handOver(key: string, cached: Cached): Promise<void> {
+    const [type, id] = splitKey(key);
+    const def = this.defs.get(type);
+    if (!def || cached.version === 0) return;
+    try {
+      if (await this.client.snapshot(type, id, cached.version, def.schema, JSON.stringify(cached.state))) {
+        this.stats.snapshotsSent++;
+      }
+    } catch {
+      // The entity moved on since: its newer owner has the state.
+    }
+  }
+
+  /** Drop the states no activation touched for `cacheIdleMs`, oldest first (the cache is in touch order). */
+  private async evictIdle(): Promise<void> {
+    const horizon = Date.now() - (this.options.cacheIdleMs ?? 300_000);
+    for (const [key, cached] of this.cache) {
+      if (cached.touched > horizon) return;
+      this.cache.delete(key);
+      this.stats.idleEvictions++;
+      await this.handOver(key, cached);
+    }
   }
 
   private log(event: string, detail?: Record<string, unknown>) {
@@ -153,8 +183,8 @@ export class Worker {
 
   private async pollActivation(): Promise<void> {
     const raw = await this.client.pollActivation(this.name, [...this.defs.keys()], this.options.pollWaitMs ?? 5_000);
-    if (!raw) return;
-    await this.activate(JSON.parse(raw) as Activation);
+    if (raw) await this.activate(JSON.parse(raw) as Activation);
+    await this.evictIdle();
   }
 
   private async activate(act: Activation): Promise<void> {
@@ -207,7 +237,7 @@ export class Worker {
     const current = this.cache.get(key);
     if (!current || current.version < reply.version) {
       this.cache.delete(key);
-      this.cache.set(key, { version: reply.version, state: next });
+      this.cache.set(key, { version: reply.version, state: next, touched: Date.now() });
       this.evict();
     }
     for (const task of reply.effects ?? []) this.startEager(task);

@@ -46,12 +46,16 @@ class WorkerStats:
     eager_activations: int = 0
     """Effect results this worker applied itself, on the lease its completion got back."""
     nondeterminism: int = 0
+    idle_evictions: int = 0
+    """States dropped from the cache after ``cache_idle_ms`` without an activation (each handed over as a
+    snapshot first, so the next activation replays nothing)."""
 
 
 @dataclass
 class _Cached:
     version: int
     state: Any
+    touched: float = field(default_factory=time.monotonic)
 
 
 def _code(e: BaseException) -> str:
@@ -71,6 +75,9 @@ class Worker:
     """Long-poll duration. Shorter means a faster ``stop()``."""
     retry_for_ms: int = 30_000
     max_cached_entities: int = 10_000
+    cache_idle_ms: int = 300_000
+    """An entity with no activation for this long leaves the cache (its state handed to the server as a snapshot
+    first): one that sleeps on a timer for days holds no memory while it waits, and wakes from its snapshot."""
     log: Optional[Callable[[str, Dict[str, Any]], None]] = None
     eager: bool = True
     """Run the effects of this worker's own commits at once, and apply their results on the lease the completion
@@ -129,18 +136,7 @@ class Worker:
         self._tasks = []
         if snapshot:
             for key, cached in list(self._cache.items()):
-                ty, _, id = key.partition("/")
-                entity = self._defs.get(ty)
-                if entity is None or cached.version == 0:
-                    continue
-                try:
-                    stored = await self._call(
-                        self._client.snapshot, ty, id, cached.version, entity.schema, json.dumps(cached.state)
-                    )
-                    if stored:
-                        self.stats.snapshots_sent += 1
-                except DurableError:
-                    pass  # the entity moved on: its newer owner has the state
+                await self._hand_over(key, cached)
         self._cache.clear()
 
     def run_forever(self) -> None:
@@ -171,6 +167,39 @@ class Worker:
         raw = await self._call(self._client.poll_activation, self.name, list(self._defs), self.poll_wait_ms)
         if raw is not None:
             await self._activate(json.loads(raw))
+        await self._evict_idle()
+
+    @property
+    def cached_entities(self) -> List[str]:
+        """The ``type/id`` of each state held in memory."""
+        return list(self._cache)
+
+    async def _evict_idle(self) -> None:
+        """Drop the states no activation touched for ``cache_idle_ms``, oldest first (the cache is in touch
+        order), each handed to the server as a snapshot first."""
+        horizon = time.monotonic() - self.cache_idle_ms / 1000
+        while self._cache:
+            key, cached = next(iter(self._cache.items()))
+            if cached.touched > horizon:
+                return
+            del self._cache[key]
+            self.stats.idle_evictions += 1
+            await self._hand_over(key, cached)
+
+    async def _hand_over(self, key: str, cached: _Cached) -> None:
+        """Give the server this state as a snapshot, so the next activation, here or elsewhere, replays nothing."""
+        ty, _, id = key.partition("/")
+        entity = self._defs.get(ty)
+        if entity is None or cached.version == 0:
+            return
+        try:
+            stored = await self._call(
+                self._client.snapshot, ty, id, cached.version, entity.schema, json.dumps(cached.state)
+            )
+            if stored:
+                self.stats.snapshots_sent += 1
+        except DurableError:
+            pass  # the entity moved on: its newer owner has the state
 
     async def _activate(self, act: Dict[str, Any]) -> None:
         self.stats.activations += 1

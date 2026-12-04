@@ -253,6 +253,24 @@ describe('durable-reducer end to end', () => {
     await w2.stop();
   });
 
+  test('an entity sleeping on a timer leaves the cache and wakes from its snapshot', async () => {
+    const w = worker({ cacheIdleMs: 300, pollWaitMs: 100 });
+    try {
+      const s = client.entity(account, 'sleeper');
+      await s.send('deposit', { id: 'd1', amount: 5, remindInMs: 2_000 });
+      await until('the deposit to be cached', async () => w.cachedEntities.includes('account/sleeper'));
+      const loaded = w.stats.rehydrations;
+      await until('the idle entity to leave the cache', async () => w.cachedEntities.length === 0);
+      assert.equal(w.stats.idleEvictions, 1);
+      assert.equal((await s.inspect())?.timers.length, 1, 'the timer waits on the server, not in the worker');
+      await until('the timer to wake the entity', async () => w.cachedEntities.includes('account/sleeper'));
+      assert.equal(w.stats.rehydrations, loaded + 1);
+      assert.equal(w.stats.replayedTransitions, 0);
+    } finally {
+      await w.stop({ snapshot: false });
+    }
+  });
+
   test('a server restart keeps everything, including a pending update', async () => {
     const i = client.entity(account, 'ivan');
     await i.send('deposit', { id: 'd1', amount: 9 });
