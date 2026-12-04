@@ -15,9 +15,11 @@ idempotency keys live in Rust (PyO3); this module is the Python API.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, TypedDict, TypeVar, Union, cast, overload
 
 from ._entity import ActionMsg, Entity, UpdateCall
@@ -200,55 +202,73 @@ class Client:
 
 
 class AsyncEntityHandle:
-    """``EntityHandle`` for asyncio: each call runs in a thread (the native
-    call releases the GIL while it waits)."""
+    """``EntityHandle`` for asyncio: each call runs in a thread of its client's
+    pool (the native call releases the GIL while it waits)."""
 
-    def __init__(self, handle: EntityHandle) -> None:
+    def __init__(self, handle: EntityHandle, pool: Optional[ThreadPoolExecutor] = None) -> None:
         self._h = handle
+        self._pool = pool
         self.type = handle.type
         self.id = handle.id
 
+    async def _call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(self._pool, functools.partial(fn, *args, **kwargs))
+
     async def send(self, action: Any, payload: Any = None, /, *, idempotency_key: Optional[str] = None) -> SendResult:
-        return await asyncio.to_thread(self._h.send, action, payload, idempotency_key=idempotency_key)
+        return cast(SendResult, await self._call(self._h.send, action, payload, idempotency_key=idempotency_key))
 
     async def update(
         self, update: Any, input: Any = None, /, *, update_id: Optional[str] = None, timeout_ms: int = 60_000
     ) -> Any:
-        return await asyncio.to_thread(self._h.update, update, input, update_id=update_id, timeout_ms=timeout_ms)
+        return await self._call(self._h.update, update, input, update_id=update_id, timeout_ms=timeout_ms)
 
     async def inspect(self) -> Optional[Dict[str, Any]]:
-        return await asyncio.to_thread(self._h.inspect)
+        return cast(Optional[Dict[str, Any]], await self._call(self._h.inspect))
 
     async def journal(self) -> List[Dict[str, Any]]:
-        return await asyncio.to_thread(self._h.journal)
+        return cast(List[Dict[str, Any]], await self._call(self._h.journal))
 
     async def unblock(self) -> None:
-        await asyncio.to_thread(self._h.unblock)
+        await self._call(self._h.unblock)
 
     async def status(self) -> Optional[Dict[str, Any]]:
-        return await asyncio.to_thread(self._h.status)
+        return cast(Optional[Dict[str, Any]], await self._call(self._h.status))
 
     async def terminate(self, reason: str = "") -> None:
-        await asyncio.to_thread(self._h.terminate, reason)
+        await self._call(self._h.terminate, reason)
 
     async def read_events(
         self, after: int = 0, *, include_ephemeral: bool = False, limit: int = 1000, wait_ms: int = 0
     ) -> Dict[str, Any]:
-        return await asyncio.to_thread(
-            self._h.read_events, after, include_ephemeral=include_ephemeral, limit=limit, wait_ms=wait_ms
+        return cast(
+            Dict[str, Any],
+            await self._call(
+                self._h.read_events, after, include_ephemeral=include_ephemeral, limit=limit, wait_ms=wait_ms
+            ),
         )
 
     async def trim_events(self, upto: int) -> None:
-        await asyncio.to_thread(self._h.trim_events, upto)
+        await self._call(self._h.trim_events, upto)
 
 
 class AsyncClient:
-    def __init__(self, url: str, *, retry_for_ms: int = 30_000) -> None:
+    """``Client`` for asyncio.
+
+    Its calls run in a pool of its own, not in asyncio's default executor: a
+    long poll (``read_events`` with ``wait_ms``, an ``update`` waiting for its
+    answer) holds a thread while it waits, and a process that follows many
+    entities would otherwise fill the default executor (``cpu_count + 4``
+    threads) and stall every other ``to_thread`` call in it. ``max_calls``:
+    the most calls in flight at once; a blocked thread costs only its stack.
+    """
+
+    def __init__(self, url: str, *, retry_for_ms: int = 30_000, max_calls: int = 512) -> None:
         self._client = Client(url, retry_for_ms=retry_for_ms)
+        self._pool = ThreadPoolExecutor(max_workers=max_calls, thread_name_prefix="durable-client")
         self.url = url
 
     def entity(self, entity: Union[Entity[Any], str], id: str) -> AsyncEntityHandle:
-        return AsyncEntityHandle(self._client.entity(entity, id))
+        return AsyncEntityHandle(self._client.entity(entity, id), self._pool)
 
 
 class DevServer:
