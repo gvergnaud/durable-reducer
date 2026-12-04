@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex};
 pub struct SimDbFaults {
     pub append_fail: f64,
     pub append_ambiguous: f64,
+    /// Mutation testing only: an append at a taken LSN overwrites the log
+    /// from there instead of failing `Fenced`, as a store without its fence
+    /// would. The simulation must catch it.
+    pub skip_fence: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -237,6 +241,10 @@ impl Store for SimStore {
         db.reachable(&self.node)?;
         db.stats.appends += 1;
         let cp = db.checkpoint.as_ref().map_or(0, |c| c.0);
+        if first > cp && db.log.contains_key(&first) && db.faults.skip_fence {
+            // The mutant: a stale leader's append replaces the new leader's.
+            db.log.split_off(&first);
+        }
         if first <= cp || db.log.contains_key(&first) {
             db.stats.fenced += 1;
             return Err(StoreError::Fenced(format!("lsn {first} is taken")));

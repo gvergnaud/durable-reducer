@@ -929,6 +929,11 @@ impl Sim<WalBackend> {
 
 impl Sim<ClusterBackend> {
     fn cluster(seed: u64) -> Self {
+        Self::cluster_with(seed, env("SIM_MUTANT_SKIP_FENCE").is_some())
+    }
+
+    /// `skip_fence`: the mutant whose database lets a deposed leader append.
+    fn cluster_with(seed: u64, skip_fence: bool) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let faults = Faults {
             // Node crashes are process crashes; the database keeps what it
@@ -947,6 +952,7 @@ impl Sim<ClusterBackend> {
         backend.db.set_faults(SimDbFaults {
             append_fail: 0.01,
             append_ambiguous: 0.01,
+            skip_fence,
         });
         Sim::with(rng, backend, cfg, faults)
     }
@@ -1697,6 +1703,35 @@ fn cluster_simulation() {
 #[test]
 fn simulation() {
     run_seeds(run_seed);
+}
+
+/// The simulation catches a store without its fence: a deposed leader's
+/// append overwrites the new leader's records, and some seed of the first 10
+/// sees an acknowledged write lost or applied twice.
+#[test]
+fn a_store_without_its_fence_fails_within_10_seeds() {
+    let steps = env("SIM_STEPS").unwrap_or(4_000);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let failure = |seed: u64| {
+        let failure =
+            std::panic::catch_unwind(|| run_sim(Sim::cluster_with(seed, true), steps)).err()?;
+        failure
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| failure.downcast_ref::<&str>().map(|s| s.to_string()))
+    };
+    let caught = (0..10).find_map(|seed| Some((seed, failure(seed)?)));
+    // A failing seed replays to the same failure.
+    let replayed = caught.as_ref().and_then(|(seed, _)| failure(*seed));
+    std::panic::set_hook(hook);
+    eprintln!("the mutant without a fence fails: {caught:?}");
+    let (_, why) = caught.expect("10 seeds missed a store without its fence");
+    assert_eq!(
+        replayed.as_deref(),
+        Some(why.as_str()),
+        "the failing seed replays identically"
+    );
 }
 
 #[test]
