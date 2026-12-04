@@ -220,6 +220,7 @@ impl Term {
 }
 
 struct Shared {
+    metrics: Metrics,
     term: Mutex<Term>,
     changed: Notify,
     on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
@@ -227,6 +228,88 @@ struct Shared {
     stopping: AtomicBool,
     leader_hint: Mutex<Option<String>>,
     auth: Option<Auth>,
+}
+
+/// Append latency buckets, in seconds (Prometheus `le`).
+const APPEND_BUCKETS: [f64; 10] = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0];
+
+/// What `/metrics` counts as the node runs; the engine's sizes are read at
+/// scrape time.
+#[derive(Default)]
+struct Metrics {
+    appends: AtomicU64,
+    appended_records: AtomicU64,
+    commits: AtomicU64,
+    timers_fired: AtomicU64,
+    append_micros: AtomicU64,
+    append_buckets: [AtomicU64; APPEND_BUCKETS.len()],
+    update_waiters: AtomicU64,
+}
+
+impl Metrics {
+    fn appended(&self, records: &[Record], took: Duration) {
+        self.appends.fetch_add(1, Ordering::Relaxed);
+        self.appended_records.fetch_add(records.len() as u64, Ordering::Relaxed);
+        for r in records {
+            match r {
+                Record::Committed { .. } => self.commits.fetch_add(1, Ordering::Relaxed),
+                Record::TimerFired { .. } => self.timers_fired.fetch_add(1, Ordering::Relaxed),
+                _ => 0,
+            };
+        }
+        self.append_micros.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        let secs = took.as_secs_f64();
+        for (bucket, le) in self.append_buckets.iter().zip(APPEND_BUCKETS) {
+            if secs <= le {
+                bucket.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Prometheus text format: the node's counters, and the engine's sizes now.
+async fn metrics(State(s): State<Arc<Shared>>) -> Response {
+    use std::fmt::Write;
+    let m = &s.metrics;
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let (g, role, durable, applied) = {
+        let t = s.term.lock().unwrap();
+        let role = format!("{:?}", t.core.role()).to_lowercase();
+        (t.core.engine.gauges(now_ms()), role, t.core.durable(), t.core.applied())
+    };
+    let mut out = String::new();
+    let mut metric = |name: &str, kind: &str, help: &str, value: String| {
+        let _ = writeln!(out, "# HELP durable_{name} {help}\n# TYPE durable_{name} {kind}\ndurable_{name} {value}");
+    };
+    metric("appends_total", "counter", "Store appends (one per group commit).", load(&m.appends).to_string());
+    metric("appended_records_total", "counter", "Records appended; over appends_total: the group commit size.", load(&m.appended_records).to_string());
+    metric("commits_total", "counter", "Entity commits made durable.", load(&m.commits).to_string());
+    metric("timers_fired_total", "counter", "Timers fired.", load(&m.timers_fired).to_string());
+    metric("update_waiters", "gauge", "Update calls waiting for their answer.", load(&m.update_waiters).to_string());
+    metric("entities", "gauge", "Entities held.", g.entities.to_string());
+    metric("leases", "gauge", "Live leases.", g.leases.to_string());
+    metric("hosted_leases", "gauge", "Live hosted leases (owners holding an entity).", g.hosted_leases.to_string());
+    metric("ready_entities", "gauge", "Entities waiting for a worker.", g.ready.to_string());
+    metric("inbox_items", "gauge", "Items in every inbox.", g.inbox_items.to_string());
+    metric("timers_in_memory", "gauge", "Timers in the node's index.", g.timers_in_memory.to_string());
+    metric("timers_due", "gauge", "Timers due and not fired yet.", g.timers_due.to_string());
+    metric("timers_oldest_due_late_ms", "gauge", "How late the oldest due timer is.", g.oldest_due_late_ms.to_string());
+    metric("effects_in_flight", "gauge", "Effects claimed by a runner.", g.effects_in_flight.to_string());
+    metric("effects_queued", "gauge", "Effects waiting for a runner.", g.effects_queued.to_string());
+    metric("pending_updates", "gauge", "Updates not answered yet.", g.pending_updates.to_string());
+    metric("leader_epoch", "gauge", "The epoch this node knows.", g.epoch.to_string());
+    metric("durable_lsn", "gauge", "The last log position made durable.", durable.to_string());
+    metric("applied_lsn", "gauge", "The last log position applied.", applied.to_string());
+    let _ = writeln!(out, "# HELP durable_role The node's role.\n# TYPE durable_role gauge\ndurable_role{{role=\"{role}\"}} 1");
+    let _ = writeln!(out, "# HELP durable_append_seconds Store append latency (fsync or Postgres).\n# TYPE durable_append_seconds histogram");
+    for (bucket, le) in m.append_buckets.iter().zip(APPEND_BUCKETS) {
+        let _ = writeln!(out, "durable_append_seconds_bucket{{le=\"{le}\"}} {}", load(bucket));
+    }
+    let count = load(&m.appends);
+    let _ = writeln!(out, "durable_append_seconds_bucket{{le=\"+Inf\"}} {count}");
+    let _ = writeln!(out, "durable_append_seconds_sum {}", load(&m.append_micros) as f64 / 1e6);
+    let _ = writeln!(out, "durable_append_seconds_count {count}");
+    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response()
 }
 
 pub fn now_ms() -> Millis {
@@ -309,6 +392,7 @@ fn new_shared(
     auth: Option<Auth>,
 ) -> Arc<Shared> {
     Arc::new(Shared {
+        metrics: Metrics::default(),
         term: Mutex::new(Term::new(1, core)),
         changed: Notify::new(),
         on_down,
@@ -462,7 +546,11 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
                 }
                 break;
             };
+            let started = Instant::now();
             let result = store.append(batch.first, &batch.records);
+            if result.is_ok() {
+                shared.metrics.appended(&batch.records, started.elapsed());
+            }
             let Some(mut t) = ours() else { return };
             match &result {
                 Ok(()) => t.core.flushed(batch.last()),
@@ -825,6 +913,7 @@ where
 fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/dev/clock", post(advance_clock))
         .route("/v1/send", post(send))
         .route("/v1/update", post(update))
@@ -922,6 +1011,14 @@ async fn wait_update(
     id: String,
     wait_ms: u64,
 ) -> Result<Option<UpdateReply>, ApiError> {
+    s.metrics.update_waiters.fetch_add(1, Ordering::Relaxed);
+    struct Waiting<'a>(&'a AtomicU64);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let _waiting = Waiting(&s.metrics.update_waiters);
     let last = Arc::new(Mutex::new(None));
     let seen = last.clone();
     let done = long_poll(s, wait_ms, move |c, _| {

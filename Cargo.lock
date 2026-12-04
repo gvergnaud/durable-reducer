@@ -320,6 +320,8 @@ dependencies = [
  "durable-engine",
  "durable-postgres",
  "rand 0.8.8",
+ "rand_chacha",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

@@ -208,6 +208,24 @@ pub struct Engine {
     ephemeral: BTreeMap<EntityKey, VecDeque<EventRead>>,
 }
 
+/// A snapshot of the engine's sizes, for metrics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gauges {
+    pub entities: usize,
+    pub leases: usize,
+    pub hosted_leases: usize,
+    pub ready: usize,
+    pub inbox_items: usize,
+    pub timers_in_memory: usize,
+    pub timers_due: usize,
+    /// How late the oldest due timer not fired yet is.
+    pub oldest_due_late_ms: Millis,
+    pub effects_in_flight: usize,
+    pub effects_queued: usize,
+    pub pending_updates: usize,
+    pub epoch: u32,
+}
+
 /// Low bits of an event cursor: the ephemeral events after a durable one.
 pub const EPHEMERAL_BITS: u32 = 20;
 const EPHEMERAL_MASK: u64 = (1 << EPHEMERAL_BITS) - 1;
@@ -1251,6 +1269,35 @@ impl Engine {
             }
         }
         Plan::with(records, ())
+    }
+
+    /// What a node's `/metrics` shows of the engine at `now`.
+    pub fn gauges(&self, now: Millis) -> Gauges {
+        let due: Vec<Millis> = self
+            .timer_index
+            .iter()
+            .take_while(|(at, _, _)| *at <= now)
+            .map(|(at, _, _)| *at)
+            .collect();
+        Gauges {
+            entities: self.d.entities.len(),
+            leases: self.leases.len(),
+            hosted_leases: self.leases.values().filter(|l| l.hosted).count(),
+            ready: self.ready.len(),
+            inbox_items: self.d.entities.values().map(|e| e.inbox.len()).sum(),
+            timers_in_memory: self.timer_index.len(),
+            timers_due: due.len(),
+            oldest_due_late_ms: due.first().map_or(0, |at| now.saturating_sub(*at)),
+            effects_in_flight: self.in_flight.len(),
+            effects_queued: self.effect_queue.len(),
+            pending_updates: self
+                .d
+                .updates
+                .values()
+                .filter(|u| matches!(u.status, UpdateStatus::Pending))
+                .count(),
+            epoch: self.d.epoch,
+        }
     }
 
     /// The earliest time something becomes due, for the shell's timer.
