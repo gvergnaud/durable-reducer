@@ -46,7 +46,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            lease_ttl_ms: 30_000,
+            // A dead owner's entities move once its lease expires: 10 s, about
+            // a Temporal workflow task timeout. Owners renew well under it.
+            lease_ttl_ms: 10_000,
             max_batch: 64,
             snapshot_every: 64,
             snapshot_max_log_bytes: 1 << 20,

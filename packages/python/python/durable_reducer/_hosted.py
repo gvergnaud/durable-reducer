@@ -432,8 +432,8 @@ class Host:
     max_entities: int = 1_000
     poll_wait_ms: int = 2_000
     """Long-poll of new entities; also bounds how fast ``stop()`` returns."""
-    renew_wait_ms: int = 5_000
-    """Inbox long-poll, which renews the lease: keep it well under the lease TTL."""
+    renew_wait_ms: int = 3_000
+    """Inbox long-poll, which renews the lease: keep it well under the lease TTL (10 s by default)."""
     retry_for_ms: int = 30_000
     log: Optional[Callable[[str, Dict[str, Any]], None]] = None
 

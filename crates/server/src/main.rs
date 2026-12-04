@@ -1,7 +1,7 @@
 //! One node on a data dir:
 //!
 //! `durable-server --data-dir ./data --port 7233 [--snapshot-every 64]
-//!   [--lease-ttl-ms 30000] [--max-batch 64] [--checkpoint-every 50000]`
+//!   [--lease-ttl-ms 10000] [--max-batch 64] [--checkpoint-every 50000]`
 //!
 //! A node of a cluster on Postgres (run two or more, each with its own id):
 //!
