@@ -66,10 +66,11 @@ Comes before the rest of the optimization work: every later task measures with i
 - depends on: T04.
 
 ### R01 · fix the durable regression L01 found
-- status: todo
-- goal: vibebot_day durable p50/p95 back to ≤ 988/1 472 ms on the VM (burst0, big_outputs back too) with G3, T01 and T04 kept. Suspect: every timed wait > 0 now arms and disarms a server timer (2 commits, each with a state patch since T01); count timer commits per turn first (`BENCH_COUNT_COMMITS`), find which waits arm them, then batch or skip what needs no durability (e.g. a wait whose predicate is in-process and whose loss on restart costs nothing) without reopening G3.
-- touches: DASH harness `hosts/execution.py`, `sessions.py`; maybe DR client (arm/disarm in the same commit as the state).
-- done when: VM vibebot_day, burst0, big_outputs durable within 10 % of the 0da6db7 numbers; `test_durable_waits.py` and the durable suites green.
+- status: doing
+- cause (found): not G3 (Mac A/B with `DURABLE_TIMER_MIN_SECONDS=1.0`: same latency; 2 arms + 2 disarms per turn, all waits > 1 s). It is persist-before-act (`set_persist`, 545f7498699a): the 0da6db7 baseline still had the 0.2 s snapshot loop, i.e. weaker durability. Mac trace vibebot_day: 27 awaited `worker.commit` per turn (p50 1.5 ms) + 50 `commit_sent`; ~64 ms/turn on Mac, likely ~270 ms on the VM with a real fsync. At equal guarantees today: D 1 260/2 429 vs T 1 180/1 901.
+- goal: cut the persist cost at equal guarantees: await durability only before an external act (model call, tool call, outbox send, timer), send the other saves without waiting (ordered on the same stream, so a crash loses at most what no one observed); fewer saves per step; then group fsync across sessions on the server if still needed.
+- touches: DASH harness `hosts/execution.py`, `session_binding.py`; DR client `_hosted.py` (await vs nowait); maybe DR server group commit.
+- done when: VM vibebot_day durable p50/p95 ≤ Temporal's (1 180/1 901) at equal guarantees, burst0 and big_outputs not worse than L01; `test_durable_waits.py` and the durable suites green.
 - depends on: L01.
 
 ### L02 · workloads modeled on real cases (first batch)
