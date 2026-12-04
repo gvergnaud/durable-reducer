@@ -224,7 +224,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: L09.
 
 ### L10 · wire fuzzing
-- status: doing
+- status: done · DR e4d30df: `fuzz/` (cargo-fuzz, nightly: `cargo +nightly fuzz run <target> -- -max_total_time=3600`) targets wal_recover, patch_apply, hosted_commit; `crates/server/tests/fuzz_api.rs` (stateful, `FUZZ_SECONDS`). 1 h each, no crash: 175 M / 148 M / 153 M runs, 1.93 M API requests (1.27 M refused as expected). No bug found
 - goal: fuzz the HTTP API bodies and the hosted poll/commit protocol (cargo-fuzz on the decoders, a stateful fuzzer on the server): no panic, no state corruption, errors are typed.
 - touches: DR `fuzz/` (new).
 - done when: 1 h of fuzzing per target with no crash; found bugs fixed with a regression test.
