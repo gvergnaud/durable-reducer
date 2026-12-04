@@ -177,11 +177,15 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: L07.
 
 ### L08 · history checker (Elle-style)
+- status: done (split 4 Dec: the server tests are L08b) · DR 98865ed: `crates/engine/tests/checker/mod.rs`, run on every seed of both simulations: a reader follows the hosted entities' events; each event it saw is in the final log at its cursor, in order, no gap, no repeat, never going back (across failovers); a timer's input is never applied before it was due (within the nodes' clock spread). 3 000 seeds × 2 green (54 s). Mutants (engine feature `mutants`), each caught at seed 0 and replayed identically: send dedup skipped ("applied twice"), events reversed ("event log is the applied inputs, in order"), timers 2 s early (one-node backend; the cluster's clocks are up to 1.5 leases apart, so its check allows that). Note: L07b's two-fence mutant now first fails at seed 13 on the WAL backend (the reader shifted the RNG): mutant tests run 20 seeds.
+- touches: DR `crates/engine/tests/checker/mod.rs`, `simulation.rs`, `engine.rs` (mutants).
+
+### L08b · the checker on the server's failover tests
 - status: todo
-- goal: record every client operation (send, update, commit, event read, timer fire) with invoke/complete times and check: exactly-once application of acked sends and updates, per-entity ordering of events, no event seen before it is durable, timers never early, monotonic reads across failover.
-- touches: DR `crates/engine/tests/checker.rs` (new), used by the simulation and by `failover.rs`/`standby.rs`.
-- done when: the checker runs on every simulation seed and on the failover tests; seeded mutants (duplicate apply, reorder events, early timer) are each caught.
-- depends on: L07.
+- goal: `failover.rs` and `standby.rs` record what their clients saw (acked sends, update answers, event reads with cursors) and run the same checks after the kill: acked inputs applied once, reads in log order and durable, monotonic across the failover.
+- touches: DR `crates/server/tests/` (the checker shared through a test support module).
+- done when: both tests pass with the checker; a mutant (reads served from a follower's applied but not yet durable state) is caught.
+- depends on: L08.
 
 ### L09 · property-based tests
 - status: todo
