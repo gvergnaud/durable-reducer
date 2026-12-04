@@ -86,7 +86,9 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Build and own (Gabriel, 4 Dec). Restate is benched as a yardstick (T27-T28) only.
 - Keep the hosted-entity model; v2 = per-session storage + shards (server, Rust), then a Rust worker host (last, gated by T29).
 - Borrowed from Restate (page `durable-arch-review` v5): R1 shards, R2 per-entity state + trimmed log, R3 per-turn journal + suspension, R4 store outputs not inputs, R5 build pinning, R6 pause instead of fail, R7 SQL views + UI/CLI, R8 idempotency by time, R9 durable promises, R10 one Rust core under the SDKs. Not borrowed: Restate's own replicated log + RocksDB (Postgres is enough, ~25 activities/s needed), push to stateless HTTP handlers (long sessions in memory, on-prem behind NAT), a state value rewritten whole per set.
-- Durable = every Runtime commit is durable before the Runtime starts the work it decided (the order Temporal's history gives).
+- Durable = every Runtime commit is durable before the Runtime starts the work it decided (the order Temporal's history gives). Done as Temporal does it: Runtime saves are queued in commit order (`sessions._persist` → `commit_nowait`), and `run_activity` waits for them (`execution.durable()`) before an activity starts. Awaiting each save (27 per vibebot_day turn) cost ~200 ms/turn on the VM.
+- burst's awaited commits (10.7/turn) are Update answers, not snapshots.
+- The VM is noisy on p95 (vibebot_day 1 494–2 834 ms across 3 runs of the same code): never decide on one run.
 - Every timed wait > 0 is a server timer (`DURABLE_TIMER_MIN_SECONDS=0`).
 - A durable Session's clock is its server's: `session_binding._build_determinism_source` gives the Core `LocalDeterminismSource(time_unix_ms=_workflow_time_unix_ms)` (execution.now() = `ctx.now_ms`). It was the worker's wall clock: deadlines didn't hold across workers, and the dev clock exposed it.
 - Mid-turn safe points: every live action is `self.wait` or `self.sleep` (`runtime.py _is_suspendable_wait`). The model's `wait` reruns until an absolute deadline: a rerun wait adopts a kept timer of the same length, else one due within 1 s of its deadline.
