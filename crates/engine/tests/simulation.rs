@@ -42,6 +42,51 @@ fn key(i: usize) -> EntityKey {
     EntityKey::new(TYPE, format!("a{i}"))
 }
 
+// ---------------------------------------------------------------------------
+// Hosted entities, as the Agents SDK's Sessions use them: an owner takes the
+// lease, keeps it across commits by polling the inbox, commits its whole state
+// and an event per input with the lease token, and loses the lease when it
+// crashes, pauses past it or lets it go.
+// ---------------------------------------------------------------------------
+
+const HOSTED: &str = "sess";
+const HOSTED_ENTITIES: usize = 3;
+
+fn hosted_key(i: usize) -> EntityKey {
+    EntityKey::new(HOSTED, format!("h{i}"))
+}
+
+/// A hosted entity's state: every input it applied, in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Sess {
+    applied: Vec<String>,
+}
+
+/// A commit the owner sent and has no answer for yet: retried as is.
+struct HostedCommit {
+    req: CommitRequest,
+    state: Sess,
+}
+
+/// What an owner holds while its lease lives (as far as it knows).
+struct Owned {
+    entity: EntityKey,
+    token: u64,
+    version: u64,
+    /// The last inbox seq `state` applied.
+    through_seq: u64,
+    state: Sess,
+    pending: Option<HostedCommit>,
+    /// Frozen (GC, VM) until then: its lease may expire meanwhile.
+    paused_until: Millis,
+}
+
+struct HostedWorker {
+    name: String,
+    owned: Option<Owned>,
+    down_until: Millis,
+}
+
 fn s(v: &Json, field: &str) -> String {
     v[field].as_str().unwrap_or_default().to_string()
 }
@@ -295,6 +340,10 @@ struct Oracle {
     /// (entity, version) -> token of the commit that produced it.
     commits: BTreeMap<(EntityKey, u64), u64>,
     executed_tags: BTreeMap<String, u32>,
+    /// Hosted entities: acknowledged sends, and every commit an owner saw land
+    /// ((entity, version) -> the token it carried).
+    hosted_acked: BTreeMap<String, EntityKey>,
+    hosted_commits: BTreeMap<(EntityKey, u64), u64>,
 }
 
 #[derive(Default, Debug)]
@@ -315,6 +364,13 @@ struct Stats {
     /// Entities reduced on a lease an eager completion handed over.
     eager_activations: u64,
     worker_crashes: u64,
+    /// Hosted entities: leases granted, commits landed, commits refused for a
+    /// lost lease, leases let go, owners crashed.
+    hosted_grants: u64,
+    hosted_commits: u64,
+    hosted_stale: u64,
+    hosted_releases: u64,
+    hosted_crashes: u64,
     pauses: u64,
     lost: u64,
     truncated_bytes: u64,
@@ -343,6 +399,11 @@ impl Stats {
         self.eager_lost += s.eager_lost;
         self.eager_activations += s.eager_activations;
         self.worker_crashes += s.worker_crashes;
+        self.hosted_grants += s.hosted_grants;
+        self.hosted_commits += s.hosted_commits;
+        self.hosted_stale += s.hosted_stale;
+        self.hosted_releases += s.hosted_releases;
+        self.hosted_crashes += s.hosted_crashes;
         self.pauses += s.pauses;
         self.lost += s.lost;
         self.truncated_bytes += s.truncated_bytes;
@@ -870,6 +931,7 @@ struct Sim<B: Backend> {
     faults: Faults,
     clients: Vec<Client>,
     workers: Vec<Worker>,
+    hosted: Vec<HostedWorker>,
     runners: Vec<Runner>,
     oracle: Oracle,
     stats: Stats,
@@ -982,6 +1044,13 @@ impl<B: Backend> Sim<B> {
                     eager_activation: None,
                 })
                 .collect(),
+            hosted: (0..2)
+                .map(|i| HostedWorker {
+                    name: format!("h{i}"),
+                    owned: None,
+                    down_until: 0,
+                })
+                .collect(),
             runners: (0..2)
                 .map(|i| Runner {
                     name: format!("r{i}"),
@@ -1034,6 +1103,19 @@ impl<B: Backend> Sim<B> {
     fn new_op(&mut self) -> Op {
         self.op_counter += 1;
         let id = format!("op{}", self.op_counter);
+        if self.rng.gen_bool(0.3) {
+            // A message to a Session: its owner applies it and appends an event.
+            let entity = hosted_key(self.rng.gen_range(0..HOSTED_ENTITIES));
+            return Op::Send {
+                entity,
+                action: Action {
+                    ty: "say".into(),
+                    payload: json!({ "id": id }),
+                },
+                id,
+                acked: false,
+            };
+        }
         let ei = self.rng.gen_range(0..ENTITIES);
         let entity = key(ei);
         let roll = self.rng.gen_range(0..100);
@@ -1121,6 +1203,10 @@ impl<B: Backend> Sim<B> {
             } => {
                 let (e, a, k) = (entity.clone(), action.clone(), id.clone());
                 match self.call(move |n, now| n.send(now, &e, a, Some(k))) {
+                    Net::Ok(_) if entity.ty == HOSTED => {
+                        self.oracle.hosted_acked.insert(id.clone(), entity.clone());
+                        done = true;
+                    }
                     Net::Ok(_) => {
                         self.oracle.acked.insert(id.clone(), entity.clone());
                         done = true;
@@ -1444,7 +1530,8 @@ impl<B: Backend> Sim<B> {
     fn step(&mut self) {
         self.stats.steps += 1;
         self.now += self.rng.gen_range(0..25);
-        let actors = 1 + self.clients.len() + self.workers.len() + self.runners.len();
+        let actors =
+            1 + self.clients.len() + self.workers.len() + self.hosted.len() + self.runners.len();
         let mut pick = self.rng.gen_range(0..actors);
         if pick == 0 {
             return self
@@ -1460,6 +1547,10 @@ impl<B: Backend> Sim<B> {
             return self.step_worker(pick);
         }
         pick -= self.workers.len();
+        if pick < self.hosted.len() {
+            return self.step_hosted(pick);
+        }
+        pick -= self.hosted.len();
         self.step_runner(pick);
     }
 
@@ -1467,6 +1558,10 @@ impl<B: Backend> Sim<B> {
         self.backend.idle()
             && self.clients.iter().all(|c| c.op.is_none())
             && self.workers.iter().all(|w| w.pending.is_none())
+            && self
+                .hosted
+                .iter()
+                .all(|h| h.owned.as_ref().is_none_or(|o| o.pending.is_none()))
             && self.runners.iter().all(|r| r.task.is_none())
     }
 
@@ -1480,7 +1575,7 @@ impl<B: Backend> Sim<B> {
         self.backend.calm();
         self.new_ops = false;
         for _ in 0..200_000 {
-            if self.idle() {
+            if self.idle() && self.hosted_drained() {
                 return;
             }
             self.step();
@@ -1524,6 +1619,7 @@ impl<B: Backend> Sim<B> {
             }
             states.insert(k, st);
         }
+        self.check_hosted(node);
         assert!(node.d.effects.is_empty(), "outbox drained");
         assert!(node.d.timers.is_empty(), "timers drained");
 
@@ -1648,6 +1744,215 @@ impl<B: Backend> Sim<B> {
     }
 }
 
+impl<B: Backend> Sim<B> {
+    // --- hosted owners ------------------------------------------------------
+
+    fn step_hosted(&mut self, h: usize) {
+        if self.now < self.hosted[h].down_until {
+            return;
+        }
+        if self.chance(self.faults.worker_crash * 2.0) {
+            // Crashed: what it held in memory is gone; its lease expires.
+            self.stats.hosted_crashes += 1;
+            self.hosted[h].owned = None;
+            self.hosted[h].down_until = self.now + self.rng.gen_range(0..1000);
+            return;
+        }
+        let Some(mut owned) = self.hosted[h].owned.take() else {
+            return self.take_hosted_lease(h);
+        };
+        if self.now < owned.paused_until {
+            self.hosted[h].owned = Some(owned);
+            return;
+        }
+        if owned.pending.is_some() {
+            if self.commit_hosted(&mut owned) {
+                self.hosted[h].owned = Some(owned);
+            }
+            return;
+        }
+        if self.chance(self.faults.pause) {
+            // Frozen, often past its lease: another owner may take over and
+            // this one's next commit must be refused.
+            self.stats.pauses += 1;
+            let ttl = self.cfg.lease_ttl_ms;
+            owned.paused_until = self.now + self.rng.gen_range(ttl / 2..3 * ttl);
+            self.hosted[h].owned = Some(owned);
+            return;
+        }
+        if self.chance(0.03) {
+            // Idle: it lets the lease go (a Session unloaded from memory).
+            let (e, token) = (owned.entity.clone(), owned.token);
+            let _ = self.call(move |n, _| n.release(&e, token));
+            self.stats.hosted_releases += 1;
+            return;
+        }
+        // Renew the lease and take what arrived since the last commit.
+        let poll = InboxPoll {
+            entity: owned.entity.clone(),
+            token: owned.token,
+            after_seq: owned.through_seq,
+        };
+        match self.call(move |n, now| n.poll_inbox(now, &poll)) {
+            Net::Ok(batch) => {
+                self.apply_hosted(&mut owned, &batch.items);
+                self.hosted[h].owned = Some(owned);
+            }
+            Net::Rejected(_) => self.stats.hosted_stale += 1, // the lease is gone
+            Net::Lost => self.hosted[h].owned = Some(owned),
+        }
+    }
+
+    fn take_hosted_lease(&mut self, h: usize) {
+        let name = self.hosted[h].name.clone();
+        let types = vec![HOSTED.to_string()];
+        let Net::Ok(Some(act)) = self.call(move |n, now| n.poll_hosted_activation(now, &name, &types))
+        else {
+            return;
+        };
+        self.stats.hosted_grants += 1;
+        // Restore from the stored snapshot: every commit carries the whole state.
+        let e = act.entity.clone();
+        let Net::Ok(r) = self.call(move |n, _| n.rehydrate(&e)) else {
+            return; // the lease will expire
+        };
+        if r.version != act.version {
+            return;
+        }
+        let state: Sess = r
+            .snapshot
+            .map(|s| serde_json::from_value(s.state).expect("a stored Sess"))
+            .unwrap_or_default();
+        let mut owned = Owned {
+            entity: act.entity.clone(),
+            token: act.token,
+            version: act.version,
+            through_seq: act.items.first().map_or(act.through_seq, |i| i.seq - 1),
+            state,
+            pending: None,
+            paused_until: 0,
+        };
+        self.apply_hosted(&mut owned, &act.items);
+        self.hosted[h].owned = Some(owned);
+    }
+
+    /// Apply the new items to a copy of the state and commit it, with one
+    /// event per item.
+    fn apply_hosted(&mut self, owned: &mut Owned, items: &[Item]) {
+        let new: Vec<&Item> = items.iter().filter(|i| i.seq > owned.through_seq).collect();
+        let Some(last) = new.last() else {
+            return;
+        };
+        let mut next = owned.state.clone();
+        let mut events = Vec::new();
+        for item in &new {
+            let id = s(&item.action.payload, "id");
+            next.applied.push(id.clone());
+            events.push(json!({ "id": id }));
+        }
+        let req = CommitRequest {
+            entity: owned.entity.clone(),
+            token: owned.token,
+            base_version: owned.version,
+            through_seq: last.seq,
+            outcome: Outcome {
+                events,
+                ..Default::default()
+            },
+            outcome_hash: String::new(),
+            state: Some(StateBlob {
+                schema: 1,
+                state: serde_json::to_value(&next).unwrap(),
+            }),
+            state_patch: None,
+            hosted: true,
+            eager: None,
+        };
+        owned.pending = Some(HostedCommit { req, state: next });
+        self.commit_hosted(owned);
+    }
+
+    /// Send (or resend) the pending commit. Whether the owner keeps its lease.
+    fn commit_hosted(&mut self, owned: &mut Owned) -> bool {
+        let req = owned.pending.as_ref().expect("a pending commit").req.clone();
+        let through = req.through_seq;
+        match self.call(move |n, now| n.commit(now, req)) {
+            Net::Ok(reply) => {
+                let commit = owned.pending.take().unwrap();
+                assert_eq!(reply.version, owned.version + 1, "a hosted commit adds one version");
+                let token = self
+                    .oracle
+                    .hosted_commits
+                    .entry((owned.entity.clone(), reply.version))
+                    .or_insert(owned.token);
+                assert_eq!(
+                    *token, owned.token,
+                    "two owners committed {} v{}",
+                    owned.entity, reply.version
+                );
+                self.stats.hosted_commits += 1;
+                owned.version = reply.version;
+                owned.through_seq = through;
+                owned.state = commit.state;
+                true
+            }
+            Net::Rejected(EngineError::StaleLease | EngineError::VersionConflict { .. }) => {
+                // Another owner took over: this one's work is not durable, and is not its to redo.
+                self.stats.hosted_stale += 1;
+                false
+            }
+            Net::Rejected(EngineError::NotFound(_)) => {
+                // A deposed leader granted the lease on an entity whose first
+                // send never became durable: the new leader has no such entity.
+                self.stats.hosted_stale += 1;
+                false
+            }
+            Net::Rejected(e) => panic!("hosted commit rejected: {e}"),
+            Net::Lost => true, // unknown: resent as is, and a landed one answers `duplicate`
+        }
+    }
+
+    /// No hosted input left to apply (calm phase only).
+    fn hosted_drained(&mut self) -> bool {
+        (0..HOSTED_ENTITIES).all(|i| {
+            let k = hosted_key(i);
+            match self.call(move |n, _| n.entity_view(&k)) {
+                Net::Ok(view) => view.is_none_or(|v| v.inbox.is_empty()),
+                _ => false,
+            }
+        })
+    }
+
+    /// Hosted guarantees, on a fresh recovery: each acknowledged input applied
+    /// exactly once, by the entity it was sent to; the event log is exactly
+    /// the applied inputs, in order; the stored state is the last commit's.
+    fn check_hosted(&self, node: &Engine) {
+        let mut applied: BTreeMap<String, EntityKey> = BTreeMap::new();
+        for i in 0..HOSTED_ENTITIES {
+            let k = hosted_key(i);
+            let r = node.rehydrate(&k);
+            let state: Sess = match &r.snapshot {
+                Some(s) => {
+                    assert_eq!(s.version, r.version, "{k}: every hosted commit stores its state");
+                    serde_json::from_value(s.state.clone()).unwrap()
+                }
+                None => Sess::default(),
+            };
+            for id in &state.applied {
+                assert!(applied.insert(id.clone(), k.clone()).is_none(), "{id} applied twice");
+            }
+            let events: Vec<String> = match node.read_events(&k, 0, false, 1_000_000) {
+                Ok(page) => page.events.iter().map(|e| s(&e.data, "id")).collect(),
+                Err(_) => Vec::new(),
+            };
+            assert_eq!(events, state.applied, "{k}: the event log is the applied inputs, in order");
+        }
+        for (id, k) in &self.oracle.hosted_acked {
+            assert_eq!(applied.get(id), Some(k), "acknowledged {id} lost");
+        }
+    }
+}
+
 fn run_sim<B: Backend>(mut sim: Sim<B>, steps: u64) -> Stats {
     sim.run(steps);
     sim.check();
@@ -1732,6 +2037,70 @@ fn a_store_without_its_fence_fails_within_10_seeds() {
         Some(why.as_str()),
         "the failing seed replays identically"
     );
+}
+
+/// Run 10 seeds of each backend with a mutant on (in this thread): the first
+/// failing seed of each, and that seed's failure when replayed.
+fn mutant_failures(
+    mutants: &[&'static std::thread::LocalKey<std::cell::Cell<bool>>],
+) -> Vec<(&'static str, Option<(u64, String)>, Option<String>)> {
+    let steps = env("SIM_STEPS").unwrap_or(4_000);
+    for mutant in mutants {
+        mutant.with(|on| on.set(true));
+    }
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let failure = |run: fn(u64, u64) -> Stats, seed: u64| {
+        let failure = std::panic::catch_unwind(|| run(seed, steps)).err()?;
+        failure
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| failure.downcast_ref::<&str>().map(|s| s.to_string()))
+    };
+    let mut caught = Vec::new();
+    for (name, run) in [
+        ("file WAL", run_seed as fn(u64, u64) -> Stats),
+        ("cluster", run_cluster_seed),
+    ] {
+        let found = (0..10).find_map(|seed| Some((seed, failure(run, seed)?)));
+        let replayed = found.as_ref().and_then(|(seed, _)| failure(run, *seed));
+        caught.push((name, found, replayed));
+    }
+    std::panic::set_hook(hook);
+    for mutant in mutants {
+        mutant.with(|on| on.set(false));
+    }
+    caught
+}
+
+/// The simulation catches an engine that fences a stale hosted owner by
+/// neither its lease token nor its base version: a paused owner's commit
+/// lands over the new owner's.
+#[test]
+fn a_hosted_commit_without_its_fences_fails_within_10_seeds() {
+    use durable_engine::engine::mutants::{SKIP_HOSTED_VERSION, SKIP_LEASE_TOKEN};
+    for (name, found, replayed) in mutant_failures(&[&SKIP_LEASE_TOKEN, &SKIP_HOSTED_VERSION]) {
+        eprintln!("{name}: the mutant without fences fails: {found:?}");
+        let (_, why) = found.unwrap_or_else(|| panic!("{name}: 10 seeds missed it"));
+        assert_eq!(
+            replayed.as_deref(),
+            Some(why.as_str()),
+            "{name}: the failing seed replays identically"
+        );
+    }
+}
+
+/// Either fence alone keeps a stale hosted owner out: the token check refuses
+/// a commit from a lost lease, and the version check one based on a version
+/// someone else has moved past. Each mutant alone breaks nothing.
+#[test]
+fn either_hosted_fence_alone_keeps_a_stale_owner_out() {
+    use durable_engine::engine::mutants::{SKIP_HOSTED_VERSION, SKIP_LEASE_TOKEN};
+    for mutant in [&SKIP_LEASE_TOKEN, &SKIP_HOSTED_VERSION] {
+        for (name, found, _) in mutant_failures(&[mutant]) {
+            assert_eq!(found, None, "{name}: one fence keeps the guarantees");
+        }
+    }
 }
 
 #[test]

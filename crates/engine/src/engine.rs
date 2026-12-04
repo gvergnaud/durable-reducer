@@ -15,6 +15,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// Mutation testing only (feature `mutants`): guarantees broken on purpose,
+/// per thread, so one simulation run can prove its oracle catches them.
+#[cfg(feature = "mutants")]
+pub mod mutants {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// A commit is not checked against the lease's token.
+        pub static SKIP_LEASE_TOKEN: Cell<bool> = const { Cell::new(false) };
+        /// A hosted commit is not checked against the entity's version.
+        pub static SKIP_HOSTED_VERSION: Cell<bool> = const { Cell::new(false) };
+    }
+}
+
+fn skip_lease_token() -> bool {
+    #[cfg(feature = "mutants")]
+    return mutants::SKIP_LEASE_TOKEN.with(|on| on.get());
+    #[cfg(not(feature = "mutants"))]
+    false
+}
+
+fn skip_hosted_version() -> bool {
+    #[cfg(feature = "mutants")]
+    return mutants::SKIP_HOSTED_VERSION.with(|on| on.get());
+    #[cfg(not(feature = "mutants"))]
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub lease_ttl_ms: Millis,
@@ -456,7 +484,7 @@ impl Engine {
             .leases
             .get(&req.entity)
             .ok_or(EngineError::StaleLease)?;
-        if lease.token != req.token {
+        if lease.token != req.token && !skip_lease_token() {
             return Err(EngineError::StaleLease);
         }
         if req.hosted != lease.hosted {
@@ -579,7 +607,7 @@ impl Engine {
         lease: &Lease,
         req: CommitRequest,
     ) -> Result<Plan<CommitReply>, EngineError> {
-        if req.base_version != e.version {
+        if req.base_version != e.version && !skip_hosted_version() {
             return Err(EngineError::VersionConflict {
                 current: e.version,
                 base: req.base_version,

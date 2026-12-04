@@ -265,6 +265,7 @@ name = "durable-engine"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "durable-engine",
  "rand 0.8.8",
  "rand_chacha",
  "serde",
