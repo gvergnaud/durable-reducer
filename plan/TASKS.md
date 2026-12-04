@@ -80,12 +80,28 @@ Comes before the rest of the optimization work: every later task measures with i
 - done when: each runs on Temporal and durable with the same final transcript.
 - depends on: L01.
 
-### L03 · workloads: schedulers, triggers, waits for days
-- status: todo
-- goal: routines (a timer every N minutes, cron), 10 000 sleeping sessions, approvals that wait days (simulated clock), trigger bursts (Slack/GitHub/Linear webhooks fanned out to many sessions), build upgrade and rollback mid-traffic.
-- touches: DASH `tests/workloads/`; durable dev clock; Temporal time skipping.
-- done when: each runs on both backends; sleeping sessions hold no worker memory on durable (RSS per sleeping session recorded).
+L03 was too big for one task (split 4 Dec): sleepers first, then routines and triggers, then builds (needs T23). Waits of days on a simulated clock are already proven by T04's test; the bench runs real time on both backends (`temporal server start-dev` cannot skip time), so its sleepers sleep minutes.
+
+### L03a · workload: many sleeping sessions
+- status: doing
+- goal: `sleepers`: N sessions (1 000 Mac, 10 000 VM) each run a turn whose model calls `wait` for `sleep_s` (an approval waiting on a person), then reply. Record worker RSS while all sleep (per sleeping session), timer lateness at the wake (fired − deadline), and the turn's end.
+- touches: DASH `tests/workloads/sleepers.py`, bench (`sleep_s` field, RSS sampled mid-sleep, lateness).
+- done when: runs on both backends with the same transcript; RSS per sleeping session recorded for both; durable holds no session in worker memory while they sleep.
 - depends on: L02.
+
+### L03b · workloads: routines and trigger bursts
+- status: todo
+- goal: `routines` (sessions woken by a timer every N minutes, a cron), `triggers` (a webhook burst fanned out to many sessions: Slack/GitHub/Linear shapes).
+- touches: DASH `tests/workloads/`, bench.
+- done when: each runs on both backends with the same transcript.
+- depends on: L03a.
+
+### L03c · workload: build upgrade and rollback mid-traffic
+- status: todo
+- goal: sessions keep running while the worker build changes and rolls back (pinned sessions stay on their build).
+- touches: DASH `tests/workloads/`, bench (two worker builds).
+- done when: runs on both backends (Temporal worker versioning vs durable pinning); no session fails.
+- depends on: T23.
 
 ### L04 · the matrix command and stored results
 - status: todo
