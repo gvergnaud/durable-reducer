@@ -195,3 +195,84 @@ def test_kill_9_of_the_owning_process(server: DevServer, client: Client, tmp_pat
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+
+async def history(ctx: HostedContext) -> None:
+    """Appends each message to a growing history; answers `get` with it."""
+    state: Dict[str, Any] = ctx.state or {"history": [], "last": None, "owner": 0}
+    state = {**state, "owner": state["owner"] + 1}
+    await ctx.commit(state=state)
+    async for item in ctx.items():
+        if item.type == "say":
+            state = {**state, "history": [*state["history"], item.payload], "last": item.payload["text"]}
+            await ctx.commit(state=state, consume=item.seq, active=True)
+        elif item.type == "get":
+            assert item.update_id is not None
+            await ctx.commit(consume=item.seq, update_results={item.update_id: state})
+
+
+def test_a_growing_state_commits_its_change_and_a_new_owner_reads_it_whole(
+    server: DevServer, client: Client
+) -> None:
+    """Each commit of a hosted owner after the first sends only the change to its last state, which the
+    server applies: a new owner, after a hand-off, reads the whole state, as the old one left it."""
+
+    async def main() -> None:
+        host = Host(server.url, types=["history"], run_entity=history, renew_wait_ms=300, poll_wait_ms=200)
+        task = asyncio.create_task(host.run())
+        entity = client.entity("history", "h1")
+        for n in range(5):
+            await asyncio.to_thread(entity.send, "say", {"text": "x" * 1000 + str(n)})
+        before = await asyncio.to_thread(entity.update, "get", None)
+        await host.hand_off("history/h1")
+        await asyncio.to_thread(entity.send, "say", {"text": "after"})
+        after = await asyncio.to_thread(entity.update, "get", None)
+        assert [m["text"][-1] for m in before["history"]] == ["0", "1", "2", "3", "4"]
+        assert after["history"] == [*before["history"], {"text": "after"}]
+        assert (after["owner"], after["last"]) == (2, "after")
+        await host.stop()
+        task.cancel()
+
+    run(main())
+
+
+async def burst(ctx: HostedContext) -> None:
+    """On `burst`, commits five events at once, each its own call, then answers how many commits the server got
+    for them; on `end`, ends."""
+    async for item in ctx.items():
+        if item.type == "burst":
+            sent = ctx.commits_sent
+            versions = await asyncio.gather(*(ctx.commit(events=[{"n": n}]) for n in range(5)))
+            await ctx.commit(
+                consume=item.seq,
+                update_results={item.update_id: {"versions": versions, "commits": ctx.commits_sent - sent}},
+            )
+        elif item.type == "end":
+            await ctx.commit(consume=item.seq, events=[{"end": True}], end="completed")
+            return
+
+
+def test_commits_made_while_one_is_in_flight_land_together_in_call_order(server: DevServer, client: Client) -> None:
+    """Five commits made at once leave as one commit: each call returns once it is durable, with the same
+    version, and the event log keeps their events in call order. An ending commit leaves alone."""
+
+    async def main() -> None:
+        host = Host(server.url, types=["burst"], run_entity=burst, renew_wait_ms=300, poll_wait_ms=200)
+        task = asyncio.create_task(host.run())
+        entity = client.entity("burst", "b1")
+        answer = await asyncio.to_thread(entity.update, "burst", None)
+        page = await asyncio.to_thread(entity.read_events, 0, wait_ms=1000)
+        assert answer["commits"] == 1
+        assert len(set(answer["versions"])) == 1
+        assert [e["data"] for e in page["events"]] == [{"n": n} for n in range(5)]
+        await asyncio.to_thread(entity.send, "end", None)
+        for _ in range(100):
+            if ((await asyncio.to_thread(entity.status)) or {}).get("ended") is not None:
+                break
+            await asyncio.sleep(0.05)
+        page = await asyncio.to_thread(entity.read_events, 0, wait_ms=1000)
+        assert [e["data"] for e in page["events"]][-1] == {"end": True}
+        await host.stop()
+        task.cancel()
+
+    run(main())

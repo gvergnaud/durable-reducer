@@ -293,7 +293,12 @@ fn new_shared(
 
 /// One node: recover from `data_dir`, lead, bind, and serve in the background.
 pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
-    let disk = FsDisk::open(&cfg.data_dir).map_err(|e| format!("data dir: {e}"))?;
+    let mut disk = FsDisk::open(&cfg.data_dir).map_err(|e| format!("data dir: {e}"))?;
+    if std::env::var("DURABLE_FSYNC").as_deref() == Ok("plain") {
+        // Benchmarks against stores that sync with a plain fsync (see `with_plain_sync`).
+        disk = disk.with_plain_sync();
+        tracing::warn!("DURABLE_FSYNC=plain: on macOS a power loss can lose the last commits");
+    }
     let mut store: Box<dyn Store> = Box::new(Wal::new(disk, cfg.wal));
     let engine = cfg.engine;
     let (core, store, recovered_records, truncated_bytes) =

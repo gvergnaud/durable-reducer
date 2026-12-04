@@ -47,6 +47,7 @@ from typing import (
 )
 
 from ._native import DurableError, NativeClient
+from ._patch import state_patch
 
 __all__ = ["EndStatus", "Host", "HostedContext", "InboxItem", "LeaseLost"]
 
@@ -105,7 +106,10 @@ class HostedContext:
             self._queue.put_nowait(_item(raw))
         self.lost = asyncio.Event()
         self.ended = False
-        self._lock = asyncio.Lock()
+        self._pending: List[tuple[Dict[str, Any], "asyncio.Future[int]"]] = []
+        self._flusher: Optional["asyncio.Task[None]"] = None
+        self.commits_sent = 0
+        """Commits sent to the server: fewer than ``commit`` calls when they group."""
 
     @property
     def key(self) -> str:
@@ -155,52 +159,189 @@ class HostedContext:
         cancel_timers: Sequence[str] = (),
     ) -> int:
         """Commit one transition; durable when it returns. ``consume``: the
-        last inbox seq this commit consumes (default: none more). Commits of
-        one entity are serialized. Returns the new version."""
-        async with self._lock:
-            if self.lost.is_set():
-                raise LeaseLost(self.key)
-            through = self.consumed if consume is None else max(consume, self.consumed)
-            results: List[Dict[str, Any]] = [
-                {"update_id": uid, "status": "ok", "result": r} for uid, r in (update_results or {}).items()
+        last inbox seq this commit consumes (default: none more). Returns the
+        new version.
+
+        Commits of one entity are serialized, and they group: the ones made
+        while another is in flight leave together, as one commit, once it
+        lands (their events in call order, the last state). Each call still
+        returns only once its own change is durable. A commit with an end, an
+        ``active`` flag or timers leaves alone.
+        """
+        # Shielded: a caller cancelled while its commit is in flight leaves it to land for the others.
+        return await asyncio.shield(
+            self.commit_nowait(
+                state=state,
+                schema=schema,
+                consume=consume,
+                events=events,
+                update_results=update_results,
+                update_errors=update_errors,
+                active=active,
+                end=end,
+                output=output,
+                sends=sends,
+                timers=timers,
+                cancel_timers=cancel_timers,
+            )
+        )
+
+    def commit_nowait(
+        self,
+        *,
+        state: Any = _UNCHANGED,
+        schema: int = 1,
+        consume: Optional[int] = None,
+        events: Sequence[Any] = (),
+        update_results: Mapping[str, Any] | None = None,
+        update_errors: Mapping[str, str] | None = None,
+        active: Optional[bool] = None,
+        end: Optional[EndStatus] = None,
+        output: Any = None,
+        sends: Sequence[Mapping[str, Any]] = (),
+        timers: Sequence[Mapping[str, Any]] = (),
+        cancel_timers: Sequence[str] = (),
+    ) -> "asyncio.Future[int]":
+        """Queue a commit now, in call order, without waiting for it: the
+        future resolves with its version once it is durable (or fails as
+        ``commit`` would). A later ``commit`` lands after it, so readers never
+        see that one without this one; a crash before it lands loses it with
+        everything queued after it."""
+        if self.lost.is_set():
+            raise LeaseLost(self.key)
+        change: Dict[str, Any] = {
+            "state": state,
+            "schema": schema,
+            "consume": consume,
+            "events": list(events),
+            "update_results": dict(update_results or {}),
+            "update_errors": dict(update_errors or {}),
+            "active": active,
+            "end": end,
+            "output": output,
+            "sends": list(sends),
+            "timers": list(timers),
+            "cancel_timers": list(cancel_timers),
+        }
+        landed: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
+        self._pending.append((change, landed))
+        if self._flusher is None:
+            self._flusher = asyncio.create_task(self._flush(), name=f"commit {self.key}")
+        return landed
+
+    async def _flush(self) -> None:
+        """Send the pending commits, grouped, one group at a time, until none is left."""
+        try:
+            while self._pending:
+                group = self._take_group()
+                try:
+                    version = await self._send([change for change, _ in group])
+                except BaseException as e:
+                    failure = e if isinstance(e, Exception) else LeaseLost(f"{self.key}: commit cancelled")
+                    for _, landed in group:
+                        if not landed.done():
+                            landed.set_exception(failure)
+                            landed.exception()  # retrieved: a caller gone by now leaves no warning
+                    # What was queued after it fails with it: no later commit lands over the hole.
+                    self._fail_pending(failure)
+                    if not isinstance(e, Exception):
+                        raise
+                    continue
+                for _, landed in group:
+                    if not landed.done():
+                        landed.set_result(version)
+        finally:
+            self._flusher = None
+
+    def _fail_pending(self, failure: BaseException) -> None:
+        for _, landed in self._pending:
+            if not landed.done():
+                landed.set_exception(failure)
+                landed.exception()
+        self._pending.clear()
+
+    def _take_group(self) -> List[tuple[Dict[str, Any], "asyncio.Future[int]"]]:
+        def alone(change: Mapping[str, Any]) -> bool:
+            return (
+                change["end"] is not None
+                or change["active"] is not None
+                or bool(change["timers"])
+                or bool(change["cancel_timers"])
+            )
+
+        count = 1
+        if not alone(self._pending[0][0]):
+            while count < len(self._pending) and not alone(self._pending[count][0]):
+                count += 1
+        group, self._pending = self._pending[:count], self._pending[count:]
+        return group
+
+    async def _send(self, changes: Sequence[Mapping[str, Any]]) -> int:
+        if self.lost.is_set():
+            raise LeaseLost(self.key)
+        through = self.consumed
+        results: List[Dict[str, Any]] = []
+        events: List[Any] = []
+        sends: List[Any] = []
+        state: Any = _UNCHANGED
+        schema = 1
+        for change in changes:
+            if change["consume"] is not None:
+                through = max(through, change["consume"])
+            results += [
+                {"update_id": uid, "status": "ok", "result": r} for uid, r in change["update_results"].items()
             ]
-            results += [{"update_id": uid, "status": "err", "error": e} for uid, e in (update_errors or {}).items()]
-            outcome: Dict[str, Any] = {
-                "update_results": results,
-                "events": list(events),
-                "sends": list(sends),
-                "timers": list(timers),
-                "cancel_timers": list(cancel_timers),
-            }
-            if active is not None:
-                outcome["active"] = active
-            if end is not None:
-                outcome["end"] = {"status": end, "output": output}
-            request: Dict[str, Any] = {
-                "entity": {"type": self.type, "id": self.id},
-                "token": self.token,
-                "base_version": self.version,
-                "through_seq": through,
-                "outcome": outcome,
-                "outcome_hash": "",
-                "hosted": True,
-            }
-            if state is not _UNCHANGED:
+            results += [{"update_id": uid, "status": "err", "error": e} for uid, e in change["update_errors"].items()]
+            events += change["events"]
+            sends += change["sends"]
+            if change["state"] is not _UNCHANGED:
+                state, schema = change["state"], change["schema"]
+        # A group of one carries its own flags; a group of many has none (they leave alone).
+        last = changes[-1]
+        outcome: Dict[str, Any] = {
+            "update_results": results,
+            "events": events,
+            "sends": sends,
+            "timers": list(last["timers"]),
+            "cancel_timers": list(last["cancel_timers"]),
+        }
+        if last["active"] is not None:
+            outcome["active"] = last["active"]
+        if last["end"] is not None:
+            outcome["end"] = {"status": last["end"], "output": last["output"]}
+        request: Dict[str, Any] = {
+            "entity": {"type": self.type, "id": self.id},
+            "token": self.token,
+            "base_version": self.version,
+            "through_seq": through,
+            "outcome": outcome,
+            "outcome_hash": "",
+            "hosted": True,
+        }
+        if state is not _UNCHANGED:
+            if isinstance(self.state, dict) and isinstance(state, dict):
+                # The change only: what the server stores grows with it, not with the state.
+                ops = state_patch(self.state, state)
+                if ops or schema != self.schema:
+                    request["state_patch"] = {"schema": schema, "ops": ops}
+            else:
                 request["state"] = {"schema": schema, "state": state}
-            try:
-                reply = json.loads(await self._host._call(self._host._client.commit, json.dumps(request)))
-            except DurableError as e:
-                if _code(e) in ("stale_lease", "ended", "version_conflict"):
-                    self.lost.set()
-                    raise LeaseLost(f"{self.key}: {e}") from e
-                raise
-            self.version = reply["version"]
-            self.consumed = through
-            if state is not _UNCHANGED:
-                self.state = state
-            if end is not None:
-                self.ended = True
-            return self.version
+        try:
+            reply = json.loads(await self._host._call(self._host._client.commit, json.dumps(request)))
+        except DurableError as e:
+            if _code(e) in ("stale_lease", "ended", "version_conflict"):
+                self.lost.set()
+                raise LeaseLost(f"{self.key}: {e}") from e
+            raise
+        self.commits_sent += 1
+        self.version = reply["version"]
+        self.consumed = through
+        if state is not _UNCHANGED:
+            self.state = state
+            self.schema = schema
+        if last["end"] is not None:
+            self.ended = True
+        return self.version
 
     async def publish_ephemeral(self, data: Any) -> None:
         """An event readers tailing the entity see in order, never stored."""
