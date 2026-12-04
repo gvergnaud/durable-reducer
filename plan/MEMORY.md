@@ -1,0 +1,118 @@
+# durable-reducer v2 + Agents SDK on durable: memory
+
+Facts, numbers, decisions, traps and commands. Read it before work and after a compaction. Add facts here, not history (history goes in the task's result line in TASKS.md).
+
+## The goal
+
+Run Agent SDK Sessions on durable-reducer instead of Temporal, with the same behavior and guarantees, and better performance and cost. Gabriel prefers to build and own the framework so he can tune it as far as he wants: Restate is a yardstick, not an option to buy (page `durable-arch-review` v5, his pick, 4 Dec).
+
+The model, in one line: a Session is a hosted entity, owned by one worker under a lease; its code runs live (no replay); after each step it commits state patch + events + Update answers + timers in one durable write, fenced by the lease token. The server keeps the last state and a short log, not a history.
+
+## Places
+
+| what | where | branch |
+|---|---|---|
+| durable-reducer (work here) | `~/projects/durable-reducer-hosted` | `hosted-entities` (push: `git push origin hosted-entities`) |
+| durable-reducer main checkout (plan files) | `~/projects/durable-reducer` | `main` (f00248d, 12 commits behind `hosted-entities`) |
+| dashboard PoC (#93480, draft) | `~/.bise/worktrees/dashboard-e95755e1/durable-sdk-poc/dashboard` | `gabriel/durable-reducer-agent-sdk-poc` |
+| Restate yardstick (T27-T28) | `~/.bise/worktrees/dashboard-e95755e1/restate-bench` | `restate-backend` (local, from adb8729a5eb7) |
+| empty v2 worktrees, all at 5a37c4a, nothing written | `~/projects/durable-reducer-{v2,turns,pinning}`, `~/.bise/worktrees/dashboard-e95755e1/turn-journal/dashboard` | `v2-storage`, `v2-turn-journal`, `v2-build-pinning`, `turn-journal` |
+| handoffs of the 4 stopped agents | `plan/handoff/{durable-v2,durable-turns,durable-pinning,restate-bench}.md` | |
+| shared dashboard checkout | `~/mistral/dashboard` | OFF LIMITS: no edit, no commit |
+
+Gabriel lets you push both repos freely (m_30277). The empty v2 worktrees can be removed (`git worktree remove`) once their handoffs are folded in: one agent works on one branch per repo.
+
+Key files:
+- DR: `crates/engine/src/{model.rs,engine.rs,store.rs,node.rs,simstore.rs}`, `crates/postgres`, `crates/server/src/lib.rs` (`router()`, `role_loop`, `take_over`), `crates/server/tests/{failover,standby,crash,auth}.rs`, `crates/engine/tests/{simulation,hosted,wal}.rs`, `packages/python/python/durable_reducer/{_hosted.py,_patch.py,_client.py}`, `docs/design.md`, `scripts/{test-all.sh,pg-standby.sh}`.
+- DASH: `agents/agents_sdk/.../sdk/app/durable/sessions.py` (the runner), `agents/harness/.../runtime/hosts/execution.py` (`session_execution`, Temporal + asyncio), `agents/agents_controller/.../infrastructure/workflows/durable.py` (controller clients), `agents/agents_controller/vibe_agents/{config,assembly}.py` (the switch), harness `runtime/session/{state.py,transaction.py}`, `runtime/runtime.py`, `session_binding.py`; tests `tests/test_real_sdk_session_*.py`, `tests/support/durable_session_backend.py`, `tests/bench_runtime_perf.py`, `tests/test_listen_mailbox_durable.py`.
+- The harness core is Rust (`agents/harness/harness/core`, PyO3 `apply`, `checkpoint`, `restore`, JSON strings in and out). It owns the agent state and decisions and is side-effect free; Python runs model calls and tools. Its step protocol (`core/src/core/step_protocol/{action,observation,determinism}.rs`) is what the turn journal (T25) replays.
+
+## Commands
+
+Environment: Python always with `env -u UV_EXTRA_INDEX_URL` (the extra index answers 401). Kill processes by pid only. Long commands in the background with `timeout`.
+
+durable-reducer:
+- everything: `scripts/test-all.sh` (starts Postgres 16 in docker `durable-pg` on 55432; `SIM_SEEDS` default 150).
+- Rust: `cargo test --workspace --exclude durable-node --exclude durable-python --release` with `DURABLE_PG_URL=postgres://durable:durable@127.0.0.1:55432/durable DURABLE_PG_DOCKER=durable-pg`.
+- standby failover: `scripts/pg-standby.sh` (ports 56432 primary / 56433 standby), then `cargo test -p durable-server --release --test standby`.
+- server binary: `cargo build --release -p durable-server` → `target/release/durable-server`.
+- Python SDK tests: `cd packages/python && VIRTUAL_ENV=$PWD/.venv uv tool run maturin develop --uv -r -q && env -u UV_EXTRA_INDEX_URL uv run --no-sync pytest -q tests/` (38 pass at 0da6db7).
+- wheel for the dashboard venvs: `cd packages/python && env -u UV_EXTRA_INDEX_URL uv tool run maturin build --release -i <venv>/bin/python -o $TMPDIR/wheels`, then `VIRTUAL_ENV=<venv> uv pip install --no-deps --reinstall <whl>` into both `agents/agents_controller/.venv` and `agents/agents_sdk/.venv`.
+
+dashboard PoC:
+- correctness suites, from `agents/agents_controller`: `DURABLE_SERVER_BIN=$HOME/projects/durable-reducer-hosted/target/release/durable-server VIBE_SESSION_BACKEND=durable .venv/bin/python -m pytest tests/test_real_sdk_session_<suite>.py -q -p no:cacheprovider`. Suites: `durable_faults`, `durable_timers`, `recovery`, `interrupts`, `messaging`, `callbacks`, `results`, `encryption`. Plus `test_listen_mailbox_durable.py` (94 pass) and harness `tests/test_durable_waits.py`.
+- Temporal runs of the same suites also need `TEMPORAL_TEST_CLI_PATH=<tmp>/temporal-bin/temporal TEMPORAL_TEST_SERVER_PATH=<tmp>/temporal-bin/temporal-test-server` (binaries in durable-proto's `$TMPDIR/temporal-bin`).
+- commit with `SKIP=custom-flake8 git commit`. Never commit the local hacks: `pyproject.toml` / `uv.lock` under `agents/agents_controller`, `agents/vibe_code`, `search/agents/knowledge`, `vibefs/sdk/python/*`.
+- bench: `BENCH_SCENARIO=<s> ... pytest tests/bench_runtime_perf.py` once per backend (`VIBE_SESSION_BACKEND=durable|temporal`); durable-proto's wrapper `$TMPDIR/run-scen.sh <scenario> [backends]` → `$TMPDIR/perf/`. Knobs: `BENCH_SCENARIO` (`vibebot_day`, `big_outputs`, `tool_storm`, `many_sessions`, `burst`), `BENCH_MODEL_MS`, `BENCH_TURNS`, `BENCH_TRACE`, `BENCH_COUNT_COMMITS`, `BENCH_PROFILE`, `BENCH_DATA_COPY`, `BENCH_TEMPORAL_ARGS`, `DURABLE_FSYNC=plain`.
+
+Blokhus VM (measurements): `sbx_ca7d942393404d6d92457c531125f42e`, Linux arm64 (Neoverse V2), 8 vCPU, 16 GB, docker. TTL until 2026-12-07 09:46 UTC: extend or recreate before it expires. Drive it with `tools.blokhus_a15b.sandbox_exec` (`wait_seconds` ≤ 60) and `sandbox_write_file` (base64). `/work/rebuild.sh` rebuilds after uploading changed files; `/work/probe.sh <label>` runs s1 / burst500 / burst0 on durable → `/work/results/bytes-<scen>-durable-<label>.json`; baselines `bytes-*-{temporal,durable}.json`. It runs durable-reducer 0da6db7 + the ABC sessions.py as of 4 Dec 16:18.
+
+### Equal work, equal durability
+
+Every comparison with Temporal uses:
+- `BENCH_TEMPORAL_ARGS="--sqlite-pragma synchronous=FULL"`: Temporal's dev SQLite defaults to `synchronous=NORMAL` (no wait for the disk).
+- on macOS, `DURABLE_FSYNC=plain` for durable, or the comparison is full fsync (`F_FULLFSYNC`, ~4.5 ms) against SQLite's plain one. On Linux both are the same sync.
+- `BENCH_MODEL_MS=500`: with the default 0 ms stub, a durable turn ends before the next burst message lands, so nothing steers (an artifact, not a durable bug).
+- the same scenario, the same number of turns and messages, checked in the result (e.g. 108/120 messages steered on both).
+- one run per scenario is noise under ~10 %: run 3 when a number decides something.
+
+## Numbers (4 Dec)
+
+Prod (Temporal, `prod-swedencentral-1`, namespace `vibe-agents`, 7 days): 6.7 k sessions/day, 55 k turns/day, 2.1 M workflow tasks/day, 2.0 M activities/day, 1.7 k continue-as-new/day. Vibe Code = 64 % of the shared cluster's tasks. Worker 13.1 cores / 197 GB; Temporal server share 8.0 cores / 157 GB; Postgres share 7.3 cores / 99 GB; stored 3.27 TB. Update p50/p95 299 ms / 5 s; workflow task p95 697 ms; histories of 6-24 MB took 8-57 s per task (alert hfgh8). TTFT p50 1.6 s (the model sets latency). Estimated cost $3.5 k/month on Temporal vs $1.4 k on durable (−60 %), 75 % of it from storage and server.
+
+Bench, VM, equal durability:
+
+| scenario | Temporal | durable |
+|---|---|---|
+| vibebot_day turn p50/p95 | 1 197 / 1 866 ms | 988 / 1 472 ms |
+| vibebot_day CPU/turn worker + server | 1 483 + 213 ms | 1 046 + 52 ms |
+| big_outputs bytes/turn | 2.07 MB | 2.08 MB (3.57 before splice) |
+| tool_storm bytes/turn | 3.3 MB | 0.4 MB |
+| S1 (short session) bytes/turn | 32.7 KB | 48.6 KB |
+| burst (500 ms model) bytes/turn | 181 KB | 244 KB |
+| burst send p50/p95 | 192 / 391 ms | 248 / 316 ms |
+| many_sessions throughput (24 sessions, 1 process) | 1.86-1.92 turns/s | 1.55-1.68 turns/s |
+| server RSS | 229-272 MB | 55-214 MB |
+| longest session (S3, Mac, no offloading) | dies at turn 191 (2 MB payload) | 300/300 |
+
+S1 bytes per turn on durable, what is left: 20 KB model request held in the pending action (T06), 10.5 KB task STARTED/COMPLETED events (T07), 4 KB event outbox, ~4 KB record envelopes, 2.2 KB checkpoint splice. ~7 state commits per turn: the harness's own commits, made durable before it acts (the snapshot loop was not the cause).
+
+Worker CPU (cProfile of the main thread, many_sessions, Mac, plain fsync, before the snapshot loop was removed, controller left out): durable-specific 26 % (`_persist` / `_changed_state` 13.8 s of 62: snapshot copy + `model_dump` + patch diff), asyncio loop 18 %, the agent itself 56 %. Native client calls run outside the GIL and are not in that profile. In the bench, the controller (SQLAlchemy, asyncpg, FastAPI, HMAC) shares the process: ~32 s of 94.
+
+durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker Desktop: an upper bound). Failover: kill -9 of the leader → writes in 1.6 s; SIGTERM 34-391 ms; Postgres restart 0.7 s; standby promoted 676 ms. Simulations: 3 000 seeds per backend, 0 violations; two mutants (no LSN fence, no output gate) fail at seed 0.
+
+## Decisions
+
+- Build and own (Gabriel, 4 Dec). Restate is benched as a yardstick (T27-T28) only.
+- Keep the hosted-entity model; v2 = per-session storage + shards (server, Rust), then a Rust worker host (last, gated by T29).
+- Borrowed from Restate (page `durable-arch-review` v5): R1 shards, R2 per-entity state + trimmed log, R3 per-turn journal + suspension, R4 store outputs not inputs, R5 build pinning, R6 pause instead of fail, R7 SQL views + UI/CLI, R8 idempotency by time, R9 durable promises, R10 one Rust core under the SDKs. Not borrowed: Restate's own replicated log + RocksDB (Postgres is enough, ~25 activities/s needed), push to stateless HTTP handlers (long sessions in memory, on-prem behind NAT), a state value rewritten whole per set.
+- Durable = every Runtime commit is durable before the Runtime starts the work it decided (the order Temporal's history gives).
+- Every timed wait > 0 is a server timer (`DURABLE_TIMER_MIN_SECONDS=0`).
+- Armed timers live in the session state `timers` (key -> [deadline_ms, duration_ms]) until their wait ends (`DurableTimers.arm/disarm/forget`, sessions.py `_committed_state()` = state + last sealed snapshot). A rerun wait takes back the oldest kept timer of the same length (`restored_timers`), so a restore never restarts a sleep. Seal the snapshot before reading `self._state` (a timer armed during the seal would be dropped).
+- Lease TTL 10 s, owner renews every 3 s.
+- Update results live in each entity (10 000 each), then by time (T14).
+- Snapshot of the session = the continue-as-new input; no continue-as-new.
+- Split agreed before the method change: the request rebuild (T06) is separate from the turn journal (T25); the journal stores outputs only. A suspend commit sends `pin=true` explicitly (T26), never inferred from an open journal.
+- Postgres must run with `synchronous_commit = on` and a synchronous standby; an async failover can lose acked commits whatever the protocol does.
+
+## Traps
+
+- Never run `ruff format` with the default config in durable-reducer: its 88-column limit rewrites whole files. Use `--line-length 120`, on your own files only.
+- The skip-unchanged-snapshot counter hung one turn (120 s TimeoutError on turn 6) in 2 of 3 VM many_sessions runs, 0 of 3 without it; cause unknown, reverted. T09 must find it first.
+- Long polls that wake themselves on every read spin and starve the Python dev server's 2-thread runtime (SDK tests hang).
+- `decide_send` / `decide_update` treat an entity missing from memory as new (seq 1): with on-demand load, load before deciding (T12).
+- A follower that tails with lazy loads goes inconsistent when a checkpoint writes rows past its LSN (T12).
+- A scan of `ready` that skips pinned keys grows when a pinned build has no worker (T21). Watch the same-build move loop (VIB2-460) in T23.
+- Turn journal: Python-side per-step changes (pending_actions, event_outbox, genai ops, receipts) must be rebuildable from the replay; read `_commit_command_locked` (runtime.py ~2754) first (T25).
+- Restate: a long-running exclusive handler that hosts the live actor fails (Restate replays its journal, the actor is not deterministic, and the journal grows like a Temporal history); a waiting exclusive handler blocks every other handler of the key, so no long-poll inside one; its timers use the real clock (the 3-day simulated-clock test does not apply); no non-durable pub/sub for ephemeral deltas.
+- The engine prunes ephemeral deltas superseded by the next durable event, by design.
+- After a failed fsync the node crashes and recovers; never retry an fsync (fsyncgate).
+- Postgres in Docker Desktop has a cheap fsync that may not reach the drive: its throughput is an upper bound, not a durability claim.
+- Profiles under cProfile miss Temporal's workflow threads and durable's native threads: compare wall-clock throughput, not profiler totals.
+- `VIBE_SESSION_BACKEND` accepts only `temporal|durable` until T27 adds `restate`; `_server_process()` in the bench finds the server by process name.
+
+## Where things are reported
+
+- #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).
+- bise page `agent-sdk-durable` (latest v10, HTML in durable-proto's `$TMPDIR/agent-sdk-durable-v10.html`): results for Gabriel.
+- bise page `durable-arch-review` v5: the architecture and the plan this list comes from.

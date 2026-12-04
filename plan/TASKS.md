@@ -1,0 +1,270 @@
+# durable-reducer v2 + Agents SDK on durable: the task list
+
+One agent (durable-proto) works through this list top to bottom. Rules:
+
+- Take the first `todo` whose dependencies are `done`. Set it to `doing`, then to `done` with a one-line result (commit, number).
+- Every task ends green: its own done-when, plus `cargo test --workspace` and the durable correctness suites it can touch (commands in MEMORY.md).
+- A measured task measures before and after on the Blokhus VM, at equal work and equal durability (MEMORY.md, "equal work"). Record both numbers in the result line.
+- After each task: commit and push the repos it changed, update #93480 (gap table, perf tables) and the page `agent-sdk-durable` when a number or a gap changed, send main one line.
+- Read MEMORY.md first, and again after a compaction. Add what you learn to it (facts, traps), never history.
+
+Repos (paths in MEMORY.md): **DR** = durable-reducer, branch `hosted-entities`. **DASH** = the dashboard PoC worktree, branch `gabriel/durable-reducer-agent-sdk-poc` (#93480). **RB** = the dashboard worktree `restate-bench`, branch `restate-backend`.
+
+Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from Restate" rows R1 to R10), #93480's gap list (G1 to G9), and the handoffs in `plan/handoff/`.
+
+## Already done (for the record)
+
+| what | commit | result |
+|---|---|---|
+| string splice in state patches | DR fe11c77 | big_outputs 3.57 → 2.08 MB/turn (Temporal 2.07) |
+| list patches item by item, ordered ephemeral events, server wakes readers | DR 0da6db7 | S1 49.7 → 48.6 KB/turn, burst 249 → 244 KB/turn |
+| 0.2 s snapshot loop removed, stream deltas ephemeral | DASH 545f7498699a | ~7 state commits/turn left: the harness's own commits |
+| G3: every timed wait > 0 is a server timer (`DURABLE_TIMER_MIN_SECONDS=0`) | DASH adb8729a5eb7 | `test_durable_waits.py` 3 pass |
+| G5: Update results kept per entity (10 000 each) | DR dcbb767 | `each_entity_keeps_its_own_update_results` |
+| G8 (part): lease TTL 30 → 10 s, renew every 3 s | DR 7875cea, DASH adb8729a5eb7 | durable_faults asserts handover < TTL + 3 s |
+| G1: Postgres primary lost, sync standby promoted, under load | DR 5a37c4a | `standby.rs`: 4 542 acked before the kill, 6 697 total, writes back in 676 ms, nothing lost |
+
+## Phase A: close the durability gaps (G1 to G9)
+
+### T01 · G2 part 1: timer deadlines survive a rerun
+- status: done · DASH 28fc128c0cb0: `test_durable_waits.py` 5 pass (3-day sleep rerun by the next owner keeps its first deadline; a timer fired while unowned ends the rerun wait at once); 8 durable suites green
+- goal: a wait rerun after a crash keeps its original deadline (`restored_timers` key → [deadline, duration] in session state `timers`; protocol `arm(key, deadline, duration)` / `disarm` / `forget`).
+- touches: DASH `agents/harness/.../runtime/hosts/execution.py`, `agents/agents_sdk/.../app/durable/sessions.py`, `tests/test_durable_waits.py`.
+- done when: `test_durable_waits.py` 5 pass; durable suites green (faults, recovery, interrupts, messaging, timers, callbacks, results, encryption); pushed.
+- depends on: nothing.
+
+### T02 · G7: controller jobs in durable mode
+- status: done · DASH 771596091064: reconciler on durable (`test_real_sdk_session_public_controls.py` 6 pass on durable, its reconciler test ends a terminated session through the durable client; config test passes); reaper stays off (`unknown`) until T22; #93480 G1/G2/G3/G4/G5/G7/G8 rows updated
+- goal: the session reconciler runs in durable mode (it needs only `get_execution_status`, which the durable client has). The liveness reaper needs `get_deployment_liveness`: answer `unknown` for now and say so; T22 wires it. The projector's event source is already wired for durable (`build_workflow_events_client`): fix #93480's G7 row, which says it is not.
+- touches: DASH `agents/agents_controller/.../main.py`, `assembly.py`, `runtime_validation.py`, `infrastructure/workflows/durable.py`.
+- done when: a controller test starts the reconciler with `WORKFLOW_RUNTIME_MODE=durable` and it reconciles a session; the gap row G7 in #93480 says what is wired and what waits on T22.
+- depends on: nothing.
+
+### T03 · rerun HA after phase A changes
+- status: todo
+- goal: prove the 3-node failover and the standby failover still hold after G5 and G8.
+- touches: DR (tests only).
+- done when: `failover.rs` (kill -9 of the leader ×6, 2 SIGTERM, Postgres restart) and `standby.rs` pass; times recorded in #93480's failover row.
+- depends on: T01, T02.
+
+### T04 · G2 part 2 (R3, chunk 7a): a turn that waits leaves memory
+- status: todo
+- goal: a turn whose pending actions are all waits (`self.wait` in model_wait.py, `self.sleep` in program_sleep.py, a tool approval) and whose state is committed is a safe point. The host continues there (`request_continuation()`), releases the session, and the next owner restores it, reruns the wait and takes its deadline back from `restored_timers`. No server change. Details: `plan/handoff/durable-turns.md`.
+- touches: DASH harness `runtime/runtime.py` (safe points ~1969, ~2213-2238), `session_binding.py` (~4804-4875, ~5492), `model_wait.py`, `program_sleep.py`, `sessions.py`.
+- done when: a test sleeps 1 h mid-turn on a simulated clock; the session is unloaded (not in the worker's memory), `kill -9` of the worker, the turn resumes on another worker at the deadline, never early; suites green; G2 closed in #93480.
+- depends on: T01.
+
+### T05 · G4, G6, G9: write down what stays different
+- status: todo
+- goal: G4 (work since the last Runtime commit reruns: at least once, like an activity), G6 (Workflow Task retry: no equivalent; worker versioning: T21-T23) and G9 (scale and ops: T10-T20) each get a short, honest row in #93480 pointing to their task here.
+- touches: #93480 body only.
+- done when: the gap table has no row without a test or a task id.
+- depends on: T03, T04.
+
+## Phase B: worker, no new Rust (chunk 3)
+
+### T06 · R4: store the model's response, rebuild its request
+- status: todo
+- goal: `PendingLLMAction.completion_request` (the whole conversation, ~20 KB/turn in S1) leaves the session state; the request is rebuilt from the Core state when a call restarts. Agreed split: durable-proto owns this, not the turn journal (T25).
+- touches: DASH harness `runtime/session/state.py` (`RuntimeSessionState`, ~456), the model-call path, `transaction.py` only if needed.
+- done when: S1 bytes/turn on the VM drop by ~20 KB (from 48.6); a restarted model call sends the same request (test compares the rebuilt request with the original); suites green.
+- depends on: T05.
+
+### T07 · task events out of the durable log
+- status: todo
+- goal: the STARTED / COMPLETED task events cost 10.5 KB/turn in S1 (66 KB in burst). Check whether the Temporal bench stores them at all (it may send them outside its history). If readers need them only live, publish them ephemeral; if they must be durable, shrink them.
+- touches: DASH `sessions.py`, the event publisher, the bench's byte accounting.
+- done when: S1 bytes/turn ≤ Temporal's 32.7 KB at equal work, or a written reason why the rest must stay; event suites (`results`, `recovery`) green.
+- depends on: T06.
+
+### T08 · bench: N worker processes, controller apart
+- status: todo
+- goal: `bench_runtime_perf.py` runs the controller in its own process and N worker processes (sessions spread by the server's leases), like prod.
+- touches: DASH `tests/bench_runtime_perf.py`, `tests/support/durable_session_backend.py`.
+- done when: many_sessions measured on the VM with N = 1, 2, 4 on durable and Temporal (`synchronous=FULL`): throughput, turn p50/p95, CPU per turn, in #93480.
+- depends on: T07.
+
+### T09 · harness state version: never re-dump an unchanged state
+- status: todo
+- goal: the harness exposes a version of its state; the host dumps and diffs only when it moved. First find why the earlier counter hung one turn in 2 of 3 VM runs of many_sessions (a 120 s TimeoutError on turn 6; 0 of 3 without it).
+- touches: DASH harness `transaction.py` / state, `sessions.py` (`_persist`, `_changed_state`).
+- done when: many_sessions 3 of 3 VM runs clean; CPU per turn on the worker lower than before (profile with `BENCH_PROFILE`); the durable share of worker CPU recorded (was ~26 %).
+- depends on: T08.
+
+## Phase C: server storage (chunk 1)
+
+Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main` (12 commits behind). The file WAL (dev server, one-node simulation) stays full-image (`paged = false`, nothing evicted); only the Postgres store pages.
+
+### T10 · metrics
+- status: todo
+- goal: a Prometheus `/metrics` on each node: commits/s, group commit size, append latency (fsync or PG), resident entities, leases, inbox depth, timers due and late, update waiters, leader term. Needed to measure T11-T20.
+- touches: DR `crates/server`, `crates/engine` (counters only).
+- done when: a server test scrapes `/metrics` under load and sees each series move.
+- depends on: T05.
+
+### T11 · R2: incremental checkpoints, one row per dirty entity
+- status: todo
+- goal: a checkpoint writes the entities changed since the last one, not the whole image. Postgres: rows `<prefix>_entities(key, ckpt_lsn, live, ended_at, body)` (body = the entity at that checkpoint, with its inbox, timers, Update results) plus a small meta image (epoch, global effects, timers beyond the page), written in one transaction per checkpoint, dirty rows only, refused if its LSN ≤ the previous checkpoint's. The log is trimmed to the last checkpoint. Checkpoints become cheap: make them frequent, to keep the replayed tail short.
+- also: Update results move into each Entity (G5 started it; drop the vestigial global `done_updates`), and `GET /v1/update/{id}` takes the entity (no client uses it today).
+- touches: DR `crates/engine/src/store.rs` (the `Store` port), `model.rs` (`Durable`), `crates/postgres`, `simstore.rs`.
+- done when: cluster and one-node simulations green (`SIM_SEEDS=3000`), `pg.rs`, `failover.rs`, `standby.rs`; checkpoint bytes proportional to dirty entities (a test with 10 000 entities, 10 dirty).
+- depends on: T10.
+
+### T12 · R2: entities loaded on demand, evicted when idle
+- status: todo
+- goal: a node keeps only live entities in memory. A send, a due timer or a poll loads one from its row; an idle, unleased entity leaves memory.
+- how: `Core` returns `NodeError::Load(keys)` when a key it needs is not resident; the server loads outside the lock and installs the rows only if no eviction ran meanwhile (an eviction generation counter); a sync `Node` loads inline; a known-absent set for keys with no row. Evict when not leased, untouched since the last checkpoint LSN and idle > `evict_idle_ms`; an evicted entity that is still eligible keeps a tiny summary (inbox non-empty, active) in the ready queue and is loaded when polled. Followers stop tailing: a takeover recovers (meta + live keys + the rows the log tail touches); a follower that tails with lazy loads goes inconsistent when a checkpoint writes rows past its LSN.
+- trap: `decide_send` / `decide_update` on an entity missing from memory assume it is new (seq 1). Every command loads its entity before it decides, and the targets of its records (sends, timer firings, effect results) before apply.
+- touches: DR engine (`poll()`, the ready queue, timers, `Core::run`), server `lib.rs` (`role_loop`, `take_over`), `crates/postgres`.
+- done when: simulations green; a test with 100 000 entities and 100 live keeps server RSS near the live set; a reload of a 2 MB session measured (p50/p95).
+- depends on: T11.
+
+### T13 · entity TTL and deletion
+- status: todo
+- goal: an ended entity is deleted after a retention (default 30 days), by an `Expired` record so replays agree; an admin delete for one entity.
+- touches: DR engine, postgres, server routes.
+- done when: a test ends an entity, advances the clock past the TTL, and finds no row, no event, no timer left.
+- depends on: T12.
+
+### T14 · R8: idempotency kept by time
+- status: todo
+- goal: idempotency keys and Update results are kept for a retention time (default 24 h, the controller's retry horizon), not by count (4 096 keys per entity, 10 000 results per entity). Store `at` with each key and result; prune in apply with the record's `at`, never the wall clock, so replays agree.
+- touches: DR engine `model.rs`, `engine.rs`.
+- done when: a retry 1 h later gets the first answer; one older than the retention is a new request; simulations green.
+- depends on: T12.
+
+### T15 · G8 rest: a dead worker's leases move at once
+- status: todo
+- goal: when a worker's connection (inbox long-poll) drops, its leases are released at once instead of after the 10 s TTL. A paused worker still gets fenced by its token.
+- touches: DR server (long-poll lifecycle), engine (`release`).
+- done when: `durable_faults` measures handover after `kill -9` < 1 s; simulations green (a paused worker's commit is still refused).
+- depends on: T12.
+
+### T16 · R6: pause instead of fail
+- status: todo
+- goal: after the last retry, a session goes `paused` (not blocked, not failed). Admin calls: resume, cancel, restart from its last commit.
+- touches: DR engine, server routes (admin role), Python client; DASH controller status mapping.
+- done when: a test exhausts retries, sees `paused`, resumes, and the turn ends once; auth test: only `admin` can resume.
+- depends on: T13.
+
+### T17 · R7: SQL views and a CLI
+- status: todo
+- goal: read-only SQL views over the Postgres tables (sessions, inboxes, timers, update results, paused); leases and live state from `/status`. A `durable` CLI: `sessions`, `show <id>`, `sql "<query>"`, `pause|resume|cancel`.
+- touches: DR `crates/postgres` (views), a new `crates/cli`.
+- done when: a test runs the CLI against a 3-node cluster and lists a paused session by SQL.
+- depends on: T16.
+
+## Phase D: shards (chunk 2, R1)
+
+### T18 · shards: a lease and a log per hash range
+- status: todo
+- goal: entities hash to S shards; each shard has its own log, checkpoint rows and leader lease. One node can lead several shards.
+- touches: DR engine (shard id in records), postgres (tables keyed by shard), server (routing, leadership per shard).
+- done when: simulations green with 1 and 8 shards; a failover test kills one shard's leader and the other shards keep acknowledging writes (no gap in their latency).
+- depends on: T17.
+
+### T19 · sends across shards
+- status: todo
+- goal: a send to an entity in another shard goes through an outbox, delivered exactly once.
+- touches: DR engine, simulation oracle.
+- done when: the cluster simulation with cross-shard sends finds no lost or duplicated delivery over 3 000 seeds.
+- depends on: T18.
+
+### T20 · client shard routing + scale bench
+- status: todo
+- goal: the Rust client (and through it Python and TS) sends each call to its shard's leader.
+- touches: DR `crates/client`, `crates/python`, `examples/bench.rs`.
+- done when: `examples/bench.rs` on 3 nodes and 8 shards beats 1 shard on acked sends/s at 256 callers; VM many_sessions unchanged or better.
+- depends on: T19.
+
+## Phase E: build pinning (chunk 8, R5)
+
+Design: `plan/handoff/durable-pinning.md`.
+
+### T21 · engine: pin a session to its build, route by build
+- status: todo
+- goal: workers announce `build` on poll (`Lease.build`); `Entity.pinned_build` set in `apply_hosted_commit` from `Record::Committed.build`; `active=true` pins, `active=false` unpins, `Outcome.pin: Option<bool>` overrides; `may_take(key, build)` in `poll()`; `Durable.builds {current, ramp, known}` via `Record::Builds`; `POST /builds` (current, ramp %, retire).
+- touches: DR `engine.rs` (`poll`, `grant`, `decide_hosted_commit`, `apply_hosted_commit`, `poll_inbox`), `model.rs`, server routes.
+- done when: engine unit tests: a pin survives replay, routing honors pins, a ramp sends the right share; the scan of `ready` does not grow when a pinned build has no worker.
+- depends on: T20.
+
+### T22 · worker registry, liveness for the reaper (G7 rest)
+- status: todo
+- goal: a registry {worker, build, last poll}, filled by the poll announce, answers `get_deployment_liveness` (alive / missing / unknown until one lease TTL after a restart). Wire the controller's AgentLivenessReaper to it.
+- touches: DR engine/server; DASH `infrastructure/workflows/durable.py`, the reaper.
+- done when: a controller test sees a worker's deployment go missing after its kill; G7 closed in #93480.
+- depends on: T21.
+
+### T23 · SDK: build id, idle move, rollback
+- status: todo
+- goal: `Host` sends its build id; the continue-as-new commit sends `pin=False`; when `InboxBatch.move_to` says the build is not the target and nothing runs, the session continues and releases so the new build takes it (watch the same-build move loop, VIB2-460).
+- touches: DASH `sessions.py`, vibe_bot `workflow.py` (`_should_upgrade`, `_may_move`).
+- done when: a server test upgrades A → B, rolls back B → A, across a server restart and a worker `kill -9`, with no turn moved mid-way; the skipped worker-versioning test runs (or is replaced) and passes; G6 updated.
+- depends on: T22.
+
+## Phase F: turn journal and promises (chunk 7, R3, R9)
+
+Design: `plan/handoff/durable-turns.md`.
+
+### T24 · R9: durable promises
+- status: todo
+- goal: `Entity.promises` (id → pending | resolved; the id embeds type/key, shard-safe); `POST /promises/{id}/resolve` resolves and enqueues `__promise__` in one record, idempotent. SDK: approvals, webhooks and OAuth callbacks wait on a promise, suspended (T04).
+- touches: DR model, engine, server route, client, Python; DASH approval path.
+- done when: a test: an approval waits suspended, the worker is killed, the promise is resolved twice, the turn resumes once on a new worker.
+- depends on: T23.
+
+### T25 · R3: the turn journal
+- status: todo
+- goal: mid-turn, commit only Core observations {action_id, command, determinism} (outputs only); the full state is folded at turn end. Restore = last folded state + replay of the entries through the Core (`HarnessSession.restore` + `apply`). Server: `Entity.journal: Vec<Json>`, `journal_append` on commit, cleared by a commit that sets state, returned by the hosted poll.
+- trap first: every Python-side change per step (pending_actions, event_outbox, genai ops, receipts) must be rebuildable from the replay; read `_commit_command_locked` (runtime.py ~2754) before relying on it.
+- touches: DR model/engine/server/client/Python; DASH harness `turn_journal.py` (new), `transaction.py` `_save`, `runtime.py` restore, `sessions.py`.
+- done when: tool_storm and S1 bytes/turn drop on the VM at equal work; a kill -9 at every step of a 40-tool-call turn resumes with the same final state as a run without kill; suites green.
+- depends on: T24.
+
+### T26 · a suspended turn stays pinned
+- status: todo
+- goal: the suspend commit (T04) sends `pin=true` explicitly, so a waiting turn resumes on the build that started it.
+- touches: DASH `sessions.py`; DR none.
+- done when: a test suspends a turn on build A, deploys B, resolves the wait: the turn ends on A; new turns go to B.
+- depends on: T25.
+
+## Phase G: Restate as a yardstick (chunk 5)
+
+Design: `plan/handoff/restate-bench.md`. A yardstick: where Restate beats durable-reducer and why. Not an option to buy.
+
+### T27 · restate-gateway
+- status: todo
+- goal: a process serving the durable-server HTTP subset the hosted path uses, backed by a self-hosted Restate (one Virtual Object per entity; exclusive handlers for enqueue/commit/acquire/release; shared ones for reads; Restate idempotency keys for sends and Updates; timers as delayed self-sends). Leases, long-poll wakeups, the ready queue and ephemeral deltas stay in gateway memory as hints.
+- touches: RB (new `restate_gateway/`), `durable_session_backend.py` (`VIBE_SESSION_BACKEND=restate`).
+- done when: messaging, recovery, results and durable_faults pass with the backend set to restate (the 3-day simulated-clock timer test is a known gap: a short real-clock version instead).
+- depends on: T26.
+
+### T28 · bench Restate next to durable and Temporal
+- status: todo
+- goal: the 5 scenarios on the VM, with `_server_process()` summing restate-server (and the gateway apart), Restate's fsync settings stated next to Temporal's and durable's.
+- touches: RB `tests/bench_runtime_perf.py`.
+- done when: a table (CPU, RSS, bytes/turn, latency, throughput) for the three backends in #93480 and on the page, with one line per row on where Restate wins and why.
+- depends on: T27.
+
+## Phase H: the Rust worker host (chunk 4, R10), last
+
+### T29 · gate: is the Rust worker host worth it?
+- status: todo
+- goal: from T09's profile (durable share of worker CPU) and T28 (Restate's worker CPU with its Rust shared core), decide whether T30-T31 pay. Write the numbers and the call; ask main if the gain is under ~10 % of worker CPU.
+- touches: plan only.
+- done when: a decision line here and in MEMORY.md.
+- depends on: T28.
+
+### T30 · Rust worker host: plumbing
+- status: todo
+- goal: leases, inbox long-poll, timers, event outbox and commit batching across a worker's sessions run in Rust (tokio) inside the PyO3 module; Python handlers are called from it. One core for the Python and TS SDKs.
+- touches: DR `crates/python`, `crates/node`, a new `crates/host`; DASH `sessions.py` (thinner).
+- done when: suites green; commits per turn batched across sessions (metrics from T10); worker CPU per turn on many_sessions lower than T09's at N = 1 and 4.
+- depends on: T29.
+
+### T31 · harness state handed Rust to Rust
+- status: todo
+- goal: the harness core's checkpoint goes to the host without a Python round trip; diffs are computed in Rust; no `model_dump` on the commit path.
+- touches: DASH `agents/harness/harness/core` (binding), DR `crates/host`.
+- done when: the profile shows ~0 durable-specific Python CPU; bytes/turn unchanged or lower; suites green.
+- depends on: T30.
