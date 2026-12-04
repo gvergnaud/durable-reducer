@@ -20,8 +20,20 @@ def state_patch(old: Any, new: Any) -> Patch:
 
 
 def _same(a: Any, b: Any) -> bool:
-    # JSON types, not Python equality: True == 1 and 1 == 1.0 in Python, not in JSON.
-    return type(a) is type(b) and a == b
+    # JSON types, not Python equality: True == 1 and 1 == 1.0 in Python, not in JSON, inside lists and
+    # dicts too. Python's == first (in C), then the types of what it found equal: ~1 ms on a 650 KB state.
+    return type(a) is type(b) and a == b and (not isinstance(a, (dict, list)) or _same_types(a, b))
+
+
+def _same_types(a: Any, b: Any) -> bool:
+    """Two values Python finds equal hold the same JSON types everywhere."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return all(_same_types(value, b[key]) for key, value in a.items())
+    if isinstance(a, list):
+        return all(_same_types(x, y) for x, y in zip(a, b))
+    return True
 
 
 def _diff(old: Any, new: Any, path: List[Any], ops: Patch) -> None:

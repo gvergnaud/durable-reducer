@@ -9,6 +9,11 @@ def apply(state, ops):
     """The server's application of the operations, in Python, for the tests."""
     state = json.loads(json.dumps(state))
     for op in ops:
+        if not op["path"]:
+            # An empty path: the whole state, held in a box so the same code changes it.
+            box = {"root": state}
+            state = apply(box, [{**op, "path": ["root"]}])["root"]
+            continue
         *parent, last = op["path"]
         at = state
         for key in parent:
