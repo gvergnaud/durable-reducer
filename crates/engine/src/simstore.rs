@@ -13,7 +13,7 @@
 //! The simulator owns the clock (`set_now`) and the faults; every node gets
 //! its own handle.
 
-use crate::model::{Durable, Millis, Record};
+use crate::model::{timer_changes, Durable, EntityKey, Millis, Record, Timer, TimerChange, TimerPos};
 use crate::store::{Leader, Leadership, Lsn, Recovered, Store, StoreError, Tail};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -45,6 +45,10 @@ struct LeaderRow {
 
 struct Db {
     log: BTreeMap<Lsn, Vec<u8>>,
+    /// Every pending timer, kept by each append (the Postgres `<p>_timers`
+    /// table): in firing order, and by (entity, key).
+    timers: BTreeMap<TimerPos, Timer>,
+    timer_at: BTreeMap<(EntityKey, String), TimerPos>,
     checkpoint: Option<(Lsn, Vec<u8>)>,
     leader: Option<LeaderRow>,
     now: Millis,
@@ -66,6 +70,8 @@ impl SimDb {
         Self {
             db: Arc::new(Mutex::new(Db {
                 log: BTreeMap::new(),
+                timers: BTreeMap::new(),
+                timer_at: BTreeMap::new(),
                 checkpoint: None,
                 leader: None,
                 now: 0,
@@ -115,6 +121,10 @@ impl SimDb {
     pub fn stats(&self) -> SimDbStats {
         self.db.lock().unwrap().stats.clone()
     }
+    /// How many pending timers the database holds (paged timers).
+    pub fn pending_timers(&self) -> usize {
+        self.db.lock().unwrap().pending_timers()
+    }
     /// The node that holds an unexpired lease, if any.
     pub fn leader(&self) -> Option<String> {
         let db = self.db.lock().unwrap();
@@ -146,6 +156,25 @@ fn corrupt(m: String) -> StoreError {
 }
 
 impl Db {
+    fn change_timer(&mut self, change: TimerChange) {
+        let (entity, key) = match &change {
+            TimerChange::Set(t) => (t.entity.clone(), t.key.clone()),
+            TimerChange::Remove { entity, key } => (entity.clone(), key.clone()),
+        };
+        if let Some(pos) = self.timer_at.remove(&(entity.clone(), key.clone())) {
+            self.timers.remove(&pos);
+        }
+        if let TimerChange::Set(t) = change {
+            self.timer_at.insert((entity, key), t.pos());
+            self.timers.insert(t.pos(), t);
+        }
+    }
+
+    /// How many pending timers the database holds.
+    fn pending_timers(&self) -> usize {
+        self.timers.len()
+    }
+
     fn reachable(&mut self, node: &str) -> Result<(), StoreError> {
         let cut = self.cut_until.get(node).is_some_and(|&u| self.now < u);
         if self.now < self.down_until || cut {
@@ -226,6 +255,9 @@ impl Store for SimStore {
         for (i, r) in records.iter().enumerate() {
             let bytes = serde_json::to_vec(r).map_err(|e| StoreError::Io(e.to_string()))?;
             db.log.insert(first + i as Lsn, bytes);
+            for change in timer_changes(r) {
+                db.change_timer(change);
+            }
         }
         self.since_checkpoint += records.len() as u64;
         if ambiguous > 0.0 && db.rng.gen_bool(ambiguous) {
@@ -233,6 +265,24 @@ impl Store for SimStore {
             return Err(StoreError::Io("connection lost during COMMIT".into()));
         }
         Ok(())
+    }
+
+    fn pages_timers(&self) -> bool {
+        true
+    }
+
+    fn timers_from(&mut self, from: &TimerPos, limit: usize) -> Result<Vec<Timer>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        Ok(db.timers.range(from.clone()..).take(limit).map(|(_, t)| t.clone()).collect())
+    }
+
+    fn timers_of(&mut self, entity: &EntityKey) -> Result<Vec<Timer>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        let mut timers: Vec<Timer> = db.timers.values().filter(|t| &t.entity == entity).cloned().collect();
+        timers.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(timers)
     }
 
     fn read_after(&mut self, after: Lsn, max: usize) -> Result<Tail, StoreError> {

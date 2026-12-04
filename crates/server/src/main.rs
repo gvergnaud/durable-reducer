@@ -63,6 +63,8 @@ async fn main() {
         lease_ttl_ms: num(&args, "--lease-ttl-ms", defaults.lease_ttl_ms),
         max_batch: num(&args, "--max-batch", defaults.max_batch),
         snapshot_every: num(&args, "--snapshot-every", defaults.snapshot_every),
+        // Paged timers (Postgres only): keep this many pending timers in memory.
+        timer_window: arg(&args, "--timer-window").map(|_| num(&args, "--timer-window", 0)),
         ..defaults
     };
     let checkpoint_every = num(

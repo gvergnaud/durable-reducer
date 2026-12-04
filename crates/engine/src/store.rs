@@ -11,7 +11,7 @@
 //! `Epoch` record there), every append of the old node is refused, whatever
 //! the clocks say.
 
-use crate::model::{Durable, Record};
+use crate::model::{Durable, EntityKey, Record, Timer, TimerPos};
 
 /// Log sequence number: the position of a record. The first record is 1;
 /// 0 means "before everything".
@@ -79,6 +79,26 @@ pub trait Store: Send {
     /// Store `image`, the fold of every record up to `lsn` (the last one
     /// appended), and drop the records it covers.
     fn checkpoint(&mut self, lsn: Lsn, image: &Durable) -> Result<(), StoreError>;
+
+    /// Whether this store keeps every pending timer itself (applying each
+    /// appended record's `timer_changes` in the same write), so the engine
+    /// can keep only a window of them in memory (`Config::timer_window`).
+    fn pages_timers(&self) -> bool {
+        false
+    }
+
+    /// Paged timers: the pending timers at or after `from`, in firing order,
+    /// at most `limit`, as of the last append.
+    fn timers_from(&mut self, from: &TimerPos, limit: usize) -> Result<Vec<Timer>, StoreError> {
+        let _ = (from, limit);
+        Err(StoreError::Io("this store does not page timers".into()))
+    }
+
+    /// Paged timers: every pending timer of `entity`, as of the last append.
+    fn timers_of(&mut self, entity: &EntityKey) -> Result<Vec<Timer>, StoreError> {
+        let _ = entity;
+        Err(StoreError::Io("this store does not page timers".into()))
+    }
 }
 
 /// Leader election for nodes that share a store. Only liveness depends on

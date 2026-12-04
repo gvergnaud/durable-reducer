@@ -422,6 +422,16 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
         }
         loop {
             let Some(batch) = ours().and_then(|mut t| t.core.take_batch()) else {
+                // Nothing pending: paged timers may want their next page.
+                let Some(mut t) = ours() else { return };
+                if page_timers(&mut t.core, store.as_mut()) {
+                    continue;
+                }
+                if let Some(why) = publish(&t) {
+                    drop(t);
+                    report_down(shared, &why);
+                    return;
+                }
                 break;
             };
             let result = store.append(batch.first, &batch.records);

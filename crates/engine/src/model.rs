@@ -305,6 +305,62 @@ pub struct Timer {
     pub action: Action,
 }
 
+impl Timer {
+    pub fn pos(&self) -> TimerPos {
+        TimerPos {
+            fire_at: self.fire_at,
+            entity: self.entity.clone(),
+            key: self.key.clone(),
+        }
+    }
+}
+
+/// Where a timer sits in firing order: by time, then entity, then key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TimerPos {
+    pub fire_at: Millis,
+    pub entity: EntityKey,
+    pub key: String,
+}
+
+/// How a record changes the set of pending timers, for a store that keeps
+/// them itself (paged timers): the engine applies the same changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TimerChange {
+    Set(Timer),
+    Remove { entity: EntityKey, key: String },
+}
+
+/// The changes `record` makes to the pending timers, in order: a commit
+/// cancels, then sets (a set replaces the timer of the same key); a fired
+/// timer is removed.
+pub fn timer_changes(record: &Record) -> Vec<TimerChange> {
+    match record {
+        Record::Committed {
+            entity, at, outcome, ..
+        } => {
+            let cancels = outcome.cancel_timers.iter().map(|key| TimerChange::Remove {
+                entity: entity.clone(),
+                key: key.clone(),
+            });
+            let sets = outcome.timers.iter().map(|t| {
+                TimerChange::Set(Timer {
+                    entity: entity.clone(),
+                    key: t.key.clone(),
+                    fire_at: at + t.after_ms,
+                    action: t.action.clone(),
+                })
+            });
+            cancels.chain(sets).collect()
+        }
+        Record::TimerFired { entity, key, .. } => vec![TimerChange::Remove {
+            entity: entity.clone(),
+            key: key.clone(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UpdateStatus {
@@ -376,9 +432,14 @@ pub struct Durable {
     #[serde(with = "as_values")]
     pub entities: BTreeMap<EntityKey, Entity>,
     pub effects: BTreeMap<String, Effect>,
-    /// (entity, timer key) -> timer.
+    /// (entity, timer key) -> timer. With paged timers (`Config::timer_window`),
+    /// only the earliest ones: the store keeps them all.
     #[serde(with = "as_values")]
     pub timers: BTreeMap<(EntityKey, String), Timer>,
+    /// Paged timers: every pending timer not in `timers` sits at or after
+    /// this position, in the store only. `None`: `timers` holds them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timers_beyond: Option<TimerPos>,
     pub updates: BTreeMap<String, UpdateRecord>,
     /// Finished updates, oldest first, to bound their retention.
     pub done_updates: VecDeque<String>,
@@ -452,6 +513,14 @@ pub enum Record {
         entity: EntityKey,
         key: String,
         at: Millis,
+    },
+    /// Paged timers: the next timers in firing order, read from the store
+    /// once the in-memory ones are all fired, and where the store's next
+    /// ones start (`None`: these are the last).
+    TimersPaged {
+        timers: Vec<Timer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beyond: Option<TimerPos>,
     },
     Blocked {
         entity: EntityKey,

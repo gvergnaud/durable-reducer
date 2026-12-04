@@ -33,6 +33,12 @@ pub struct Config {
     pub event_retention: usize,
     /// Ephemeral events kept in memory per entity.
     pub ephemeral_retention: usize,
+    /// Paged timers: keep only the earliest this many pending timers in
+    /// memory; the store keeps them all and hands the next ones over once
+    /// these are fired. Needs a store that keeps timers (`Store::pages_timers`).
+    /// `None`: every pending timer stays in memory.
+    #[serde(default)]
+    pub timer_window: Option<usize>,
 }
 
 impl Default for Config {
@@ -49,6 +55,7 @@ impl Default for Config {
             update_retention: 100_000,
             event_retention: 100_000,
             ephemeral_retention: 10_000,
+            timer_window: None,
         }
     }
 }
@@ -1240,6 +1247,71 @@ impl Engine {
         }
     }
 
+    /// Keep a pending timer in memory, unless timers are paged and it sits
+    /// past the window (the store keeps it); then cap the window, the latest
+    /// ones going back to the store only.
+    fn add_timer(&mut self, t: Timer) {
+        if self
+            .d
+            .timers_beyond
+            .as_ref()
+            .is_some_and(|beyond| t.pos() >= *beyond)
+        {
+            return;
+        }
+        self.timer_index
+            .insert((t.fire_at, t.entity.clone(), t.key.clone()));
+        self.d.timers.insert((t.entity.clone(), t.key.clone()), t);
+        let Some(window) = self.cfg.timer_window else {
+            return;
+        };
+        while self.timer_index.len() > window.max(1) {
+            let (fire_at, entity, key) = self.timer_index.pop_last().expect("over the window");
+            self.d.timers.remove(&(entity.clone(), key.clone()));
+            let dropped = TimerPos {
+                fire_at,
+                entity,
+                key,
+            };
+            if self.d.timers_beyond.as_ref().is_none_or(|b| dropped < *b) {
+                self.d.timers_beyond = Some(dropped);
+            }
+        }
+    }
+
+    /// Paged timers: the in-memory ones are all fired and the store holds
+    /// more. Read the next page from `beyond` (the store's
+    /// `timers_from(beyond, limit)`), then `decide_timer_page`.
+    pub fn timer_page_wanted(&self) -> Option<(TimerPos, usize)> {
+        let window = self.cfg.timer_window?;
+        if !self.timer_index.is_empty() {
+            return None;
+        }
+        let beyond = self.d.timers_beyond.clone()?;
+        Some((beyond, window.max(1) + 1))
+    }
+
+    /// The record that brings the next page of timers into memory: `rows`
+    /// are the store's timers from the wanted position on, in firing order,
+    /// one more than the window when the store holds more.
+    pub fn decide_timer_page(&self, mut rows: Vec<Timer>) -> Plan<()> {
+        let window = self.cfg.timer_window.unwrap_or(usize::MAX).max(1);
+        let beyond = if rows.len() > window {
+            let next = rows[window].pos();
+            rows.truncate(window);
+            Some(next)
+        } else {
+            None
+        };
+        Plan::with(
+            vec![Record::TimersPaged {
+                timers: rows,
+                beyond,
+            }],
+            (),
+        )
+    }
+
     fn remove_timer(&mut self, entity: &EntityKey, key: &str) -> Option<Timer> {
         let t = self.d.timers.remove(&(entity.clone(), key.to_string()))?;
         self.timer_index
@@ -1460,6 +1532,15 @@ impl Engine {
                 self.journal(&entity, at, "timer_fired", json!({ "key": key }));
                 self.push_item(&entity, t.action, Source::Timer { key });
             }
+            Record::TimersPaged { timers, beyond } => {
+                self.d.timers_beyond = None;
+                for t in timers {
+                    self.timer_index
+                        .insert((t.fire_at, t.entity.clone(), t.key.clone()));
+                    self.d.timers.insert((t.entity.clone(), t.key.clone()), t);
+                }
+                self.d.timers_beyond = beyond;
+            }
             Record::Blocked { entity, at, reason } => {
                 self.leases.remove(&entity);
                 self.d.entities.get_mut(&entity).unwrap().blocked = Some(reason.clone());
@@ -1662,18 +1743,12 @@ impl Engine {
         }
         for t in outcome.timers {
             self.remove_timer(&entity, &t.key);
-            let fire_at = at + t.after_ms;
-            self.timer_index
-                .insert((fire_at, entity.clone(), t.key.clone()));
-            self.d.timers.insert(
-                (entity.clone(), t.key.clone()),
-                Timer {
-                    entity: entity.clone(),
-                    key: t.key,
-                    fire_at,
-                    action: t.action,
-                },
-            );
+            self.add_timer(Timer {
+                entity: entity.clone(),
+                key: t.key,
+                fire_at: at + t.after_ms,
+                action: t.action,
+            });
         }
         for s in outcome.sends {
             self.push_item(
@@ -1736,6 +1811,7 @@ impl Engine {
             .all(|e| e.inbox.is_empty() || e.blocked.is_some())
             && self.d.effects.is_empty()
             && self.d.timers.is_empty()
+            && self.d.timers_beyond.is_none()
     }
 }
 

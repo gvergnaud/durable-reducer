@@ -426,6 +426,29 @@ fn flatten<T>(gated: Gated<Result<T, EngineError>>) -> Gated<T> {
     }
 }
 
+/// Paged timers: once the in-memory ones are all fired, queue the record
+/// that brings the next page in (true when it did; append it next). Call it
+/// right after an append, with nothing pending: only then does the store hold
+/// every pending timer the window does not.
+pub fn page_timers<S: Store + ?Sized>(core: &mut Core, store: &mut S) -> bool {
+    if core.down.is_some() || core.role != Role::Leader || !core.pending.is_empty() {
+        return false;
+    }
+    let Some((from, limit)) = core.engine.timer_page_wanted() else {
+        return false;
+    };
+    match store.timers_from(&from, limit) {
+        Ok(rows) => {
+            let _ = core.run(|e| Ok(e.decide_timer_page(rows)));
+            true
+        }
+        Err(e) => {
+            core.fail(&e);
+            false
+        }
+    }
+}
+
 /// Append what the core queued, then checkpoint if the store asks for it.
 /// The caller holds both (no command can run in between), so the image is
 /// exactly the fold of the records up to the durable LSN.
@@ -433,10 +456,22 @@ pub fn flush_and_checkpoint<S: Store + ?Sized>(
     core: &mut Core,
     store: &mut S,
 ) -> Result<(), NodeError> {
-    if let Some(batch) = core.take_batch() {
-        match store.append(batch.first, &batch.records) {
-            Ok(()) => core.flushed(batch.last()),
-            Err(e) => core.fail(&e),
+    if core.engine.cfg.timer_window.is_some() && !store.pages_timers() {
+        // The engine would drop the timers past its window, and nothing
+        // would ever bring them back.
+        core.fail(&StoreError::Corrupt(
+            "timer_window needs a store that pages timers".into(),
+        ));
+    }
+    loop {
+        if let Some(batch) = core.take_batch() {
+            match store.append(batch.first, &batch.records) {
+                Ok(()) => core.flushed(batch.last()),
+                Err(e) => core.fail(&e),
+            }
+        }
+        if !page_timers(core, store) {
+            break;
         }
     }
     if core.down.is_none() && store.wants_checkpoint() {
@@ -592,7 +627,15 @@ impl<S: Store> Node<S> {
         self.exec(|c| c.tick(now))
     }
     pub fn entity_view(&mut self, entity: &EntityKey) -> Result<Option<EntityView>, NodeError> {
-        self.exec(|c| c.entity_view(entity))
+        let mut view = self.exec(|c| c.entity_view(entity))?;
+        if let Some(view) = view.as_mut().filter(|_| self.store.pages_timers()) {
+            // Paged timers: memory holds a window, the store all of them.
+            view.timers = self.store.timers_of(entity).map_err(|e| {
+                self.core.fail(&e);
+                NodeError::Down(e.to_string())
+            })?;
+        }
+        Ok(view)
     }
     pub fn journal(&mut self, entity: &EntityKey) -> Result<Vec<JournalEntry>, NodeError> {
         self.exec(|c| c.journal(entity))

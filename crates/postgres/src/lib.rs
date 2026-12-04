@@ -26,8 +26,10 @@
 //! and recovers from the database.
 
 use durable_engine::{
-    Durable, Leader, Leadership, Lsn, Record, Recovered, Store, StoreError, Tail,
+    timer_changes, Durable, EntityKey, Leader, Leadership, Lsn, Record, Recovered, Store,
+    StoreError, Tail, Timer, TimerChange, TimerPos,
 };
+use std::collections::BTreeMap;
 use postgres::error::SqlState;
 use postgres::{Client, IsolationLevel, NoTls};
 
@@ -61,6 +63,7 @@ pub struct PgStore {
     t_log: String,
     t_checkpoint: String,
     t_leader: String,
+    t_timers: String,
 }
 
 fn io(e: impl std::fmt::Display) -> StoreError {
@@ -95,6 +98,7 @@ impl PgStore {
             t_log: format!("{p}_log"),
             t_checkpoint: format!("{p}_checkpoint"),
             t_leader: format!("{p}_leader"),
+            t_timers: format!("{p}_timers"),
         })
     }
 
@@ -119,10 +123,20 @@ impl PgStore {
                      id INT PRIMARY KEY CHECK (id = 1),
                      node TEXT NOT NULL,
                      addr TEXT NOT NULL,
-                     expires_at TIMESTAMPTZ NOT NULL);",
+                     expires_at TIMESTAMPTZ NOT NULL);
+                 CREATE TABLE IF NOT EXISTS {timers} (
+                     entity_type TEXT COLLATE \"C\" NOT NULL,
+                     entity_id TEXT COLLATE \"C\" NOT NULL,
+                     key TEXT COLLATE \"C\" NOT NULL,
+                     fire_at BIGINT NOT NULL,
+                     timer BYTEA NOT NULL,
+                     PRIMARY KEY (entity_type, entity_id, key));
+                 CREATE INDEX IF NOT EXISTS {timers}_order
+                     ON {timers} (fire_at, entity_type, entity_id, key);",
                 log = self.t_log,
                 cp = self.t_checkpoint,
                 leader = self.t_leader,
+                timers = self.t_timers,
             );
             let mut tx = c.transaction().map_err(io)?;
             tx.batch_execute(&ddl).map_err(io)?;
@@ -189,8 +203,8 @@ impl PgStore {
     /// Wipe this prefix's tables (tests).
     pub fn reset(&mut self) -> Result<(), StoreError> {
         let sql = format!(
-            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
-            self.t_log, self.t_checkpoint, self.t_leader
+            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
+            self.t_log, self.t_checkpoint, self.t_leader, self.t_timers
         );
         self.client = None;
         let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
@@ -262,13 +276,30 @@ impl Store for PgStore {
             lsns.push((first + i as Lsn) as i64);
             bodies.push(body);
         }
+        // The pending timers these records leave, by (entity, key): the last
+        // change wins (a cancel then a set, a set then its firing).
+        let mut timers: BTreeMap<(EntityKey, String), Option<Timer>> = BTreeMap::new();
+        for r in records {
+            for change in timer_changes(r) {
+                match change {
+                    TimerChange::Set(t) => {
+                        timers.insert((t.entity.clone(), t.key.clone()), Some(t));
+                    }
+                    TimerChange::Remove { entity, key } => {
+                        timers.insert((entity, key), None);
+                    }
+                }
+            }
+        }
         self.run(|s| {
-            let t_log = s.t_log.clone();
+            let (t_log, t_timers) = (s.t_log.clone(), s.t_timers.clone());
             let c = s.client()?;
+            // One transaction: the timers table moves with the log.
+            let mut tx = c.transaction().map_err(io)?;
             let sql = format!(
                 "INSERT INTO {t_log} (lsn, record) SELECT * FROM UNNEST($1::int8[], $2::bytea[])"
             );
-            match c.execute(&sql, &[&lsns, &bodies]) {
+            match tx.execute(&sql, &[&lsns, &bodies]) {
                 Ok(_) => {}
                 Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
                     return Err(StoreError::Fenced(format!(
@@ -277,9 +308,94 @@ impl Store for PgStore {
                 }
                 Err(e) => return Err(io(e)),
             }
+            if !timers.is_empty() {
+                let (mut types, mut ids, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut s_types, mut s_ids, mut s_keys, mut s_at, mut s_body) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for ((entity, key), timer) in &timers {
+                    types.push(entity.ty.as_str());
+                    ids.push(entity.id.as_str());
+                    keys.push(key.as_str());
+                    if let Some(t) = timer {
+                        s_types.push(entity.ty.as_str());
+                        s_ids.push(entity.id.as_str());
+                        s_keys.push(key.as_str());
+                        s_at.push(t.fire_at as i64);
+                        s_body.push(serde_json::to_vec(t).map_err(io)?);
+                    }
+                }
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {t_timers} t USING UNNEST($1::text[], $2::text[], $3::text[]) AS d(ty, id, k)
+                         WHERE t.entity_type = d.ty AND t.entity_id = d.id AND t.key = d.k"
+                    ),
+                    &[&types, &ids, &keys],
+                )
+                .map_err(io)?;
+                if !s_types.is_empty() {
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO {t_timers} (entity_type, entity_id, key, fire_at, timer)
+                             SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int8[], $5::bytea[])"
+                        ),
+                        &[&s_types, &s_ids, &s_keys, &s_at, &s_body],
+                    )
+                    .map_err(io)?;
+                }
+            }
+            tx.commit().map_err(io)?;
             s.records_since_checkpoint += records.len() as u64;
             s.bytes_since_checkpoint += bytes;
             Ok(())
+        })
+    }
+
+    fn pages_timers(&self) -> bool {
+        true
+    }
+
+    fn timers_from(&mut self, from: &TimerPos, limit: usize) -> Result<Vec<Timer>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.run(|s| {
+            let t_timers = s.t_timers.clone();
+            let rows = s
+                .client()?
+                .query(
+                    &format!(
+                        "SELECT timer FROM {t_timers}
+                         WHERE (fire_at, entity_type, entity_id, key) >= ($1, $2, $3, $4)
+                         ORDER BY fire_at, entity_type, entity_id, key LIMIT $5"
+                    ),
+                    &[
+                        &(from.fire_at as i64),
+                        &from.entity.ty,
+                        &from.entity.id,
+                        &from.key,
+                        &limit,
+                    ],
+                )
+                .map_err(io)?;
+            rows.iter()
+                .map(|r| serde_json::from_slice(&r.get::<_, Vec<u8>>(0)).map_err(corrupt))
+                .collect()
+        })
+    }
+
+    fn timers_of(&mut self, entity: &EntityKey) -> Result<Vec<Timer>, StoreError> {
+        self.run(|s| {
+            let t_timers = s.t_timers.clone();
+            let rows = s
+                .client()?
+                .query(
+                    &format!(
+                        "SELECT timer FROM {t_timers} WHERE entity_type = $1 AND entity_id = $2 ORDER BY key"
+                    ),
+                    &[&entity.ty, &entity.id],
+                )
+                .map_err(io)?;
+            rows.iter()
+                .map(|r| serde_json::from_slice(&r.get::<_, Vec<u8>>(0)).map_err(corrupt))
+                .collect()
         })
     }
 
