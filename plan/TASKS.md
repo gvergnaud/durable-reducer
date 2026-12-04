@@ -36,7 +36,7 @@ Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest 
 - depends on: none.
 
 ### R04 · S3 time to first token +40 %, durable latency grows over 300 turns
-- status: todo
+- status: doing · Mac, same 293 turns: durable TTFT p50 368 vs Temporal 268 ms (+37 %), gap 19 ms on the first 30 turns, 93 ms on the last 30. The latency growth itself is shared (Temporal 245 → 760 ms first → last tenth: the controller in the bench process). Fix 1 DASH 1dac8a35a747: a durable snapshot read `Runtime.state` (deep copy of the whole state, `copy_for_snapshot` 6.8 s / 300 turns) on every commit; it reads the committed state now → TTFT 329, turn 333 (Temporal 268 / 277). Left: ~20 %
 - goal: find why S3's TTFT is 40 % above Temporal and why durable's turn latency climbs over a 300-turn run (state, log or memory that grows per turn), fix it.
 - touches: DASH, maybe DR.
 - done when: S3 TTFT within 10 % of Temporal; turn p50 of turns 250-300 within 10 % of turns 1-50 on the VM; the rows in #93480 updated.
