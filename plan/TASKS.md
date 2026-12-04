@@ -199,14 +199,14 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: L09.
 
 ### L10 · wire fuzzing
-- status: todo
+- status: doing
 - goal: fuzz the HTTP API bodies and the hosted poll/commit protocol (cargo-fuzz on the decoders, a stateful fuzzer on the server): no panic, no state corruption, errors are typed.
 - touches: DR `fuzz/` (new).
 - done when: 1 h of fuzzing per target with no crash; found bugs fixed with a regression test.
 - depends on: L08.
 
 ### L11 · lease and fencing model check
-- status: todo
+- status: done · DR 62f6d34: `crates/engine/tests/lease_model.rs`, a hand-written breadth-first model check (no TLA+ or stateright: no new dependency) of the protocol: a log fenced by position, elections that append an epoch, leases with (epoch, counter) tokens that expire any time, workers that commit with token + base version through any node that believes it leads, crashes. 2 nodes × 3 workers (symmetric) × 2 entities, up to 3 epochs, 2 leases per epoch, 2 versions: 10.6 M states, all clean, 27 s. Guarantees: a commit lands only for the lease holder at the real leader; no acked commit lost; versions 1, 2... Without the fence: a deposed leader takes a commit (4 steps). Without the token check: an owner commits after an election dropped its lease (4 steps). Note: in this model the version check does not save the token check (the new leader's lease is empty), unlike the simulation of L07b where a new lease on the same leader exists.
 - goal: a small model (TLA+ or a Rust stateright model) of leases, renewals, fencing tokens, handover and the commit fence, checked exhaustively for 2 nodes × 3 workers × 2 entities: never two owners commit, no acked commit lost on handover.
 - touches: DR `model/` (new).
 - done when: the model checks clean; removing the fence or the token check yields a counterexample.
