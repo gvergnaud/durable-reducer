@@ -48,7 +48,7 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 - depends on: T01, T02.
 
 ### T04 · G2 part 2 (R3, chunk 7a): a turn that waits leaves memory
-- status: todo
+- status: done · DASH 51ed72a0b491: a 1 h model `wait` mid-turn leaves memory, survives worker kill -9, holds at +30 min, ends on its timeout at +61 min on a new worker (`test_a_turn_that_waits_an_hour_leaves_memory_and_resumes_at_its_deadline_on_another_worker`); `self.sleep` is a safe point too; root bug fixed: durable Core read the worker's wall clock, now the server's. Left: `agents.sleep` inside sandbox user code stays in memory (needs replay), approvals → T24 promises. 9 suites green
 - goal: a turn whose pending actions are all waits (`self.wait` in model_wait.py, `self.sleep` in program_sleep.py, a tool approval) and whose state is committed is a safe point. The host continues there (`request_continuation()`), releases the session, and the next owner restores it, reruns the wait and takes its deadline back from `restored_timers`. No server change. Details: `plan/handoff/durable-turns.md`.
 - touches: DASH harness `runtime/runtime.py` (safe points ~1969, ~2213-2238), `session_binding.py` (~4804-4875, ~5492), `model_wait.py`, `program_sleep.py`, `sessions.py`.
 - done when: a test sleeps 1 h mid-turn on a simulated clock; the session is unloaded (not in the worker's memory), `kill -9` of the worker, the turn resumes on another worker at the deadline, never early; suites green; G2 closed in #93480.
