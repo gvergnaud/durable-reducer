@@ -98,12 +98,20 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: L03b.
 
 ### L03d · bench: controller and worker out of the client's process (absorbs T08)
-- status: doing
+- status: doing · durable part works (DASH bbb16aa400c2 stub.py, 42dd21b52264 fixture helpers, next commit worker_proc + `BENCH_WORKER_PROCESSES`): vibebot_day 4×3 with 2 worker processes 12/12 turns, 128 tool calls merged; sleepers 20×15 s 20/20, wake late p50 35 ms, worker RSS 865 MB for 2 processes. Temporal workers cannot leave the process yet → L03e. VM measurements (10 000 sleepers, many_sessions N = 1, 2, 4) wait for L03e so both backends run the same way
 - goal: the bench's worker runs in N processes of its own (sessions spread by the server's leases on durable, by the task queue on Temporal), the controller stays with the clients, as in prod the controller and workers are apart; so the clients' polls and the controller no longer starve the worker. Then sleepers at 10 000 on the VM, the RSS gap of L03a in the worker process alone, and T08's many_sessions at N = 1, 2, 4.
 - design: the stub model and its counters move to `tests/workloads/stub.py` (importable); `tests/workloads/worker_proc.py <spec.json>` installs the stub, builds the same workflow (name, control-plane binding with the fixture's signing key) and runs a durable worker or a Temporal worker until SIGTERM, then writes its counters; the fixture gets `external_workers=N` (starts none itself, hands out the spec); the bench merges the workers' counters.
 - touches: DASH bench, `tests/workloads/`, `session_api_fixture.py`, `support/durable_session_backend.py`.
 - done when: `BENCH_WORKER_PROCESSES=N` runs vibebot_day and sleepers on both backends with the same transcripts as in-process; VM sleepers 10 000 on both, no timeouts from the bench itself; worker RSS per sleeping session for both; many_sessions at N = 1, 2, 4 on the VM in #93480.
 - depends on: L03a.
+
+### L03e · bench: Temporal workers in processes of their own
+- status: todo
+- found: a Temporal worker process fails its event activities ("Workflow event context is unavailable": the fixture's `real_workflow_events_bridge` is an in-process EventContext publisher) and the dev server refuses the `OtelTraceId` search attribute the worker sets.
+- goal: a cross-process events bridge (the worker process's EventContext publisher posts to a small endpoint of the fixture, which feeds `FakeWorkflowEventsClient` as the in-process bridge does) and the search attribute registered on the dev server.
+- touches: DASH `tests/support/local_events_bridge.py`, `external_workers.py`, `workloads/worker_proc.py`, bench `_environment`.
+- done when: `BENCH_WORKER_PROCESSES=2` runs vibebot_day and sleepers on Temporal with the same transcript as in-process.
+- depends on: L03d.
 
 ### L03b · workloads: routines and trigger bursts
 - status: done · DASH b215914ed598 (`lockstep` field, message-started turns polled). Mac full: routines 300/300 both after R02 (D faster, see R02). triggers (200 sessions, one message to all at once, 5 times): both 1 000/1 000, same transcript, but D slower: send p50 2.6 s vs 1.1 s, turn p50 89 vs 59 s, throughput 1.48 vs 2.49 turns/s, CPU/turn 783 vs 434 ms (one bench process; the 24-session gap of many_sessions, larger) → open, measure again once L03d splits the bench
