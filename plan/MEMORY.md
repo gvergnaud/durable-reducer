@@ -126,3 +126,5 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - bise page `durable-arch-review` v5: the architecture and the plan this list comes from.
 - #93480 body is shared with durable-synthesis: fetch fresh, edit, then diff against a second fresh fetch before `gh pr edit` (only your lines must differ).
 - Bench turn ids: `SessionClient.run_turn` events carry the turn as `event.payload.turn.id` (no `turn_id` attribute); model requests carry `request.turn_id`. Awaited commits are timed per `HostedContext.key`, in the bench's process only (not with BENCH_WORKER_PROCESSES).
+- DR: never run `cargo fmt` either: the tree is not rustfmt-clean, it rewraps untouched files (engine.rs, model.rs, hosted.rs, timers.rs). Format by hand.
+- DR simulation: `SIM_SEEDS=3000 cargo test --release -p durable-engine --test simulation` ≈ 60 s on the Mac (both backends). Mutants go through `SimDbFaults` fields (test-only sim store), not production code.

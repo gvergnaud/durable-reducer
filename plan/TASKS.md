@@ -166,11 +166,15 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: L05.
 
 ### L07 · deterministic simulation: crashes at every commit point
-- status: todo
-- goal: extend the engine simulation (simulated clock, network, disk) so each seed can crash a node or a worker at every commit point and every fsync, seeded and replayable (`SIM_SEED=<n>` reruns one exactly), including hosted entities (leases, inbox, commits, timers, ephemeral events).
+- status: done (split 4 Dec: the hosted part is L07b) · DR e3adf45: 3 000 seeds of both simulations (file WAL on a simulated disk; 3 nodes on a simulated shared database) green in 58 s; `a_store_without_its_fence_fails_within_10_seeds` (SimDbFaults.skip_fence: a deposed leader's append overwrites the log) fails at seed 1 with "two writers committed" and replays to the same failure; `same_seed_same_run` already held.
 - touches: DR `crates/engine/tests/simulation.rs`, `simstore.rs`.
-- done when: 3 000 seeds per backend green; a mutant (skip the lease fence) fails within 10 seeds; a failing seed replays identically.
-- depends on: T04.
+
+### L07b · simulation: hosted entities
+- status: todo
+- goal: the simulation also drives hosted entities: workers that claim leases, poll the inbox, commit with the lease token (state patches, events, update results, timers), renew and lose leases, crash between commits; the oracle checks each acked send/update applied once, no commit from a lost lease, timers fire once and never early, events seen only once durable.
+- touches: DR `crates/engine/tests/simulation.rs` (a hosted reducer next to `acct`).
+- done when: 3 000 seeds per backend green with hosted entities on; a mutant that skips the lease-token check on commit fails within 10 seeds; a failing seed replays identically.
+- depends on: L07.
 
 ### L08 · history checker (Elle-style)
 - status: todo
