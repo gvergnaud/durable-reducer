@@ -152,7 +152,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: L05a, L03d.
 
 ### L05c · why the p95 turns were slow
-- status: todo
+- status: done · DASH 2dd0aff4375b: the bench's `turn_breakdown` (slowest 5 % vs median turns: model time to first token, awaited commits, rest, loop late, GC) and loop.py's table 'where the slow turns went' per row. vibebot_day 4 turns, model 50 ms: p95 393 ms = model 151 + commits 2 + rest 240 (loop late 2, GC 5).
 - goal: per turn, time split into model, tools, awaited commits, queueing (waiting for the event loop), GC pauses; the p95 turns' breakdown in the row.
 - touches: DASH bench (per-turn spans).
 - done when: each row of `loop` carries the p95 turns' breakdown.

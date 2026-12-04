@@ -125,3 +125,4 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - bise page `agent-sdk-durable` (latest v10, HTML in durable-proto's `$TMPDIR/agent-sdk-durable-v10.html`): results for Gabriel.
 - bise page `durable-arch-review` v5: the architecture and the plan this list comes from.
 - #93480 body is shared with durable-synthesis: fetch fresh, edit, then diff against a second fresh fetch before `gh pr edit` (only your lines must differ).
+- Bench turn ids: `SessionClient.run_turn` events carry the turn as `event.payload.turn.id` (no `turn_id` attribute); model requests carry `request.turn_id`. Awaited commits are timed per `HostedContext.key`, in the bench's process only (not with BENCH_WORKER_PROCESSES).
