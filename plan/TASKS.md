@@ -192,7 +192,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - touches: DR `packages/python`, `crates/engine/examples`.
 
 ### L09b · property-based tests: engine
-- status: todo
+- status: done · DR 42a92d1 + ccb3184: `crates/engine/tests/properties.rs` (seeded loops, `PROP_SEED` replays, no new dependency): a retried send or update is enqueued once and answered with its first seq; any arm/re-arm/cancel sequence with restarts, paged through a window of 1-5 or held whole, fires each live timer once, never early (10 000 cases each, 1.7 s; mutants SKIP_SEND_DEDUP and EARLY_TIMERS_MS caught). `packages/python/tests/test_commit_queue_properties.py` (hypothesis, 10 000 interleavings, 12 s): changes reach the server in call order once, alone ones alone, futures follow their group, nothing lands behind a failed group; seeded bugs (no `_fail_pending`, one big group) caught.
 - goal: proptest for the commit queue order (grouped commits land in call order, each acked once durable), idempotency windows (a retried send or update inside the window is answered, never applied twice), the timer index paging (any arm/cancel sequence pages every due timer once, in order).
 - touches: DR `crates/engine` (proptest), `packages/python/tests` (the commit queue).
 - done when: each property runs 10 000 cases in CI time; one seeded bug in each is caught.
