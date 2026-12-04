@@ -130,3 +130,5 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - DR simulation: `SIM_SEEDS=3000 cargo test --release -p durable-engine --test simulation` ≈ 60 s on the Mac (both backends). Mutants go through `SimDbFaults` fields (test-only sim store), not production code.
 - DR engine mutants: feature `mutants` (on only through the engine's own dev-dependency), thread-local switches in `engine::mutants` (SKIP_LEASE_TOKEN, SKIP_HOSTED_VERSION); simulation helper `mutant_failures(&[..])` runs 10 seeds per backend and replays the first failure.
 - A hosted owner can get `NotFound` on commit after a failover: the deposed leader granted a lease on an entity whose first send never became durable. Treat it as a lost lease.
+- Python JSON equality traps: `True == 1`, `1 == 1.0`, also nested (`[True] == [1]`). Compare JSON with types (`_patch._same`) or `json.dumps(sort_keys=True)` in tests.
+- DR python tests: `packages/python/.venv/bin/python -m pytest -q -p no:cacheprovider tests/` (40 tests, ~30 s); hypothesis installed there; `PATCH_CASES` sets the patch property's case count.

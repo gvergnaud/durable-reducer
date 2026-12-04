@@ -187,12 +187,16 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - done when: both tests pass with the checker; a mutant (reads served from a follower's applied but not yet durable state) is caught.
 - depends on: L08.
 
-### L09 · property-based tests
+### L09 · property-based tests: state patches
+- status: done (split 4 Dec: the engine properties are L09b) · DR 5800df4: `packages/python/tests/test_patch_properties.py` (hypothesis): 10 000 pairs of nearby JSON states (nested lists and dicts, long strings with 1- to 4-byte characters, edits anywhere); the Python patch turns old into new in Python and through the Rust `StatePatch::apply` (`crates/engine/examples/apply_patches.rs`), 13 s. Seeded bug (a splice one character off) caught. **Found a real bug**: `_same` used Python equality inside lists and dicts, so `true`→`1` (or `1`→`1.0`) nested in a state sent no change and the server kept the old value; fixed (JSON types compared after Python's ==), 0.75 → 0.93 ms per diff on a 648 KB state.
+- touches: DR `packages/python`, `crates/engine/examples`.
+
+### L09b · property-based tests: engine
 - status: todo
-- goal: proptest for state patches (diff then apply = target, splice and list ops), the commit queue order, idempotency windows, the timer index paging, and the Python `_patch.py` against the Rust apply.
-- touches: DR `crates/engine` (proptest), `packages/python/tests` (hypothesis).
+- goal: proptest for the commit queue order (grouped commits land in call order, each acked once durable), idempotency windows (a retried send or update inside the window is answered, never applied twice), the timer index paging (any arm/cancel sequence pages every due timer once, in order).
+- touches: DR `crates/engine` (proptest), `packages/python/tests` (the commit queue).
 - done when: each property runs 10 000 cases in CI time; one seeded bug in each is caught.
-- depends on: L07.
+- depends on: L09.
 
 ### L10 · wire fuzzing
 - status: todo
