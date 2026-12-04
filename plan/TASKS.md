@@ -41,7 +41,7 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 - depends on: nothing.
 
 ### T03 · rerun HA after phase A changes
-- status: todo
+- status: done · DR 5a37c4a (tests only): `failover.rs` kill -9 of the leader ×6 → writes again p50 1 597 ms, max 1 610; SIGTERM 84-186 ms; Postgres restart 798 ms; `standby.rs` promoted in 663 ms, 4 233 acked before the kill, 7 180 in all, none lost or applied twice; #93480 failover rows updated
 - goal: prove the 3-node failover and the standby failover still hold after G5 and G8.
 - touches: DR (tests only).
 - done when: `failover.rs` (kill -9 of the leader ×6, 2 SIGTERM, Postgres restart) and `standby.rs` pass; times recorded in #93480's failover row.
