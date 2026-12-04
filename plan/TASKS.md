@@ -90,7 +90,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: L02.
 
 ### R02 · a routine's wait is lost after a few unloads (found by L03b)
-- status: doing
+- status: done · DASH 55a81e9fd9c9. Cause: a model `wait` whose timer fired while the Session was out of memory ran again with no time left and took nothing back, so the fired timer stayed in the state; after a few reloads a new turn's wait of the same length (to the ms) took it back and waited for a fire already delivered. Fix: `execution._expire_restored_timers` drops restored timers no wait took back at the first commit after a restore (forget fired, disarm unfired); `_dispatch` also leaves items that arrive while the run closes to leave memory to the next owner. Test `test_a_fired_timer_no_wait_took_back_is_dropped_at_the_next_commit`. routines 10×10 (unload 3 s): 100/100, wake late p50/p99 53/323 ms (was 5 timeouts, then a full hang at 10 runs). Full routines Mac: D 300/300 vs T 300/300, throughput 2.35 vs 2.09 turns/s, CPU/turn 279+26 vs 345+78 ms, wake late p50 51 vs 102 ms. 9 durable suites green
 - found: `routines` on durable, 10 sessions × 5 runs, wait 8 s, unload after 3 s idle: runs 0-3 wake 65 ms late (p50), but 5 of 50 later runs (turn 3, 4) never wake: the model is called again only ~300 s later and the client times out. Full Mac run: 55/300 timeouts, all at turn 2. Temporal: 300/300.
 - goal: find why a kept timer stops firing after repeated Continue-As-New/reload (T01/T04 adoption? a timer key reused? a disarm landing after the re-arm?), fix it at the root, with a test that runs many wait → unload → reload cycles.
 - touches: DASH `sessions.py` (arm/disarm/forget, restored timers), harness `hosts/execution.py`; maybe DR server timers.
@@ -105,7 +105,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: L03a.
 
 ### L03b · workloads: routines and trigger bursts
-- status: doing
+- status: done · DASH b215914ed598 (`lockstep` field, message-started turns polled). Mac full: routines 300/300 both after R02 (D faster, see R02). triggers (200 sessions, one message to all at once, 5 times): both 1 000/1 000, same transcript, but D slower: send p50 2.6 s vs 1.1 s, turn p50 89 vs 59 s, throughput 1.48 vs 2.49 turns/s, CPU/turn 783 vs 434 ms (one bench process; the 24-session gap of many_sessions, larger) → open, measure again once L03d splits the bench
 - goal: `routines` (sessions woken by a timer every N minutes, a cron), `triggers` (a webhook burst fanned out to many sessions: Slack/GitHub/Linear shapes).
 - touches: DASH `tests/workloads/`, bench.
 - done when: each runs on both backends with the same transcript.
