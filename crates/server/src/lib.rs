@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -234,6 +234,34 @@ pub fn now_ms() -> Millis {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as Millis
+        + CLOCK_AHEAD_MS.load(Ordering::SeqCst)
+}
+
+/// How far a dev clock was moved ahead (`POST /v1/dev/clock`): tests of long
+/// timers jump days in seconds. Only ever forward, like a real clock.
+static CLOCK_AHEAD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this process serves `POST /v1/dev/clock` (`DURABLE_DEV_CLOCK=1`).
+fn dev_clock() -> bool {
+    std::env::var("DURABLE_DEV_CLOCK").as_deref() == Ok("1")
+}
+
+#[derive(Deserialize)]
+struct ClockBody {
+    advance_ms: u64,
+}
+
+async fn advance_clock(State(s): State<Arc<Shared>>, Json(b): Json<ClockBody>) -> Response {
+    if !dev_clock() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "code": "not_found", "message": "no dev clock: start with DURABLE_DEV_CLOCK=1" })),
+        )
+            .into_response();
+    }
+    CLOCK_AHEAD_MS.fetch_add(b.advance_ms, Ordering::SeqCst);
+    s.changed.notify_waiters();
+    Json(json!({ "now_ms": now_ms() })).into_response()
 }
 
 const MAX_WAIT_MS: u64 = 30_000;
@@ -797,6 +825,7 @@ where
 fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/dev/clock", post(advance_clock))
         .route("/v1/send", post(send))
         .route("/v1/update", post(update))
         .route("/v1/update/{id}", get(update_status))

@@ -81,7 +81,9 @@ def test_an_entity_sleeping_on_a_timer_leaves_the_cache_and_wakes_from_its_snaps
         wait_until("the deposit to be cached", lambda: worker.cached_entities == ["account/sleeper"])
         loaded = worker.stats.rehydrations
         wait_until("the idle entity to leave the cache", lambda: worker.cached_entities == [], timeout_s=5)
-        assert worker.stats.idle_evictions == 1 and worker.stats.snapshots_sent == 1
+        # The state leaves the cache first, then goes to the server as a snapshot.
+        wait_until("its snapshot to be handed over", lambda: worker.stats.snapshots_sent == 1, timeout_s=5)
+        assert worker.stats.idle_evictions == 1
         view = sleeper.inspect()
         assert view is not None and len(view["timers"]) == 1, "the timer waits on the server, not in the worker"
         wait_until("the timer to wake the entity", lambda: worker.cached_entities == ["account/sleeper"], timeout_s=10)

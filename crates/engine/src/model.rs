@@ -550,6 +550,9 @@ pub struct Activation {
     /// `poll_inbox`) until it releases it or stops renewing.
     #[serde(default)]
     pub hosted: bool,
+    /// The server's clock when it granted the lease.
+    #[serde(default)]
+    pub now_ms: Millis,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -676,6 +679,10 @@ pub struct InboxPoll {
 pub struct InboxBatch {
     pub items: Vec<Item>,
     pub lease_expires_at: Millis,
+    /// The server's clock when it answered: the owner's clock for the
+    /// entity, as a Temporal Workflow's time is the server's.
+    #[serde(default)]
+    pub now_ms: Millis,
 }
 
 /// One event read from an entity's log. `cursor` orders durable and

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -106,6 +107,8 @@ class HostedContext:
             self._queue.put_nowait(_item(raw))
         self.lost = asyncio.Event()
         self.ended = False
+        self._clock_ahead_ms = 0
+        self._follow_clock(act.get("now_ms"))
         self._pending: List[tuple[Dict[str, Any], "asyncio.Future[int]"]] = []
         self._flusher: Optional["asyncio.Task[None]"] = None
         self.commits_sent = 0
@@ -114,6 +117,15 @@ class HostedContext:
     @property
     def key(self) -> str:
         return f"{self.type}/{self.id}"
+
+    def now_ms(self) -> int:
+        """The server's clock, as of its last reply: the entity's time (a Temporal Workflow's time is the
+        server's). Its timers fire by this clock."""
+        return int(time.time() * 1000) + self._clock_ahead_ms
+
+    def _follow_clock(self, server_now_ms: Optional[int]) -> None:
+        if server_now_ms:
+            self._clock_ahead_ms = server_now_ms - int(time.time() * 1000)
 
     async def items(self) -> AsyncIterator[InboxItem]:
         """The inbox, in order, as it arrives: delivered items not consumed by
@@ -496,7 +508,9 @@ class Host:
                     return
                 await asyncio.sleep(0.2)
                 continue
-            for item in json.loads(raw)["items"]:
+            batch = json.loads(raw)
+            ctx._follow_clock(batch.get("now_ms"))
+            for item in batch["items"]:
                 if item["seq"] > ctx._delivered:
                     ctx._delivered = item["seq"]
                     ctx._queue.put_nowait(_item(item))

@@ -390,6 +390,7 @@ impl Engine {
             snapshot_required,
             lease_expires_at: expires_at,
             hosted,
+            now_ms: now,
         };
         self.leases.insert(
             key,
@@ -750,6 +751,7 @@ impl Engine {
         Ok(InboxBatch {
             items,
             lease_expires_at: lease.expires_at,
+            now_ms: now,
         })
     }
 
