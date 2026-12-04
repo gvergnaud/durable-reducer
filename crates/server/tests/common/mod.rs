@@ -121,6 +121,7 @@ pub async fn worker(client: Client, name: String, stop: Arc<AtomicBool>) {
                 schema: 1,
                 state: serde_json::to_value(&next).unwrap(),
             }),
+            state_patch: None,
             hosted: false,
             eager: None,
         };

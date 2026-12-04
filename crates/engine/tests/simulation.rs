@@ -1242,6 +1242,7 @@ impl<B: Backend> Sim<B> {
                 schema: 1,
                 state: serde_json::to_value(&next).unwrap(),
             }),
+            state_patch: None,
             hosted: false,
             // Half the commits claim their effects for this worker.
             eager: self.chance(0.5).then(|| EagerClaim {

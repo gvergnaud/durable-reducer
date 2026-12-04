@@ -546,6 +546,7 @@ impl Engine {
                 outcome: req.outcome,
                 outcome_hash: req.outcome_hash,
                 snapshot,
+                patch: None,
                 hosted: false,
             }],
             CommitReply {
@@ -612,6 +613,14 @@ impl Engine {
         }
         self.validate_outcome(&req.outcome)?;
         let version = e.version + 1;
+        if req.state.is_some() && req.state_patch.is_some() {
+            return Err(EngineError::Invalid(
+                "a commit carries a state or a state patch, not both".into(),
+            ));
+        }
+        if let Some(patch) = &req.state_patch {
+            self.check_patch(e, patch)?;
+        }
         let snapshot = self.snapshot_of(version, req.state)?;
         Ok(Plan::with(
             vec![Record::Committed {
@@ -623,6 +632,7 @@ impl Engine {
                 outcome: req.outcome,
                 outcome_hash: req.outcome_hash,
                 snapshot,
+                patch: req.state_patch,
                 hosted: true,
             }],
             CommitReply {
@@ -663,6 +673,23 @@ impl Engine {
             return Err(EngineError::Invalid(
                 "an entity cannot terminate itself: end it".into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a patch that does not apply to the stored state, or whose result
+    /// is over the state limit: its record must apply on every replay.
+    fn check_patch(&self, e: &Entity, patch: &StatePatch) -> Result<(), EngineError> {
+        let base = e.snapshot.as_ref().ok_or_else(|| {
+            EngineError::Invalid("a state patch needs a stored state to apply to".into())
+        })?;
+        let mut state = base.state.clone();
+        patch
+            .apply(&mut state)
+            .map_err(|why| EngineError::Invalid(format!("state patch does not apply: {why}")))?;
+        let size = serde_json::to_vec(&state).map_or(usize::MAX, |v| v.len());
+        if size > self.cfg.max_state_bytes {
+            return Err(EngineError::TooLarge(format!("state is {size} bytes")));
         }
         Ok(())
     }
@@ -1280,6 +1307,7 @@ impl Engine {
                 outcome,
                 outcome_hash,
                 snapshot,
+                patch,
                 hosted,
             } => {
                 if hosted {
@@ -1291,6 +1319,7 @@ impl Engine {
                         through_seq,
                         outcome,
                         snapshot,
+                        patch,
                     )
                 } else {
                     self.apply_commit(
@@ -1485,6 +1514,7 @@ impl Engine {
         through_seq: u64,
         outcome: Outcome,
         snapshot: Option<Snapshot>,
+        patch: Option<StatePatch>,
     ) {
         let retention = self.cfg.event_retention;
         let e = self
@@ -1503,6 +1533,15 @@ impl Engine {
             e.snapshot = Some(s);
             e.log.clear();
             e.log_bytes = 0;
+        }
+        if let Some(patch) = patch {
+            // Checked when decided: a recorded patch always applies.
+            let s = e.snapshot.as_mut().expect("a patch applies to a stored state");
+            patch
+                .apply(&mut s.state)
+                .expect("a recorded state patch applies");
+            s.version = version;
+            s.schema = patch.schema;
         }
         for data in outcome.events.iter().cloned() {
             let seq = e.next_event_seq;

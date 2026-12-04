@@ -411,6 +411,10 @@ pub enum Record {
         outcome_hash: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<Snapshot>,
+        /// A hosted owner's state change, applied to the stored state: the
+        /// record holds the change, the checkpoint the whole state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch: Option<StatePatch>,
         /// An owner commit of a hosted entity: the owner keeps its lease, and
         /// the commit may consume no item.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -490,6 +494,12 @@ pub struct CommitRequest {
     /// The state after the transition, sent when a snapshot is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<StateBlob>,
+    /// A hosted owner's state change as a patch of its last stored state, in
+    /// place of `state`: what a commit writes is the change, not the whole
+    /// state again. The patch is the commit's record; the full state is
+    /// written at the next checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_patch: Option<StatePatch>,
     /// An owner commit of a hosted entity (see `Activation::hosted`).
     #[serde(default)]
     pub hosted: bool,
@@ -497,6 +507,83 @@ pub struct CommitRequest {
     /// schedules itself, claimed in the same call (see `CommitReply::effects`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eager: Option<EagerClaim>,
+}
+
+/// A change to a JSON state: its operations apply in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatePatch {
+    pub schema: u32,
+    pub ops: Vec<PatchOp>,
+}
+
+/// One change at `path`: object keys as strings, array positions as numbers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PatchOp {
+    /// Replace the value at `path`, or add the key to its object. An empty
+    /// path replaces the whole state.
+    Set { path: Vec<Json>, value: Json },
+    /// Push `values` at the end of the array at `path`.
+    Append { path: Vec<Json>, values: Vec<Json> },
+    /// Remove the key at `path` from its object.
+    Remove { path: Vec<Json> },
+}
+
+impl StatePatch {
+    /// Apply the operations to `state` in order. On an error `state` may be
+    /// changed in part: apply to a value you can drop.
+    pub fn apply(&self, state: &mut Json) -> Result<(), String> {
+        for op in &self.ops {
+            match op {
+                PatchOp::Set { path, value } => match path.split_last() {
+                    None => *state = value.clone(),
+                    Some((last, parent)) => match (walk(state, parent)?, last) {
+                        (Json::Object(map), Json::String(key)) => {
+                            map.insert(key.clone(), value.clone());
+                        }
+                        (Json::Array(items), Json::Number(n)) => {
+                            let slot = n
+                                .as_u64()
+                                .and_then(|i| items.get_mut(i as usize))
+                                .ok_or_else(|| format!("no item {n} to set"))?;
+                            *slot = value.clone();
+                        }
+                        _ => return Err(format!("cannot set {last} here")),
+                    },
+                },
+                PatchOp::Append { path, values } => match walk(state, path)? {
+                    Json::Array(items) => items.extend(values.iter().cloned()),
+                    _ => return Err("append needs an array".into()),
+                },
+                PatchOp::Remove { path } => match path.split_last() {
+                    Some((Json::String(key), parent)) => match walk(state, parent)? {
+                        Json::Object(map) => {
+                            map.remove(key);
+                        }
+                        _ => return Err("remove needs an object".into()),
+                    },
+                    _ => return Err("remove needs an object key".into()),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+fn walk<'a>(mut at: &'a mut Json, path: &[Json]) -> Result<&'a mut Json, String> {
+    for key in path {
+        at = match (at, key) {
+            (Json::Object(map), Json::String(k)) => {
+                map.get_mut(k).ok_or_else(|| format!("no key {k}"))?
+            }
+            (Json::Array(items), Json::Number(n)) => n
+                .as_u64()
+                .and_then(|i| items.get_mut(i as usize))
+                .ok_or_else(|| format!("no item {n}"))?,
+            (_, k) => return Err(format!("cannot step into {k}")),
+        };
+    }
+    Ok(at)
 }
 
 /// Who claims work eagerly, and which effect or entity types it serves.

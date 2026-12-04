@@ -68,9 +68,83 @@ fn commit(
         outcome,
         outcome_hash: String::new(),
         state: state.map(|state| StateBlob { schema: 1, state }),
+        state_patch: None,
         hosted: true,
         eager: None,
     }
+}
+
+fn patched(act: &Activation, base: u64, ops: serde_json::Value) -> CommitRequest {
+    CommitRequest {
+        state: None,
+        state_patch: Some(StatePatch {
+            schema: 1,
+            ops: serde_json::from_value(ops).unwrap(),
+        }),
+        ..commit(act, base, act.through_seq, Outcome::default(), None)
+    }
+}
+
+#[test]
+fn a_state_patch_changes_the_stored_state_and_survives_a_restart() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        commit(
+            &a,
+            0,
+            a.through_seq,
+            Outcome::default(),
+            Some(json!({"history": [1], "turn": "a", "gone": true})),
+        ),
+    );
+    core.run(plan).unwrap();
+    // Only the change is recorded: two more items, a new value, a removed key.
+    let plan = core.engine.decide_commit(
+        2,
+        patched(
+            &a,
+            1,
+            json!([
+                {"op": "append", "path": ["history"], "values": [2, 3]},
+                {"op": "set", "path": ["turn"], "value": "b"},
+                {"op": "remove", "path": ["gone"]},
+            ]),
+        ),
+    );
+    assert_eq!(core.run(plan).unwrap().version, 2);
+    let Record::Committed { snapshot, patch, .. } = core.records.last().unwrap() else {
+        panic!("a commit record");
+    };
+    assert!(snapshot.is_none() && patch.is_some(), "the record holds the change");
+    let expected = json!({"history": [1, 2, 3], "turn": "b"});
+    let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
+    assert_eq!((stored(&core).version, stored(&core).state), (2, expected.clone()));
+    let restarted = core.restart();
+    assert_eq!(stored(&restarted).state, expected);
+}
+
+#[test]
+fn a_state_patch_that_does_not_apply_is_refused_and_records_nothing() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        patched(&a, 0, json!([{"op": "set", "path": ["n"], "value": 1}])),
+    );
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))), "no stored state yet");
+    let plan = core.engine.decide_commit(
+        1,
+        commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"n": 1}))),
+    );
+    core.run(plan).unwrap();
+    let records = core.records.len();
+    let plan = core.engine.decide_commit(
+        2,
+        patched(&a, 1, json!([{"op": "append", "path": ["n"], "values": [2]}])),
+    );
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))), "n is no array");
+    assert_eq!(core.records.len(), records);
+    assert_eq!(core.engine.status(&session()).unwrap().version, 1);
 }
 
 fn start_core() -> (Core, Activation) {

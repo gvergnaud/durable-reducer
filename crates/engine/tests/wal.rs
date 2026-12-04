@@ -146,6 +146,7 @@ fn commit_for(act: &Activation) -> CommitRequest {
         outcome: Outcome::default(),
         outcome_hash: "h".into(),
         state: None,
+        state_patch: None,
         hosted: false,
         eager: None,
     }
