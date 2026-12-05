@@ -43,7 +43,7 @@ Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest 
 - depends on: none.
 
 ### R05 · sleepers: durable turns time out after waking, 255 vs 90 KB per sleeping session
-- status: todo
+- status: doing · timeouts: a bench bug, not durable's. The stub model counted its calls per turn in its own process; a Session that left memory mid-turn resumes in any worker process, where the count started at 0, so the stub asked for its 60 s wait again (wakes 60 s late for ~25 % on the Mac, 120 s timeouts on the VM with 4 workers). Restores were right (traced: 229/229 with the `self.wait` pending). Fix DASH b8bbaef33632: the stub also reads its earlier calls from the request. sleepers 150 × 2 worker processes, Mac: 150/150, wake late p50/p95/max 50/235/333 ms. Left: worker memory per sleeping session 838 KB vs Temporal 138 KB; re-run on the VM
 - goal: 109-139 of 300 durable turns time out after waking (likely R02: re-check on the latest first), and a sleeping session stores 255 KB vs Temporal's 90. Fix both.
 - touches: DASH, maybe DR.
 - done when: sleepers 300/300 on durable on the VM, stored KB per sleeping session at or below Temporal's (or the gap explained); the rows in #93480 updated.
