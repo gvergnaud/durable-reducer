@@ -59,6 +59,7 @@ Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest 
 - depends on: none.
 
 ## Phase A: close the durability gaps (G1 to G9)
+- VM 3 runs (PoC 872b80e + backoff, DR 0da6db7): routines median 451 vs 444 s (+1.5 %, even; was 219 vs 133). burst run 3 with the 1 s model (equal work): turn p50 3 586 vs 4 040 ms, wall 36.5 vs 39.8 s (durable 11 % faster). triggers: 1 000/1 000 turns in run 2 only (1 450 vs 1 310 s); runs 1 and 3 left 343 and 361 first turns on durable timing out (`turn 0: TimeoutError`), Temporal 924 and 1 000. Left: triggers' first-turn timeouts at 1 000 sessions on the VM, with the current DR (the VM still runs 0da6db7).
 
 ### T01 · G2 part 1: timer deadlines survive a rerun
 - status: done · DASH 28fc128c0cb0: `test_durable_waits.py` 5 pass (3-day sleep rerun by the next owner keeps its first deadline; a timer fired while unowned ends the rerun wait at once); 8 durable suites green
