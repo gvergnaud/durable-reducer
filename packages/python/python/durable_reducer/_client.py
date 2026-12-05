@@ -200,6 +200,11 @@ class Client:
     def health(self) -> Dict[str, Any]:
         return cast(Dict[str, Any], json.loads(self._native.health()))
 
+    def deployment_liveness(self, deployment: str) -> Dict[str, Any]:
+        """Whether workers of ``deployment`` poll: ``{"state": "active" | "inactive" | "unknown" |
+        "not_found", "last_seen_ms": ...}`` (workers announce it with ``Host(deployment=...)``)."""
+        return cast(Dict[str, Any], json.loads(self._native.deployment_liveness(deployment)))
+
 
 class AsyncEntityHandle:
     """``EntityHandle`` for asyncio: each call runs in a thread of its client's
@@ -269,6 +274,11 @@ class AsyncClient:
 
     def entity(self, entity: Union[Entity[Any], str], id: str) -> AsyncEntityHandle:
         return AsyncEntityHandle(self._client.entity(entity, id), self._pool)
+
+    async def deployment_liveness(self, deployment: str) -> Dict[str, Any]:
+        return await asyncio.get_running_loop().run_in_executor(
+            self._pool, self._client.deployment_liveness, deployment
+        )
 
 
 class DevServer:

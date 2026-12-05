@@ -56,10 +56,13 @@ struct NativeClient {
 #[pymethods]
 impl NativeClient {
     #[new]
-    #[pyo3(signature = (url, retry_for_ms = 30_000))]
-    fn new(url: String, retry_for_ms: u64) -> Self {
+    #[pyo3(signature = (url, retry_for_ms = 30_000, deployment = None, build = None))]
+    fn new(url: String, retry_for_ms: u64, deployment: Option<String>, build: Option<String>) -> Self {
         Self {
-            inner: Client::new(url).with_retry_for(Duration::from_millis(retry_for_ms)),
+            inner: Client::new(url)
+                .with_retry_for(Duration::from_millis(retry_for_ms))
+                .with_deployment(deployment)
+                .with_build(build),
             aborts: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -73,6 +76,13 @@ impl NativeClient {
 
     fn health(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| runtime().block_on(self.inner.health()))
+            .map(|v| to_json(&v))
+            .map_err(err)
+    }
+
+    /// Returns `Liveness` JSON: whether workers of `deployment` poll.
+    fn deployment_liveness(&self, py: Python<'_>, deployment: String) -> PyResult<String> {
+        py.detach(|| runtime().block_on(self.inner.deployment_liveness(&deployment)))
             .map(|v| to_json(&v))
             .map_err(err)
     }

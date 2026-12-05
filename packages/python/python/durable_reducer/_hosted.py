@@ -436,9 +436,13 @@ class Host:
     """Inbox long-poll, which renews the lease: keep it well under the lease TTL (10 s by default)."""
     retry_for_ms: int = 30_000
     log: Optional[Callable[[str, Dict[str, Any]], None]] = None
+    deployment: Optional[str] = None
+    """Sent with every poll: the server's worker registry answers whether it is alive."""
+    build: Optional[str] = None
+    """Sent with every hosted poll: this host takes only the entities routed to its build."""
 
     def __post_init__(self) -> None:
-        self._client = NativeClient(self.url, self.retry_for_ms)
+        self._client = NativeClient(self.url, self.retry_for_ms, self.deployment, self.build)
         self._owned: Dict[str, "asyncio.Task[None]"] = {}
         self._works: Dict[str, "asyncio.Task[None]"] = {}
         self._running = False

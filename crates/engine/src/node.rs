@@ -461,6 +461,23 @@ impl Core {
         self.run(|e| e.decide_builds(current, ramp, retire))
     }
 
+    /// Worker registry: a worker of `deployment` polled (a record at most
+    /// once a minute per deployment).
+    pub fn worker_seen(&mut self, now: Millis, deployment: &str) -> Gated<()> {
+        if let Err(e) = self.check() {
+            return Gated::now(Err(e));
+        }
+        if self.engine.note_seen(now, deployment) {
+            return self.run(|e| Ok(e.decide_seen(now, deployment)));
+        }
+        Gated { lsn: 0, result: Ok(()) }
+    }
+
+    /// Whether workers of `deployment` poll (the reaper's question).
+    pub fn liveness(&mut self, now: Millis, deployment: &str) -> Gated<Liveness> {
+        self.read(|e| e.liveness(now, deployment))
+    }
+
     pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Gated<InboxBatch> {
         flatten(self.read_on(&req.entity, |e| e.poll_inbox(now, req)))
     }
@@ -837,6 +854,14 @@ impl<S: Store> Node<S> {
         retire: Vec<String>,
     ) -> Result<Builds, NodeError> {
         self.exec(|c| c.set_builds(current, ramp, retire))
+    }
+
+    pub fn worker_seen(&mut self, now: Millis, deployment: &str) -> Result<(), NodeError> {
+        self.exec(|c| c.worker_seen(now, deployment))
+    }
+
+    pub fn liveness(&mut self, now: Millis, deployment: &str) -> Result<Liveness, NodeError> {
+        self.exec(|c| c.liveness(now, deployment))
     }
 
     pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Result<InboxBatch, NodeError> {

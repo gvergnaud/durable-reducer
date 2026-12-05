@@ -631,6 +631,33 @@ pub struct Durable {
     /// Build routing of hosted entities (`Record::Builds`).
     #[serde(default, skip_serializing_if = "Builds::is_default")]
     pub builds: Builds,
+    /// Worker registry: when a worker of each deployment last polled, as
+    /// recorded (at most once a minute each, `Record::WorkersSeen`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deployments: BTreeMap<String, Millis>,
+}
+
+/// Whether workers of a deployment poll, as the reaper asks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Liveness {
+    pub state: LivenessState,
+    /// When a worker of it last polled (active and inactive only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<Millis>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LivenessState {
+    /// Never seen: no worker of it ever polled this cluster.
+    NotFound,
+    /// The leader started too recently to tell: a live worker may not have
+    /// polled it yet.
+    Unknown,
+    /// Seen before, not within the last three lease periods.
+    Inactive,
+    /// A worker of it polled within the last three lease periods.
+    Active,
 }
 
 /// A send to an entity of another shard, waiting in its sender's outbox.
@@ -783,6 +810,10 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         retire: Vec<String>,
     },
+    /// Worker registry: workers of these deployments polled at these times.
+    WorkersSeen {
+        seen: Vec<(String, Millis)>,
+    },
 }
 
 impl Record {
@@ -794,6 +825,7 @@ impl Record {
             | Record::TimersPaged { .. }
             | Record::OutboxDelivered { .. }
             | Record::Builds { .. }
+            | Record::WorkersSeen { .. }
             | Record::EffectCompleted { .. }
             | Record::EffectFailed { .. } => vec![],
             Record::Enqueued { entity, .. }

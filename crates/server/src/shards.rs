@@ -182,9 +182,37 @@ async fn dispatch(State(s): State<Arc<Sharded>>, req: Request) -> Response {
         }
         return last.expect("at least one shard");
     }
+    if parts.uri.path() == "/v1/workers/liveness" {
+        return liveness_of_all(&s, &parts, body).await;
+    }
     let key = entity_of(&parts, &body).or_else(|| effect_entity(&body));
     let k = key.map_or(0, |key| shard_of(&key, s.shards.len()));
     s.at_shard(k, &parts, body).await
+}
+
+/// A worker polls whichever shards its node serves: the best answer of all
+/// shards (active, then the latest inactive, then unknown, then not found).
+async fn liveness_of_all(s: &Sharded, parts: &Parts, body: Bytes) -> Response {
+    let mut best: Option<Liveness> = None;
+    for k in 0..s.shards.len() {
+        let r = s.at_shard(k, parts, body.clone()).await;
+        if r.status() != StatusCode::OK {
+            continue;
+        }
+        let Ok(bytes) = axum::body::to_bytes(r.into_body(), usize::MAX).await else {
+            continue;
+        };
+        let Ok(l) = serde_json::from_slice::<Liveness>(&bytes) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|b| (l.state, l.last_seen_ms) > (b.state, b.last_seen_ms)) {
+            best = Some(l);
+        }
+    }
+    match best {
+        Some(l) => Json(l).into_response(),
+        None => Json(Liveness { state: LivenessState::Unknown, last_seen_ms: None }).into_response(),
+    }
 }
 
 /// A poll's answer: something (or an error) to return, or nothing yet.

@@ -137,6 +137,9 @@ pub struct Config {
     pub shard: usize,
 }
 
+/// The registry records a deployment's last poll at most this often.
+pub const SEEN_RECORD_EVERY_MS: Millis = 60_000;
+
 fn default_shards() -> usize {
     1
 }
@@ -265,6 +268,11 @@ pub struct Engine {
     /// Hosted entities only another build may take, by that build: out of
     /// `ready`, so polls of other builds do not scan them again and again.
     parked: BTreeMap<String, BTreeSet<EntityKey>>,
+    /// Worker registry: each deployment's last poll here, and since when
+    /// this engine has been watching (it knows nothing older than that but
+    /// what `Durable::deployments` recorded).
+    seen: BTreeMap<String, Millis>,
+    seen_since: Option<Millis>,
     in_flight: BTreeMap<String, InFlight>,
     effect_queue: BTreeSet<(Millis, String)>,
     timer_index: BTreeSet<(Millis, EntityKey, String)>,
@@ -347,6 +355,8 @@ impl Engine {
             ready: VecDeque::new(),
             in_ready: BTreeSet::new(),
             parked: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            seen_since: None,
             in_flight: BTreeMap::new(),
             effect_queue: BTreeSet::new(),
             timer_index: BTreeSet::new(),
@@ -646,6 +656,41 @@ impl Engine {
     /// Whether a worker of `build` may take hosted entity `key`.
     pub fn may_take(&self, key: &EntityKey, build: Option<&str>) -> bool {
         self.wanted_build(key).is_none_or(|w| Some(w.as_str()) == build)
+    }
+
+    /// A worker of `deployment` polled: remember it, and say whether the
+    /// recorded time is old enough to record it again (`decide_seen`).
+    pub fn note_seen(&mut self, now: Millis, deployment: &str) -> bool {
+        self.seen_since.get_or_insert(now);
+        self.seen.insert(deployment.to_string(), now);
+        self.d
+            .deployments
+            .get(deployment)
+            .is_none_or(|at| now.saturating_sub(*at) >= SEEN_RECORD_EVERY_MS)
+    }
+
+    pub fn decide_seen(&self, now: Millis, deployment: &str) -> Plan<()> {
+        Plan::with(vec![Record::WorkersSeen { seen: vec![(deployment.to_string(), now)] }], ())
+    }
+
+    /// Whether workers of `deployment` poll: active within three lease
+    /// periods, unknown while this engine has watched for less than that,
+    /// inactive (with the last time) when it was seen before, else not found.
+    pub fn liveness(&mut self, now: Millis, deployment: &str) -> Liveness {
+        let window = 3 * self.cfg.lease_ttl_ms;
+        let since = *self.seen_since.get_or_insert(now);
+        let live = self.seen.get(deployment).copied();
+        let last = live.max(self.d.deployments.get(deployment).copied());
+        if let Some(t) = live.filter(|t| now.saturating_sub(*t) <= window) {
+            return Liveness { state: LivenessState::Active, last_seen_ms: Some(t) };
+        }
+        if now.saturating_sub(since) < window {
+            return Liveness { state: LivenessState::Unknown, last_seen_ms: None };
+        }
+        match last {
+            Some(t) => Liveness { state: LivenessState::Inactive, last_seen_ms: Some(t) },
+            None => Liveness { state: LivenessState::NotFound, last_seen_ms: None },
+        }
     }
 
     /// A worker of `build` polls: a build never seen before becomes the
@@ -1912,6 +1957,7 @@ impl Engine {
             done_updates: self.d.done_updates.clone(),
             outbox: self.d.outbox.clone(),
             builds: self.d.builds.clone(),
+            deployments: self.d.deployments.clone(),
         };
         let deleted = std::mem::take(&mut self.deleted).into_iter().collect();
         CheckpointImage::ByEntity {
@@ -2066,7 +2112,8 @@ impl Engine {
             Record::Epoch { .. }
             | Record::TimersPaged { .. }
             | Record::OutboxDelivered { .. }
-            | Record::Builds { .. } => vec![],
+            | Record::Builds { .. }
+            | Record::WorkersSeen { .. } => vec![],
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
@@ -2436,6 +2483,12 @@ impl Engine {
                     std::mem::take(&mut self.parked).into_values().flatten().collect();
                 for k in parked {
                     self.mark_ready(&k);
+                }
+            }
+            Record::WorkersSeen { seen } => {
+                for (deployment, at) in seen {
+                    let t = self.d.deployments.entry(deployment).or_insert(at);
+                    *t = (*t).max(at);
                 }
             }
             Record::OutboxDelivered { ids } => {

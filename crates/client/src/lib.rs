@@ -61,6 +61,8 @@ pub struct Client {
     shards: Arc<Mutex<ShardMap>>,
     /// Build pinning: this worker's build, sent with its hosted polls.
     build: Option<String>,
+    /// Worker registry: this worker's deployment, sent with every poll.
+    deployment: Option<String>,
 }
 
 /// The cluster's shards as last read from `/v1/health`.
@@ -136,7 +138,28 @@ impl Client {
             retry_for: Duration::from_secs(30),
             shards: Arc::default(),
             build: None,
+            deployment: None,
         }
+    }
+
+    /// Announce `deployment` with every poll, for the worker registry: the
+    /// server then answers `deployment_liveness` for it.
+    pub fn with_deployment(mut self, deployment: Option<String>) -> Self {
+        self.deployment = deployment.filter(|d| !d.is_empty());
+        self
+    }
+
+    fn poll_body(&self, worker: &str, types: &[String], wait_ms: u64) -> Value {
+        let mut body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        if let Some(d) = &self.deployment {
+            body["deployment"] = json!(d);
+        }
+        body
+    }
+
+    /// Whether workers of `deployment` poll the cluster (and when they last did).
+    pub async fn deployment_liveness(&self, deployment: &str) -> Result<Liveness, ClientError> {
+        self.call("/v1/workers/liveness", &json!({ "deployment": deployment }), 0).await
     }
 
     /// Announce `build` with every hosted poll: this worker then takes only
@@ -414,7 +437,7 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<Activation>, ClientError> {
-        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let body = self.poll_body(worker, types, wait_ms);
         self.call("/v1/activations/poll", &body, wait_ms).await
     }
 
@@ -464,7 +487,7 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<EffectTask>, ClientError> {
-        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let body = self.poll_body(worker, types, wait_ms);
         self.call("/v1/effects/poll", &body, wait_ms).await
     }
 
@@ -524,7 +547,7 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<Activation>, ClientError> {
-        let mut body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let mut body = self.poll_body(worker, types, wait_ms);
         if let Some(b) = &self.build {
             body["build"] = json!(b);
         }

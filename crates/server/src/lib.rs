@@ -1273,6 +1273,7 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route("/v1/events/trim", post(trim_events))
         .route("/v1/outbox/deliver", post(deliver_outbox))
         .route("/v1/builds", post(set_builds))
+        .route("/v1/workers/liveness", post(worker_liveness))
         // The engine bounds what it keeps (state, events); a request may carry
         // up to that much, not axum's 2 MB default.
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1421,12 +1422,33 @@ pub struct PollBody {
     /// becomes the current one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// The worker's deployment, for the worker registry (`/v1/workers/liveness`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
+}
+
+/// Worker registry: note a poll of `deployment`'s worker before serving it.
+async fn seen(s: &Arc<Shared>, deployment: &Option<String>) -> Result<(), ApiError> {
+    match deployment {
+        Some(d) if !d.is_empty() => exec(s, |c, now| c.worker_seen(now, d)).await,
+        _ => Ok(()),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LivenessBody {
+    pub deployment: String,
+}
+
+async fn worker_liveness(State(s): State<Arc<Shared>>, Json(b): Json<LivenessBody>) -> ApiResult<Liveness> {
+    exec(&s, move |c, now| c.liveness(now, &b.deployment)).await.map(Json)
 }
 
 async fn poll_activation(
     State(s): State<Arc<Shared>>,
     Json(b): Json<PollBody>,
 ) -> ApiResult<Option<Activation>> {
+    seen(&s, &b.deployment).await?;
     let (worker, types) = (b.worker, b.types);
     long_poll(&s, b.wait_ms, move |c, now| {
         c.poll_activation(now, &worker, &types)
@@ -1501,6 +1523,7 @@ async fn poll_effect(
     State(s): State<Arc<Shared>>,
     Json(b): Json<PollBody>,
 ) -> ApiResult<Option<EffectTask>> {
+    seen(&s, &b.deployment).await?;
     let (worker, types) = (b.worker, b.types);
     long_poll(&s, b.wait_ms, move |c, now| {
         c.poll_effect(now, &worker, &types)
@@ -1574,6 +1597,7 @@ async fn poll_hosted_activation(
     State(s): State<Arc<Shared>>,
     Json(b): Json<PollBody>,
 ) -> ApiResult<Option<Activation>> {
+    seen(&s, &b.deployment).await?;
     let (worker, types, build) = (b.worker, b.types, b.build);
     let started = Instant::now();
     // A new poll: the worker is alive (again).
