@@ -411,7 +411,7 @@ Design: `plan/handoff/durable-pinning.md`.
 Design: `plan/handoff/durable-turns.md`.
 
 ### T24 · R9: durable promises
-- status: todo
+- status: done · DR fc9d563 (`Outcome.promises`, `Record::PromiseResolved`, `/v1/promises/resolve` Client role, client/pyo3/Python `resolve_promise`, Host `commit(promises=)`; engine `promises.rs`), DASH bf5f808ed54c: approvals keep their Update (it answers a verdict; promises are for webhooks/OAuth, which want none); the continuation carries the open callbacks (`WorkflowContinuationState.callbacks`; before, a restored session answered "unknown"); an approval wait is a safe point. `test_durable_approval_suspend.py`: approval opens, session leaves memory, worker kill -9, two answers, tool once, turn once. 9 durable suites (messaging flaky 1/12, 3/3 on rerun) + Temporal callbacks/interrupts/recovery green
 - goal: `Entity.promises` (id → pending | resolved; the id embeds type/key, shard-safe); `POST /promises/{id}/resolve` resolves and enqueues `__promise__` in one record, idempotent. SDK: approvals, webhooks and OAuth callbacks wait on a promise, suspended (T04).
 - touches: DR model, engine, server route, client, Python; DASH approval path.
 - done when: a test: an approval waits suspended, the worker is killed, the promise is resolved twice, the turn resumes once on a new worker.
