@@ -115,6 +115,16 @@ pub struct Config {
     /// namespace's retention. `None`: kept forever.
     #[serde(default = "default_retention")]
     pub ended_retention_ms: Option<Millis>,
+    /// How long a send's idempotency key and a finished Update's result are
+    /// kept: a retry within it gets the first answer, a later one is a new
+    /// request. 24 h, the controller's retry horizon. `dedup_cap` and
+    /// `update_retention` only bound memory.
+    #[serde(default = "default_idempotency")]
+    pub idempotency_retention_ms: Millis,
+}
+
+fn default_idempotency() -> Millis {
+    24 * 3_600_000
 }
 
 fn default_retention() -> Option<Millis> {
@@ -133,13 +143,14 @@ impl Default for Config {
             max_state_bytes: 64 << 20,
             max_effects_per_commit: 1024,
             journal_cap: 256,
-            dedup_cap: 4096,
-            update_retention: 10_000,
+            dedup_cap: 100_000,
+            update_retention: 100_000,
             event_retention: 100_000,
             ephemeral_retention: 10_000,
             timer_window: None,
             evict_idle_ms: None,
             ended_retention_ms: default_retention(),
+            idempotency_retention_ms: default_idempotency(),
         }
     }
 }
@@ -360,9 +371,10 @@ impl Engine {
         validate_action(&action)?;
         self.refuse_ended(entity)?;
         if let (Some(k), Some(e)) = (&dedup_key, self.d.entities.get(entity)) {
-            if let Some(seq) = e.dedup.get(k).filter(|_| !skip_send_dedup()) {
+            let fresh = |d: &&Dedup| d.at + self.cfg.idempotency_retention_ms > now;
+            if let Some(d) = e.dedup.get(k).filter(fresh).filter(|_| !skip_send_dedup()) {
                 return Ok(Plan::reply(SendReply {
-                    seq: *seq,
+                    seq: d.seq,
                     duplicate: true,
                 }));
             }
@@ -400,11 +412,14 @@ impl Engine {
         if update_id.is_empty() {
             return Err(EngineError::Invalid("empty update id".into()));
         }
+        // A finished Update older than the retention is a new request.
+        let retention = self.cfg.idempotency_retention_ms;
         if let Some(u) = self
             .d
             .entities
             .get(entity)
             .and_then(|e| e.updates.get(&update_id))
+            .filter(|u| u.status == UpdateStatus::Pending || u.done_at + retention > now)
         {
             return Ok(Plan::reply(update_reply(u)));
         }
@@ -1521,6 +1536,7 @@ impl Engine {
         update_id: &str,
         outcome: UpdateOutcome,
         version: u64,
+        at: Millis,
     ) {
         let Some(e) = self.d.entities.get_mut(entity) else {
             return;
@@ -1529,6 +1545,7 @@ impl Engine {
             return;
         };
         u.status = UpdateStatus::Done { outcome, version };
+        u.done_at = at;
         e.done_updates.push_back(update_id.to_string());
         while e.done_updates.len() > self.cfg.update_retention {
             if let Some(old) = e.done_updates.pop_front() {
@@ -1825,7 +1842,7 @@ impl Engine {
                 item,
                 dedup_key,
             } => {
-                let cap = self.cfg.dedup_cap;
+                let (cap, retention) = (self.cfg.dedup_cap, self.cfg.idempotency_retention_ms);
                 let e = self
                     .d
                     .entities
@@ -1833,22 +1850,38 @@ impl Engine {
                     .or_insert_with(|| Entity::new(entity.clone()));
                 assert_eq!(item.seq, e.next_seq, "enqueued seq must be the next one");
                 e.next_seq += 1;
-                if let Some(k) = dedup_key {
-                    e.dedup.insert(k.clone(), item.seq);
-                    e.dedup_order.push_back(k);
-                    while e.dedup_order.len() > cap {
-                        if let Some(old) = e.dedup_order.pop_front() {
-                            e.dedup.remove(&old);
-                        }
+                // Keys and results past the retention go, by the record's
+                // time, so a replay keeps the same ones.
+                while let Some(old) = e.dedup_order.front() {
+                    let stale = e.dedup.get(old).is_none_or(|d| d.at + retention <= at);
+                    if !stale && e.dedup_order.len() < cap {
+                        break;
+                    }
+                    let old = e.dedup_order.pop_front().unwrap();
+                    if e.dedup.get(&old).is_none_or(|d| d.at + retention <= at)
+                        || e.dedup_order.len() >= cap
+                    {
+                        e.dedup.remove(&old);
                     }
                 }
+                prune_updates(e, at, retention);
+                if let Some(k) = dedup_key {
+                    if e.dedup.insert(k.clone(), Dedup { seq: item.seq, at }).is_some() {
+                        e.dedup_order.retain(|o| o != &k);
+                    }
+                    e.dedup_order.push_back(k);
+                }
                 if let Some(id) = &item.update_id {
+                    if e.updates.remove(id).is_some() {
+                        e.done_updates.retain(|d| d != id); // an expired one, asked again
+                    }
                     e.updates.insert(
                         id.clone(),
                         UpdateRecord {
                             entity: entity.clone(),
                             seq: item.seq,
                             status: UpdateStatus::Pending,
+                            done_at: 0,
                         },
                     );
                 }
@@ -2071,7 +2104,7 @@ impl Engine {
         e.active = false;
         let pending: Vec<String> = e.inbox.iter().filter_map(|i| i.update_id.clone()).collect();
         let error = format!("entity ended: {:?}", ended.status).to_lowercase();
-        let version = ended.version;
+        let (version, at) = (ended.version, ended.at);
         e.ended = Some(ended);
         for id in pending {
             let pending = self.d.entities[entity]
@@ -2086,6 +2119,7 @@ impl Engine {
                         error: error.clone(),
                     },
                     version,
+                    at,
                 );
             }
         }
@@ -2267,7 +2301,7 @@ impl Engine {
             );
         }
         for r in outcome.update_results {
-            self.finish_update(&entity, &r.update_id, r.outcome, version);
+            self.finish_update(&entity, &r.update_id, r.outcome, version, at);
         }
     }
 
@@ -2319,6 +2353,17 @@ impl Engine {
             && self.d.effects.is_empty()
             && self.d.timers.is_empty()
             && self.d.timers_beyond.is_none()
+    }
+}
+
+/// Drop the finished Updates past the retention, oldest first.
+fn prune_updates(e: &mut Entity, at: Millis, retention: Millis) {
+    while let Some(id) = e.done_updates.front() {
+        if e.updates.get(id).is_some_and(|u| u.done_at + retention > at) {
+            break;
+        }
+        let id = e.done_updates.pop_front().unwrap();
+        e.updates.remove(&id);
     }
 }
 

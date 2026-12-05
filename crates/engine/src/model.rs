@@ -240,8 +240,9 @@ pub struct Entity {
     pub log_bytes: u64,
     /// The token of the last commit, to answer a retried commit.
     pub last_commit_token: Option<u64>,
-    /// Client idempotency keys -> the seq they got. Bounded (oldest dropped).
-    pub dedup: BTreeMap<String, u64>,
+    /// Client idempotency keys -> the seq they got and when, kept for
+    /// `Config::idempotency_retention_ms` (oldest first in `dedup_order`).
+    pub dedup: BTreeMap<String, Dedup>,
     pub dedup_order: VecDeque<String>,
     pub blocked: Option<String>,
     pub journal: VecDeque<JournalEntry>,
@@ -427,6 +428,39 @@ pub struct UpdateRecord {
     pub entity: EntityKey,
     pub seq: u64,
     pub status: UpdateStatus,
+    /// When it finished (the record's time): its result is kept for
+    /// `Config::idempotency_retention_ms` after.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub done_at: Millis,
+}
+
+fn is_zero(n: &Millis) -> bool {
+    *n == 0
+}
+
+/// A send's idempotency key: the seq it got, and when (the record's time).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "DedupWire")]
+pub struct Dedup {
+    pub seq: u64,
+    pub at: Millis,
+}
+
+/// Images written before keys had a time hold the seq alone.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DedupWire {
+    Seq(u64),
+    Full { seq: u64, at: Millis },
+}
+
+impl From<DedupWire> for Dedup {
+    fn from(w: DedupWire) -> Self {
+        match w {
+            DedupWire::Seq(seq) => Dedup { seq, at: 0 },
+            DedupWire::Full { seq, at } => Dedup { seq, at },
+        }
+    }
 }
 
 /// A value that carries its own map key, so a map of them can be written as
