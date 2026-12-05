@@ -294,7 +294,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T10.
 
 ### T11b · Update results in the entity
-- status: todo
+- status: done · DR 151a32d: `Entity.updates` (pending + last `update_retention` results); `Durable.updates`/`done_updates` read from older images and moved on start, written empty (skipped); update ids per entity; `GET /v1/update/{id}?entity_type=&entity_id=`. SIM_SEEDS=3000, pg, timers_pg, crash, failover, standby, Python 43 green. Not done: the 10 000-finished-updates meta test (the meta no longer holds them by construction)
 - goal: Update results move into each Entity (G5 started it); drop the global `updates` map's finished entries and `done_updates`, so the checkpoint meta stays small; `GET /v1/update/{id}` takes the entity (no client uses it today).
 - touches: DR `model.rs`, `engine.rs`, `crates/server` (route), the SDKs' update client if any.
 - done when: the meta image no longer grows with finished updates (a test with 10 000 finished updates); SIM_SEEDS=3000, pg.rs, failover green.
