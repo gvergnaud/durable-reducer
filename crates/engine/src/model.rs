@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 pub type Millis = u64;
@@ -184,6 +184,37 @@ pub struct Outcome {
     /// The entity's last transition: it takes no input after this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<EndSpec>,
+    /// Hosted entities: pin to the committing owner's build (`true`) or
+    /// unpin (`false`). `None`: follow `active` (active pins, idle unpins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<bool>,
+}
+
+/// Which worker builds take which hosted entities. `current`: the build new
+/// and unpinned entities go to (`None`: any worker, versioned or not);
+/// `ramp`: another build that takes a share of them, by key hash.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Builds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<Ramp>,
+    /// Every build a worker announced, or an admin named.
+    #[serde(default)]
+    pub known: BTreeSet<String>,
+}
+
+impl Builds {
+    pub fn is_default(&self) -> bool {
+        *self == Builds::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ramp {
+    pub build: String,
+    /// Percent of the unpinned entities (by key hash) it takes, 0..=100.
+    pub percent: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +324,10 @@ pub struct Entity {
     /// Out of retries: nothing runs it until an admin resumes or cancels it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<Paused>,
+    /// Hosted entities: only workers of this build take it (a turn in
+    /// flight stays on the build that started it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_build: Option<String>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -348,6 +383,7 @@ impl Entity {
             failures: 0,
             retry_wait: false,
             paused: None,
+            pinned_build: None,
         }
     }
 }
@@ -592,6 +628,9 @@ pub struct Durable {
     /// their shard acknowledged them (`Record::OutboxDelivered`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outbox: BTreeMap<String, OutboxSend>,
+    /// Build routing of hosted entities (`Record::Builds`).
+    #[serde(default, skip_serializing_if = "Builds::is_default")]
+    pub builds: Builds,
 }
 
 /// A send to an entity of another shard, waiting in its sender's outbox.
@@ -645,6 +684,10 @@ pub enum Record {
         /// are deleted (`Config::ended_retention_ms`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expire_at: Option<Millis>,
+        /// A hosted commit: the build of the owner that made it (what a pin
+        /// pins to).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<String>,
     },
     /// Ended from outside: pending updates fail, the owner loses its lease.
     Terminated {
@@ -732,6 +775,14 @@ pub enum Record {
     OutboxDelivered {
         ids: Vec<String>,
     },
+    /// Build routing changed: a new build announced itself (it becomes
+    /// current), or an admin set the current or ramp build. Entities pinned
+    /// to a `retire`d build are unpinned.
+    Builds {
+        builds: Builds,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retire: Vec<String>,
+    },
 }
 
 impl Record {
@@ -742,6 +793,7 @@ impl Record {
             Record::Epoch { .. }
             | Record::TimersPaged { .. }
             | Record::OutboxDelivered { .. }
+            | Record::Builds { .. }
             | Record::EffectCompleted { .. }
             | Record::EffectFailed { .. } => vec![],
             Record::Enqueued { entity, .. }
@@ -952,6 +1004,10 @@ pub struct InboxPoll {
 pub struct InboxBatch {
     pub items: Vec<Item>,
     pub lease_expires_at: Millis,
+    /// The build this entity should move to: the owner's build is not its
+    /// target and nothing pins it there. The owner moves it when idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_to: Option<String>,
     /// The server's clock when it answered: the owner's clock for the
     /// entity, as a Temporal Workflow's time is the server's.
     #[serde(default)]

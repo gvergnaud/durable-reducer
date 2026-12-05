@@ -59,6 +59,8 @@ pub struct Client {
     pub retry_for: Duration,
     /// Shards: who leads each, shared by clones.
     shards: Arc<Mutex<ShardMap>>,
+    /// Build pinning: this worker's build, sent with its hosted polls.
+    build: Option<String>,
 }
 
 /// The cluster's shards as last read from `/v1/health`.
@@ -133,7 +135,15 @@ impl Client {
                 .filter(|t| !t.is_empty()),
             retry_for: Duration::from_secs(30),
             shards: Arc::default(),
+            build: None,
         }
+    }
+
+    /// Announce `build` with every hosted poll: this worker then takes only
+    /// the hosted entities routed to that build (see `/v1/builds`).
+    pub fn with_build(mut self, build: Option<String>) -> Self {
+        self.build = build.filter(|b| !b.is_empty());
+        self
     }
 
     pub fn with_retry_for(mut self, d: Duration) -> Self {
@@ -514,8 +524,23 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<Activation>, ClientError> {
-        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let mut body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        if let Some(b) = &self.build {
+            body["build"] = json!(b);
+        }
         self.call("/v1/hosted/poll", &body, wait_ms).await
+    }
+
+    /// Admin: route unpinned hosted entities to `current` (and `ramp`'s share
+    /// to its build), and unpin the entities pinned to `retire`d builds.
+    pub async fn set_builds(
+        &self,
+        current: Option<&str>,
+        ramp: Option<Ramp>,
+        retire: &[String],
+    ) -> Result<Builds, ClientError> {
+        let body = json!({ "current": current, "ramp": ramp, "retire": retire });
+        self.call("/v1/builds", &body, 0).await
     }
 
     pub async fn poll_inbox(

@@ -170,6 +170,18 @@ async fn dispatch(State(s): State<Arc<Sharded>>, req: Request) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
+    if parts.uri.path() == "/v1/builds" {
+        // Every shard routes its own entities: set them all, the same way.
+        let mut last = None;
+        for k in 0..s.shards.len() {
+            let r = s.at_shard(k, &parts, body.clone()).await;
+            if r.status() != StatusCode::OK {
+                return r;
+            }
+            last = Some(r);
+        }
+        return last.expect("at least one shard");
+    }
     let key = entity_of(&parts, &body).or_else(|| effect_entity(&body));
     let k = key.map_or(0, |key| shard_of(&key, s.shards.len()));
     s.at_shard(k, &parts, body).await

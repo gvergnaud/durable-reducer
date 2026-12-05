@@ -438,6 +438,29 @@ impl Core {
         self.read(|e| e.poll_hosted_activation(now, worker, types))
     }
 
+    /// A worker of `build` polls: a build never seen becomes current first
+    /// (a record), then it takes only the entities routed to its build.
+    pub fn poll_hosted_activation_as(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        build: Option<&str>,
+    ) -> Gated<Option<Activation>> {
+        if let Some(b) = build.filter(|b| !self.engine.d.builds.known.contains(*b)) {
+            let announced = self.run(|e| Ok(e.decide_announce(b)));
+            if let Err(e) = announced.result {
+                return Gated { lsn: announced.lsn, result: Err(e) };
+            }
+        }
+        self.read(|e| e.poll_hosted_activation_as(now, worker, types, build))
+    }
+
+    /// Admin: set the current and ramp builds, unpin retired ones.
+    pub fn set_builds(&mut self, current: Option<String>, ramp: Option<Ramp>, retire: Vec<String>) -> Gated<Builds> {
+        self.run(|e| e.decide_builds(current, ramp, retire))
+    }
+
     pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Gated<InboxBatch> {
         flatten(self.read_on(&req.entity, |e| e.poll_inbox(now, req)))
     }
@@ -795,6 +818,25 @@ impl<S: Store> Node<S> {
         types: &[String],
     ) -> Result<Option<Activation>, NodeError> {
         self.exec(|c| c.poll_hosted_activation(now, worker, types))
+    }
+
+    pub fn poll_hosted_activation_as(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        build: Option<&str>,
+    ) -> Result<Option<Activation>, NodeError> {
+        self.exec(|c| c.poll_hosted_activation_as(now, worker, types, build))
+    }
+
+    pub fn set_builds(
+        &mut self,
+        current: Option<String>,
+        ramp: Option<Ramp>,
+        retire: Vec<String>,
+    ) -> Result<Builds, NodeError> {
+        self.exec(|c| c.set_builds(current, ramp, retire))
     }
 
     pub fn poll_inbox(&mut self, now: Millis, req: &InboxPoll) -> Result<InboxBatch, NodeError> {

@@ -232,6 +232,8 @@ pub struct Lease {
     /// The last item seq delivered to the lease holder.
     pub through_seq: u64,
     pub hosted: bool,
+    /// The holder's build, if it announced one: what a commit pins to.
+    pub build: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -260,6 +262,9 @@ pub struct Engine {
     leases: BTreeMap<EntityKey, Lease>,
     ready: VecDeque<EntityKey>,
     in_ready: BTreeSet<EntityKey>,
+    /// Hosted entities only another build may take, by that build: out of
+    /// `ready`, so polls of other builds do not scan them again and again.
+    parked: BTreeMap<String, BTreeSet<EntityKey>>,
     in_flight: BTreeMap<String, InFlight>,
     effect_queue: BTreeSet<(Millis, String)>,
     timer_index: BTreeSet<(Millis, EntityKey, String)>,
@@ -341,6 +346,7 @@ impl Engine {
             leases: BTreeMap::new(),
             ready: VecDeque::new(),
             in_ready: BTreeSet::new(),
+            parked: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             effect_queue: BTreeSet::new(),
             timer_index: BTreeSet::new(),
@@ -530,7 +536,7 @@ impl Engine {
         worker: &str,
         types: &[String],
     ) -> Option<Activation> {
-        self.poll(now, worker, types, false)
+        self.poll(now, worker, types, false, None)
     }
 
     /// Lease the next ready entity of one of `types` for good: the worker
@@ -543,7 +549,19 @@ impl Engine {
         worker: &str,
         types: &[String],
     ) -> Option<Activation> {
-        self.poll(now, worker, types, true)
+        self.poll(now, worker, types, true, None)
+    }
+
+    /// `poll_hosted_activation` for a worker of `build`: it takes only the
+    /// entities routed to that build (`may_take`).
+    pub fn poll_hosted_activation_as(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        build: Option<&str>,
+    ) -> Option<Activation> {
+        self.poll(now, worker, types, true, build)
     }
 
     fn poll(
@@ -552,8 +570,12 @@ impl Engine {
         worker: &str,
         types: &[String],
         hosted: bool,
+        build: Option<&str>,
     ) -> Option<Activation> {
         self.expire_leases(now);
+        if let Some(key) = hosted.then(|| self.take_parked(types, build)).flatten() {
+            return Some(self.grant(now, worker, key, hosted, build));
+        }
         let mut i = 0;
         let key = loop {
             let key = self.ready.get(i)?.clone();
@@ -561,6 +583,15 @@ impl Engine {
                 self.ready.remove(i);
                 self.in_ready.remove(&key);
                 continue;
+            }
+            if hosted {
+                if let Some(wanted) = self.wanted_build(&key).filter(|w| Some(w.as_str()) != build) {
+                    // Another build's: park it there, out of every scan.
+                    self.ready.remove(i);
+                    self.in_ready.remove(&key);
+                    self.parked.entry(wanted).or_default().insert(key);
+                    continue;
+                }
             }
             let inbox_empty = self.d.entities[&key].inbox.is_empty();
             if type_matches(types, &key.ty) && (hosted || !inbox_empty) {
@@ -570,11 +601,100 @@ impl Engine {
             }
             i += 1;
         };
-        Some(self.grant(now, worker, key, hosted))
+        Some(self.grant(now, worker, key, hosted, build))
+    }
+
+    /// An entity parked for `build` that this poll may take.
+    fn take_parked(&mut self, types: &[String], build: Option<&str>) -> Option<EntityKey> {
+        let build = build?;
+        let keys: Vec<EntityKey> = self.parked.get(build)?.iter().cloned().collect();
+        for key in keys {
+            if !self.eligible(&key) || self.wanted_build(&key).as_deref() != Some(build) {
+                // Leased, done, or routed elsewhere now: `mark_ready` brings
+                // it back when it is ready again.
+                self.parked.get_mut(build).map(|p| p.remove(&key));
+                continue;
+            }
+            if type_matches(types, &key.ty) {
+                self.parked.get_mut(build).map(|p| p.remove(&key));
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// The build a hosted entity must run on: its pin, else the routing
+    /// target. `None`: any worker.
+    pub fn wanted_build(&self, key: &EntityKey) -> Option<String> {
+        if let Some(b) = self.d.entities.get(key).and_then(|e| e.pinned_build.clone()) {
+            return Some(b);
+        }
+        self.target_build(key)
+    }
+
+    /// Where an unpinned hosted entity goes: the ramp build for its share of
+    /// keys, else the current build. `None` while no current build is set.
+    pub fn target_build(&self, key: &EntityKey) -> Option<String> {
+        let b = &self.d.builds;
+        let current = b.current.clone()?;
+        match &b.ramp {
+            Some(r) if (shard_of(key, 100) as u8) < r.percent => Some(r.build.clone()),
+            _ => Some(current),
+        }
+    }
+
+    /// Whether a worker of `build` may take hosted entity `key`.
+    pub fn may_take(&self, key: &EntityKey, build: Option<&str>) -> bool {
+        self.wanted_build(key).is_none_or(|w| Some(w.as_str()) == build)
+    }
+
+    /// A worker of `build` polls: a build never seen before becomes the
+    /// current one (the newest wins), as a record.
+    pub fn decide_announce(&self, build: &str) -> Plan<()> {
+        if self.d.builds.known.contains(build) {
+            return Plan::reply(());
+        }
+        let mut builds = self.d.builds.clone();
+        builds.known.insert(build.to_string());
+        builds.current = Some(build.to_string());
+        Plan::with(vec![Record::Builds { builds, retire: Vec::new() }], ())
+    }
+
+    /// Admin: set the current build, the ramp (or none), and unpin the
+    /// entities pinned to `retire`d builds (dead or broken ones).
+    pub fn decide_builds(
+        &self,
+        current: Option<String>,
+        ramp: Option<Ramp>,
+        retire: Vec<String>,
+    ) -> Result<Plan<Builds>, EngineError> {
+        if ramp.as_ref().is_some_and(|r| r.percent > 100) {
+            return Err(EngineError::Invalid("a ramp takes 0 to 100 percent".into()));
+        }
+        let mut builds = self.d.builds.clone();
+        if let Some(c) = current {
+            builds.known.insert(c.clone());
+            builds.current = Some(c);
+        }
+        if let Some(r) = &ramp {
+            builds.known.insert(r.build.clone());
+        }
+        builds.ramp = ramp.filter(|r| r.percent > 0);
+        for b in &retire {
+            builds.known.remove(b);
+        }
+        Ok(Plan::with(vec![Record::Builds { builds: builds.clone(), retire }], builds))
     }
 
     /// Lease `key` to `worker` with its next batch of items.
-    fn grant(&mut self, now: Millis, worker: &str, key: EntityKey, hosted: bool) -> Activation {
+    fn grant(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        key: EntityKey,
+        hosted: bool,
+        build: Option<&str>,
+    ) -> Activation {
         self.token_counter = self
             .token_counter
             .checked_add(1)
@@ -609,6 +729,7 @@ impl Engine {
                 expires_at,
                 through_seq,
                 hosted,
+                build: build.map(str::to_string),
             },
         );
         activation
@@ -767,6 +888,7 @@ impl Engine {
                 patch: None,
                 hosted: false,
                 expire_at,
+                build: None,
             }],
             CommitReply {
                 version,
@@ -854,6 +976,7 @@ impl Engine {
                 patch: req.state_patch,
                 hosted: true,
                 expire_at,
+                build: lease.build.clone(),
             }],
             CommitReply {
                 version,
@@ -960,9 +1083,16 @@ impl Engine {
             lease.through_seq = lease.through_seq.max(last.seq);
         }
         lease.expires_at = now + self.cfg.lease_ttl_ms;
+        let (expires, owner_build) = (lease.expires_at, lease.build.clone());
+        // Not pinned to its owner's build, and routed to another one.
+        let move_to = match &e.pinned_build {
+            Some(_) => None,
+            None => self.target_build(&req.entity).filter(|t| Some(t) != owner_build.as_ref()),
+        };
         Ok(InboxBatch {
             items,
-            lease_expires_at: lease.expires_at,
+            lease_expires_at: expires,
+            move_to,
             now_ms: now,
         })
     }
@@ -1476,7 +1606,7 @@ impl Engine {
         if self.in_ready.remove(entity) {
             self.ready.retain(|k| k != entity);
         }
-        Some(self.grant(now, worker, entity.clone(), false))
+        Some(self.grant(now, worker, entity.clone(), false, None))
     }
 
     pub fn heartbeat_effect(&mut self, now: Millis, effect_id: &str, attempt: u32) -> bool {
@@ -1781,6 +1911,7 @@ impl Engine {
             updates: self.d.updates.clone(),
             done_updates: self.d.done_updates.clone(),
             outbox: self.d.outbox.clone(),
+            builds: self.d.builds.clone(),
         };
         let deleted = std::mem::take(&mut self.deleted).into_iter().collect();
         CheckpointImage::ByEntity {
@@ -1932,7 +2063,10 @@ impl Engine {
     /// applying it (an effect's entity is gone after).
     pub fn touched(&self, record: &Record) -> Vec<EntityKey> {
         match record {
-            Record::Epoch { .. } | Record::TimersPaged { .. } | Record::OutboxDelivered { .. } => vec![],
+            Record::Epoch { .. }
+            | Record::TimersPaged { .. }
+            | Record::OutboxDelivered { .. }
+            | Record::Builds { .. } => vec![],
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
@@ -2043,6 +2177,7 @@ impl Engine {
                 patch,
                 hosted,
                 expire_at,
+                build,
             } => {
                 if let Some(at) = expire_at {
                     self.add_timer(expire_timer(&entity, at));
@@ -2057,6 +2192,7 @@ impl Engine {
                         outcome,
                         snapshot,
                         patch,
+                        build,
                     )
                 } else {
                     self.apply_commit(
@@ -2279,6 +2415,29 @@ impl Engine {
                 self.d.entities.get_mut(&entity).unwrap().blocked = Some(reason.clone());
                 self.journal(&entity, at, "blocked", json!({ "reason": reason }));
             }
+            Record::Builds { builds, retire } => {
+                self.d.builds = builds;
+                if !retire.is_empty() {
+                    let pinned: Vec<EntityKey> = self
+                        .d
+                        .entities
+                        .values()
+                        .filter(|e| e.pinned_build.as_ref().is_some_and(|b| retire.contains(b)))
+                        .map(|e| e.key.clone())
+                        .collect();
+                    for k in pinned {
+                        if let Some(e) = self.d.entities.get_mut(&k) {
+                            e.pinned_build = None;
+                        }
+                    }
+                }
+                // The targets moved: every parked entity is routed again.
+                let parked: Vec<EntityKey> =
+                    std::mem::take(&mut self.parked).into_values().flatten().collect();
+                for k in parked {
+                    self.mark_ready(&k);
+                }
+            }
             Record::OutboxDelivered { ids } => {
                 for id in ids {
                     self.d.outbox.remove(&id);
@@ -2337,6 +2496,7 @@ impl Engine {
         outcome: Outcome,
         snapshot: Option<Snapshot>,
         patch: Option<StatePatch>,
+        build: Option<String>,
     ) {
         let retention = self.cfg.event_retention;
         let e = self
@@ -2376,6 +2536,13 @@ impl Engine {
         }
         if let Some(active) = outcome.active {
             e.active = active;
+        }
+        // A turn in flight stays on its build; an idle entity follows the
+        // routing again. `pin` overrides (a suspended turn, a handover).
+        match outcome.pin.or(outcome.active) {
+            Some(true) => e.pinned_build = build,
+            Some(false) => e.pinned_build = None,
+            None => {}
         }
         if !outcome.events.is_empty() {
             // Ephemeral events before the new durable ones are superseded.

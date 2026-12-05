@@ -169,7 +169,9 @@ fn required_role(path: &str) -> Option<AuthRole> {
         "/v1/health" => return None,
         "/v1/send" | "/v1/update" | "/v1/entity" => AuthRole::Client,
         p if p.starts_with("/v1/update/") => AuthRole::Client,
-        "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" | "/v1/pause" => AuthRole::Admin,
+        "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" | "/v1/pause" | "/v1/builds" => {
+            AuthRole::Admin
+        }
         _ => AuthRole::Worker,
     })
 }
@@ -1270,6 +1272,7 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route("/v1/events/read", post(read_events))
         .route("/v1/events/trim", post(trim_events))
         .route("/v1/outbox/deliver", post(deliver_outbox))
+        .route("/v1/builds", post(set_builds))
         // The engine bounds what it keeps (state, events); a request may carry
         // up to that much, not axum's 2 MB default.
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1414,6 +1417,10 @@ pub struct PollBody {
     pub types: Vec<String>,
     #[serde(default)]
     pub wait_ms: u64,
+    /// Hosted polls: the worker's build (build pinning). A build never seen
+    /// becomes the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 async fn poll_activation(
@@ -1567,7 +1574,7 @@ async fn poll_hosted_activation(
     State(s): State<Arc<Shared>>,
     Json(b): Json<PollBody>,
 ) -> ApiResult<Option<Activation>> {
-    let (worker, types) = (b.worker, b.types);
+    let (worker, types, build) = (b.worker, b.types, b.build);
     let started = Instant::now();
     // A new poll: the worker is alive (again).
     s.gone.lock().unwrap().remove(&worker);
@@ -1582,7 +1589,7 @@ async fn poll_hosted_activation(
                 result: Ok(None),
             };
         }
-        n.poll_hosted_activation(now, &worker, &types)
+        n.poll_hosted_activation_as(now, &worker, &types, build.as_deref())
     })
     .await
     .map(Json)
@@ -1808,6 +1815,23 @@ async fn read_events(
             .await
             .map(Json),
     }
+}
+
+/// Admin: build routing. `current` (a build) and `ramp` (another build and
+/// its percent; null: none) route the unpinned hosted entities; `retire`
+/// unpins the entities pinned to those builds. Returns the routing.
+#[derive(Deserialize, Serialize)]
+pub struct BuildsBody {
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub ramp: Option<Ramp>,
+    #[serde(default)]
+    pub retire: Vec<String>,
+}
+
+async fn set_builds(State(s): State<Arc<Shared>>, Json(b): Json<BuildsBody>) -> ApiResult<Builds> {
+    exec(&s, move |c, _| c.set_builds(b.current, b.ramp, b.retire)).await.map(Json)
 }
 
 /// Shards: a send from another shard's outbox. `entity` is the send's `to`,
