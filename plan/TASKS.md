@@ -50,7 +50,8 @@ Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest 
 - depends on: none.
 
 ### R06 · fan-out workloads: durable fails triggers, slower on burst and routines
-- status: todo
+- status: doing
+- progress: Mac triggers 100×2 reproduces it (D turn p50 33.6 vs T 23.0 s, worker CPU 504 vs 323 ms/turn, 0 failures). Not the inbox polls (renew_wait 500 → 3 000 ms: 90 → 30 polls/turn, no gain). Profile: `AsyncioSessionExecution._wait_until` re-checked every wait every 10 ms (2.3 M wake-ups, `children_working`, `inspect`): every live Session costs ~100 wake-ups/s per wait. DASH 5beaaf96c15c: an idle wait doubles its re-check up to 250 ms, a change resets it → turn 26.6 s, CPU 396 (1 s cap: 27.2 / 402, so 250 ms takes it all); 9 durable suites green. Left: VM triggers/burst/routines, 3 runs
 - found: VM `loop full` (PoC 872b80e, one bench process): triggers durable 682 failures vs Temporal 0, worker CPU 5.7 vs 1.2 s/turn, send p50 8.4 vs 2.6 s; burst turn p50 9.7 vs 6.0 s (CPU 2.6 vs 2.0 s/turn); routines 219 vs 133 s. Diagnostic (`20261205-0123-872b80ecdf0c-full-diagnostic-triggers-durable.json`): 117 commit_sent and 11 awaited commits per turn, controller.update p50 347 ms, controller.status p50 60 ms; state patches event_outbox 125 KB, pending_command 119 KB, core_checkpoint 70 KB per turn.
 - goal: find what costs durable 4× the worker CPU when many sessions get a message at once (likely per-message work that scales with live sessions: polls, status reads, Update answers), fix it.
 - touches: DASH (session binding, durable backend), maybe DR (inbox, Update).
