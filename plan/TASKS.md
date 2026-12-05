@@ -385,7 +385,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 Design: `plan/handoff/durable-pinning.md`.
 
 ### T21 · engine: pin a session to its build, route by build
-- status: todo
+- status: done · DR 80c7a1f: `Lease.build`, `Entity.pinned_build`, `Record::Committed.build`, `Outcome.pin`, `Durable.builds` via `Record::Builds` (newest announced build wins), `may_take` / `wanted_build` / `target_build` (ramp by key hash mod 100), entities of another build parked by build out of the ready scan, `InboxBatch.move_to`, `POST /v1/builds` (admin, all shards), client `with_build` / `set_builds`. tests/pinning.rs 4 green; 3 000 seeds and the full server suite green.
 - goal: workers announce `build` on poll (`Lease.build`); `Entity.pinned_build` set in `apply_hosted_commit` from `Record::Committed.build`; `active=true` pins, `active=false` unpins, `Outcome.pin: Option<bool>` overrides; `may_take(key, build)` in `poll()`; `Durable.builds {current, ramp, known}` via `Record::Builds`; `POST /builds` (current, ramp %, retire).
 - touches: DR `engine.rs` (`poll`, `grant`, `decide_hosted_commit`, `apply_hosted_commit`, `poll_inbox`), `model.rs`, server routes.
 - done when: engine unit tests: a pin survives replay, routing honors pins, a ramp sends the right share; the scan of `ready` does not grow when a pinned build has no worker.

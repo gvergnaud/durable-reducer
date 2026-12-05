@@ -139,6 +139,7 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Cross-shard sends are exactly once only within the target's idempotency window (`idempotency_retention_ms`, 24 h; `dedup_cap` bounds memory): an outbox send stuck longer than that (its shard down a day) could land twice.
 - The courier's calls to a peer use the first worker-or-admin token of the server's auth file (`Auth::internal_token`): every node needs the same tokens.
 - The cluster sim's `idle` must check the lease holder: "any node that thinks it leads is quiescent" let a deposed idle leader end the drain while the real leader still had work.
+- Build routing: the first poll of an unknown build makes it current (newest wins). A test or a rollout that wants an old build to stay current must call `/v1/builds` after the new build first polls.
 
 ## Where things are reported
 
