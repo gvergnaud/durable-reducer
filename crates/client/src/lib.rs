@@ -5,6 +5,12 @@
 //! restarting) are retried with backoff until `retry_for` passes:
 //! sends carry an idempotency key (generated if absent), updates an update id,
 //! commits a fencing token, effect completions an effect id.
+//!
+//! Shards: a cluster that runs several (`/v1/health` lists them) gets each
+//! call that names an entity sent to that entity's shard leader directly,
+//! from a map read once and refreshed when a leader stops answering. Calls
+//! with no entity (polls), and any call while the map is stale, go to the
+//! current endpoint, which forwards them.
 
 use durable_engine::*;
 use rand::Rng;
@@ -12,8 +18,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ClientError {
@@ -51,6 +57,33 @@ pub struct Client {
     current: Arc<AtomicUsize>,
     token: Option<String>,
     pub retry_for: Duration,
+    /// Shards: who leads each, shared by clones.
+    shards: Arc<Mutex<ShardMap>>,
+}
+
+/// The cluster's shards as last read from `/v1/health`.
+#[derive(Default)]
+struct ShardMap {
+    /// When it was read; `None`: never, or invalidated.
+    read_at: Option<Instant>,
+    /// Each shard's leader URL (empty: one shard, no routing).
+    leaders: Vec<Option<String>>,
+}
+
+/// Re-read the map at most this often: a failover takes about a lease.
+const SHARD_MAP_TTL: Duration = Duration::from_secs(30);
+const SHARD_MAP_RETRY: Duration = Duration::from_millis(250);
+
+/// The entity a call names (`entity`, or an effect id `type/id/version/i`).
+fn entity_of(body: &Value) -> Option<EntityKey> {
+    if let Some(e) = body.get("entity") {
+        return serde_json::from_value(e.clone()).ok();
+    }
+    let id = body.get("effect_id")?.as_str()?;
+    let mut parts = id.rsplitn(3, '/');
+    let (_, _, key) = (parts.next()?, parts.next()?, parts.next()?);
+    let (ty, id) = key.split_once('/')?;
+    Some(EntityKey::new(ty, id))
 }
 
 pub fn random_id() -> String {
@@ -99,6 +132,7 @@ impl Client {
                 .ok()
                 .filter(|t| !t.is_empty()),
             retry_for: Duration::from_secs(30),
+            shards: Arc::default(),
         }
     }
 
@@ -129,6 +163,49 @@ impl Client {
             .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// The leader of `entity`'s shard, when the cluster is sharded and the
+    /// map knows it. Reads the map when it is missing or old.
+    async fn shard_leader(&self, entity: &EntityKey) -> Option<String> {
+        let fresh = |m: &ShardMap, ttl| m.read_at.is_some_and(|t| t.elapsed() < ttl);
+        {
+            let m = self.shards.lock().unwrap();
+            if fresh(&m, SHARD_MAP_TTL) {
+                return self.leader_in(&m, entity);
+            }
+        }
+        let leaders = match self.health().await {
+            Ok(h) => h["shards"]
+                .as_array()
+                .map(|shards| {
+                    shards
+                        .iter()
+                        .map(|s| s["leader"].as_str().map(normalize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let mut m = self.shards.lock().unwrap();
+        m.leaders = leaders;
+        m.read_at = Some(Instant::now());
+        self.leader_in(&m, entity)
+    }
+
+    fn leader_in(&self, m: &ShardMap, entity: &EntityKey) -> Option<String> {
+        if m.leaders.len() <= 1 {
+            return None;
+        }
+        m.leaders[shard_of(entity, m.leaders.len())].clone()
+    }
+
+    /// A shard leader did not answer as one: read the map again soon.
+    fn shard_map_stale(&self) {
+        let mut m = self.shards.lock().unwrap();
+        if m.leaders.len() > 1 {
+            m.read_at = Some(Instant::now() - SHARD_MAP_TTL + SHARD_MAP_RETRY);
+        }
+    }
+
     async fn call<B: Serialize, R: DeserializeOwned>(
         &self,
         path: &str,
@@ -137,7 +214,19 @@ impl Client {
     ) -> Result<R, ClientError> {
         let deadline = tokio::time::Instant::now() + self.retry_for;
         let mut backoff = Duration::from_millis(25);
+        let entity = serde_json::to_value(body).ok().as_ref().and_then(entity_of);
         loop {
+            // Sharded: straight to the entity's shard leader when known.
+            if let Some(leader) = match &entity {
+                Some(e) => self.shard_leader(e).await,
+                None => None,
+            } {
+                match self.post::<B, R>(&leader, path, body, wait_ms).await {
+                    Ok(Some(r)) => return r,
+                    // Not answering as the leader: back to the endpoints.
+                    Ok(None) | Err(_) => self.shard_map_stale(),
+                }
+            }
             let (i, base) = self.base();
             let mut req = self
                 .http
@@ -199,6 +288,46 @@ impl Client {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }
+    }
+
+    /// One try at `base`: `Some` when it answered for good (success or a
+    /// refusal), `None` when it is not the leader or is down.
+    async fn post<B: Serialize, R: DeserializeOwned>(
+        &self,
+        base: &str,
+        path: &str,
+        body: &B,
+        wait_ms: u64,
+    ) -> Result<Option<Result<R, ClientError>>, reqwest::Error> {
+        let mut req = self
+            .http
+            .post(format!("{base}{path}"))
+            .timeout(Duration::from_millis(wait_ms + 10_000))
+            .json(body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let r = req.send().await?;
+        let status = r.status().as_u16();
+        if r.status().is_success() {
+            return Ok(Some(r.json::<R>().await.map_err(|e| ClientError::Protocol(e.to_string()))));
+        }
+        if status == 503 || status == 421 {
+            return Ok(None);
+        }
+        let text = r.text().await.unwrap_or_default();
+        Ok(Some(Err(match serde_json::from_str::<ErrorBody>(&text) {
+            Ok(b) => ClientError::Rejected {
+                status,
+                code: b.error.code,
+                message: b.error.message,
+            },
+            Err(_) => ClientError::Rejected {
+                status,
+                code: "http".into(),
+                message: text,
+            },
+        })))
     }
 
     pub async fn health(&self) -> Result<Value, ClientError> {
