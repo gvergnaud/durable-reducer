@@ -148,6 +148,11 @@ impl SimDb {
     pub fn pending_timers(&self) -> usize {
         self.db.lock().unwrap().pending_timers()
     }
+
+    /// Whether the store holds a per-entity checkpoint row for `key`.
+    pub fn has_entity_row(&self, key: &EntityKey) -> bool {
+        self.db.lock().unwrap().entities.contains_key(key)
+    }
     /// The node that holds an unexpired lease, if any.
     pub fn leader(&self) -> Option<String> {
         let db = self.db.lock().unwrap();
@@ -183,6 +188,20 @@ impl Db {
         let (entity, key) = match &change {
             TimerChange::Set(t) => (t.entity.clone(), t.key.clone()),
             TimerChange::Remove { entity, key } => (entity.clone(), key.clone()),
+            TimerChange::RemoveAll { entity } => {
+                let keys: Vec<(EntityKey, String)> = self
+                    .timer_at
+                    .range((entity.clone(), String::new())..)
+                    .take_while(|((k, _), _)| k == entity)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in keys {
+                    if let Some(pos) = self.timer_at.remove(&k) {
+                        self.timers.remove(&pos);
+                    }
+                }
+                return;
+            }
         };
         if let Some(pos) = self.timer_at.remove(&(entity.clone(), key.clone())) {
             self.timers.remove(&pos);
@@ -346,8 +365,9 @@ impl Store for SimStore {
         lsn: Lsn,
         meta: &Durable,
         changed: &[(EntityKey, Entity)],
+        deleted: &[EntityKey],
     ) -> Result<(), StoreError> {
-        self.write(lsn, meta, Some(changed))
+        self.write(lsn, meta, Some((changed, deleted)))
     }
 
     fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
@@ -392,9 +412,13 @@ impl SimStore {
         &mut self,
         lsn: Lsn,
         image: &Durable,
-        changed: Option<&[(EntityKey, Entity)]>,
+        changed: Option<(&[(EntityKey, Entity)], &[EntityKey])>,
     ) -> Result<(), StoreError> {
         let io = |e: serde_json::Error| StoreError::Io(e.to_string());
+        let (changed, deleted) = match changed {
+            Some((c, d)) => (Some(c), d),
+            None => (None, &[][..]),
+        };
         let bytes = serde_json::to_vec(image).map_err(io)?;
         let rows: Vec<(EntityKey, Vec<u8>)> = changed
             .unwrap_or_default()
@@ -420,6 +444,9 @@ impl SimStore {
         for (k, body) in rows {
             db.stats.entity_bytes += body.len() as u64;
             db.entities.insert(k, body);
+        }
+        for k in deleted {
+            db.entities.remove(k);
         }
         db.log = db.log.split_off(&(prev + 1));
         db.stats.checkpoints += 1;

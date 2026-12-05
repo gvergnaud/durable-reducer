@@ -350,6 +350,23 @@ pub struct TimerPos {
 pub enum TimerChange {
     Set(Timer),
     Remove { entity: EntityKey, key: String },
+    /// Every timer of the entity (it expired).
+    RemoveAll { entity: EntityKey },
+}
+
+/// The timer that deletes an ended entity once its retention runs out.
+pub const EXPIRE_TIMER: &str = "__expire";
+
+pub fn expire_timer(entity: &EntityKey, fire_at: Millis) -> Timer {
+    Timer {
+        entity: entity.clone(),
+        key: EXPIRE_TIMER.into(),
+        fire_at,
+        action: Action {
+            ty: EXPIRE_TIMER.into(),
+            payload: Json::Null,
+        },
+    }
 }
 
 /// The changes `record` makes to the pending timers, in order: a commit
@@ -358,7 +375,11 @@ pub enum TimerChange {
 pub fn timer_changes(record: &Record) -> Vec<TimerChange> {
     match record {
         Record::Committed {
-            entity, at, outcome, ..
+            entity,
+            at,
+            outcome,
+            expire_at,
+            ..
         } => {
             let cancels = outcome.cancel_timers.iter().map(|key| TimerChange::Remove {
                 entity: entity.clone(),
@@ -372,8 +393,17 @@ pub fn timer_changes(record: &Record) -> Vec<TimerChange> {
                     action: t.action.clone(),
                 })
             });
-            cancels.chain(sets).collect()
+            let expire = expire_at.map(|at| TimerChange::Set(expire_timer(entity, at)));
+            cancels.chain(sets).chain(expire).collect()
         }
+        Record::Terminated {
+            entity,
+            expire_at: Some(at),
+            ..
+        } => vec![TimerChange::Set(expire_timer(entity, *at))],
+        Record::Expired { entity, .. } => vec![TimerChange::RemoveAll {
+            entity: entity.clone(),
+        }],
         Record::TimerFired { entity, key, .. } => vec![TimerChange::Remove {
             entity: entity.clone(),
             key: key.clone(),
@@ -504,12 +534,25 @@ pub enum Record {
         /// the commit may consume no item.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         hosted: bool,
+        /// The commit ends the entity: when its row and everything it kept
+        /// are deleted (`Config::ended_retention_ms`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expire_at: Option<Millis>,
     },
     /// Ended from outside: pending updates fail, the owner loses its lease.
     Terminated {
         entity: EntityKey,
         at: Millis,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expire_at: Option<Millis>,
+    },
+    /// An ended entity's retention ran out, or an admin deleted it: the
+    /// entity, its events, Update results, timers and effects are gone. A
+    /// later message to its key starts a new entity.
+    Expired {
+        entity: EntityKey,
+        at: Millis,
     },
     /// A consumer read the events through `upto`: they may be dropped.
     EventsTrimmed {
@@ -568,6 +611,7 @@ impl Record {
             | Record::EffectFailed { .. } => vec![],
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
+            | Record::Expired { entity, .. }
             | Record::EventsTrimmed { entity, .. }
             | Record::Snapshotted { entity, .. }
             | Record::TimerFired { entity, .. }

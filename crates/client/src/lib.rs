@@ -422,6 +422,14 @@ impl Client {
         Ok(v["cursor"].as_u64().unwrap_or(0))
     }
 
+    /// Admin: delete an entity now, ended or not.
+    pub async fn delete(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
+        let _: Value = self
+            .call("/v1/delete", &json!({ "entity": entity, "reason": reason }), 0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn terminate(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
         let _: Value = self
             .call(

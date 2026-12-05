@@ -422,6 +422,8 @@ impl Store for PgStore {
         // The pending timers these records leave, by (entity, key): the last
         // change wins (a cancel then a set, a set then its firing).
         let mut timers: BTreeMap<(EntityKey, String), Option<Timer>> = BTreeMap::new();
+        // Entities whose every timer goes (expired), before the changes after.
+        let mut cleared: Vec<EntityKey> = Vec::new();
         for r in records {
             for change in timer_changes(r) {
                 match change {
@@ -430,6 +432,10 @@ impl Store for PgStore {
                     }
                     TimerChange::Remove { entity, key } => {
                         timers.insert((entity, key), None);
+                    }
+                    TimerChange::RemoveAll { entity } => {
+                        timers.retain(|(e, _), _| e != &entity);
+                        cleared.push(entity);
                     }
                 }
             }
@@ -450,6 +456,18 @@ impl Store for PgStore {
                     )));
                 }
                 Err(e) => return Err(io(e)),
+            }
+            if !cleared.is_empty() {
+                let types: Vec<&str> = cleared.iter().map(|k| k.ty.as_str()).collect();
+                let ids: Vec<&str> = cleared.iter().map(|k| k.id.as_str()).collect();
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {t_timers} t USING UNNEST($1::text[], $2::text[]) AS d(ty, id)
+                         WHERE t.entity_type = d.ty AND t.entity_id = d.id"
+                    ),
+                    &[&types, &ids],
+                )
+                .map_err(io)?;
             }
             if !timers.is_empty() {
                 let (mut types, mut ids, mut keys) = (Vec::new(), Vec::new(), Vec::new());
@@ -579,8 +597,9 @@ impl Store for PgStore {
         lsn: Lsn,
         meta: &Durable,
         changed: &[(EntityKey, Entity)],
+        deleted: &[EntityKey],
     ) -> Result<(), StoreError> {
-        self.write_checkpoint_rows(lsn, meta, Some(changed))
+        self.write_checkpoint_rows(lsn, meta, Some((changed, deleted)))
     }
 
     fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
@@ -626,8 +645,14 @@ impl PgStore {
         &mut self,
         lsn: Lsn,
         durable: &Durable,
-        changed: Option<&[(EntityKey, Entity)]>,
+        changed: Option<(&[(EntityKey, Entity)], &[EntityKey])>,
     ) -> Result<(), StoreError> {
+        let (changed, deleted) = match changed {
+            Some((c, d)) => (Some(c), d),
+            None => (None, &[][..]),
+        };
+        let d_types: Vec<&str> = deleted.iter().map(|k| k.ty.as_str()).collect();
+        let d_ids: Vec<&str> = deleted.iter().map(|k| k.id.as_str()).collect();
         let body = serde_json::to_vec(durable).map_err(io)?;
         let (mut types, mut ids, mut bodies, mut live) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -677,6 +702,16 @@ impl PgStore {
                                        live = EXCLUDED.live"
                     ),
                     &[&types, &ids, &bodies, &(lsn as i64), &live],
+                )
+                .map_err(io)?;
+            }
+            if !d_types.is_empty() {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {t_entities} e USING UNNEST($1::text[], $2::text[]) AS d(ty, id)
+                         WHERE e.entity_type = d.ty AND e.entity_id = d.id"
+                    ),
+                    &[&d_types, &d_ids],
                 )
                 .map_err(io)?;
             }

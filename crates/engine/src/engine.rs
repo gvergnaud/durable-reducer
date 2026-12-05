@@ -110,6 +110,15 @@ pub struct Config {
     /// (`Store::load_entities`). `None`: every entity stays in memory.
     #[serde(default)]
     pub evict_idle_ms: Option<Millis>,
+    /// How long an ended entity is kept (its result, events, Update
+    /// results) before an `Expired` record deletes it, as a Temporal
+    /// namespace's retention. `None`: kept forever.
+    #[serde(default = "default_retention")]
+    pub ended_retention_ms: Option<Millis>,
+}
+
+fn default_retention() -> Option<Millis> {
+    Some(30 * 24 * 3_600_000)
 }
 
 impl Default for Config {
@@ -130,6 +139,7 @@ impl Default for Config {
             ephemeral_retention: 10_000,
             timer_window: None,
             evict_idle_ms: None,
+            ended_retention_ms: default_retention(),
         }
     }
 }
@@ -233,6 +243,8 @@ pub struct Engine {
     /// The last sweep found idle entities whose row is not written yet: a
     /// checkpoint lets the next one drop them.
     evict_wants_checkpoint: bool,
+    /// Entities expired since the last checkpoint: their rows go.
+    deleted: BTreeSet<EntityKey>,
 }
 
 /// What a checkpoint writes: the whole image, or (stores that keep one row
@@ -244,6 +256,8 @@ pub enum CheckpointImage {
     ByEntity {
         /// The image without its entities.
         meta: Durable,
+        /// Entities expired since the last checkpoint: their rows go.
+        deleted: Vec<EntityKey>,
         /// Every entity changed since the last checkpoint (all of them on
         /// the first one after a start).
         changed: Vec<(EntityKey, Entity)>,
@@ -298,6 +312,7 @@ impl Engine {
             last_sweep: 0,
             evict_gen: 0,
             evict_wants_checkpoint: false,
+            deleted: BTreeSet::new(),
         };
         // An image written before Updates moved into their entity.
         for (id, u) in std::mem::take(&mut engine.d.updates) {
@@ -689,6 +704,7 @@ impl Engine {
             }
             None => None,
         };
+        let expire_at = self.expire_at(now, req.outcome.end.is_some());
         Ok(Plan::with(
             vec![Record::Committed {
                 entity: req.entity,
@@ -701,6 +717,7 @@ impl Engine {
                 snapshot,
                 patch: None,
                 hosted: false,
+                expire_at,
             }],
             CommitReply {
                 version,
@@ -774,6 +791,7 @@ impl Engine {
             self.check_patch(e, patch)?;
         }
         let snapshot = self.snapshot_of(version, req.state)?;
+        let expire_at = self.expire_at(now, req.outcome.end.is_some());
         Ok(Plan::with(
             vec![Record::Committed {
                 entity: req.entity,
@@ -786,6 +804,7 @@ impl Engine {
                 snapshot,
                 patch: req.state_patch,
                 hosted: true,
+                expire_at,
             }],
             CommitReply {
                 version,
@@ -924,9 +943,81 @@ impl Engine {
                 entity: entity.clone(),
                 at: now,
                 reason,
+                expire_at: self.expire_at(now, true),
             }],
             (),
         ))
+    }
+
+    /// Forget an entity and everything it kept.
+    fn expire(&mut self, entity: &EntityKey) {
+        self.d.entities.remove(entity);
+        self.leases.remove(entity);
+        self.ephemeral.remove(entity);
+        self.evicted.remove(entity);
+        self.recent.remove(entity);
+        if self.in_ready.remove(entity) {
+            self.ready.retain(|k| k != entity);
+        }
+        let timers: Vec<String> = self
+            .d
+            .timers
+            .range((entity.clone(), String::new())..)
+            .take_while(|((k, _), _)| k == entity)
+            .map(|((_, key), _)| key.clone())
+            .collect();
+        for key in timers {
+            self.remove_timer(entity, &key);
+        }
+        let effects: Vec<String> = self
+            .d
+            .effects
+            .values()
+            .filter(|fx| &fx.entity == entity)
+            .map(|fx| fx.id.clone())
+            .collect();
+        for id in effects {
+            if let Some(fx) = self.d.effects.remove(&id) {
+                self.effect_queue.remove(&(fx.ready_at, id.clone()));
+            }
+            self.in_flight.remove(&id);
+        }
+        if let Some(dirty) = self.dirty.as_mut() {
+            dirty.remove(entity);
+        }
+        self.deleted.insert(entity.clone());
+    }
+
+    /// When an entity that ends at `now` expires.
+    fn expire_at(&self, now: Millis, ends: bool) -> Option<Millis> {
+        self.cfg.ended_retention_ms.filter(|_| ends).map(|r| now + r)
+    }
+
+    /// An admin deletes an entity now, ended or not: it ends (a pending
+    /// Update fails) and expires at once.
+    pub fn decide_delete(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        reason: String,
+    ) -> Result<Plan<()>, EngineError> {
+        let Some(e) = self.d.entities.get(entity) else {
+            return Err(EngineError::NotFound(entity.to_string()));
+        };
+        let mut records = Vec::new();
+        if e.ended.is_none() {
+            records.push(Record::Terminated {
+                entity: entity.clone(),
+                at: now,
+                reason,
+                expire_at: None,
+            });
+        }
+        records.push(Record::Expired {
+            entity: entity.clone(),
+            at: now,
+        });
+        Ok(Plan::with(records, ()))
     }
 
     /// An event that is not stored: a reader tailing the entity sees it, in
@@ -1309,6 +1400,13 @@ impl Engine {
             if *fire_at > now + early_timers_ms() {
                 break;
             }
+            if key == EXPIRE_TIMER {
+                records.push(Record::Expired {
+                    entity: entity.clone(),
+                    at: now,
+                });
+                continue;
+            }
             records.push(Record::TimerFired {
                 entity: entity.clone(),
                 key: key.clone(),
@@ -1534,7 +1632,12 @@ impl Engine {
             updates: self.d.updates.clone(),
             done_updates: self.d.done_updates.clone(),
         };
-        CheckpointImage::ByEntity { meta, changed }
+        let deleted = std::mem::take(&mut self.deleted).into_iter().collect();
+        CheckpointImage::ByEntity {
+            meta,
+            changed,
+            deleted,
+        }
     }
 
     /// The rows of the last checkpoint image are in the store: its entities
@@ -1682,6 +1785,7 @@ impl Engine {
             Record::Epoch { .. } | Record::TimersPaged { .. } => vec![],
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
+            | Record::Expired { entity, .. }
             | Record::EventsTrimmed { entity, .. }
             | Record::Snapshotted { entity, .. }
             | Record::TimerFired { entity, .. }
@@ -1769,7 +1873,11 @@ impl Engine {
                 snapshot,
                 patch,
                 hosted,
+                expire_at,
             } => {
+                if let Some(at) = expire_at {
+                    self.add_timer(expire_timer(&entity, at));
+                }
                 if hosted {
                     self.apply_hosted_commit(
                         entity,
@@ -1794,7 +1902,16 @@ impl Engine {
                     )
                 }
             }
-            Record::Terminated { entity, at, reason } => {
+            Record::Expired { entity, .. } => self.expire(&entity),
+            Record::Terminated {
+                entity,
+                at,
+                reason,
+                expire_at,
+            } => {
+                if let Some(at) = expire_at {
+                    self.add_timer(expire_timer(&entity, at));
+                }
                 let version = self.d.entities[&entity].version;
                 self.end(
                     &entity,

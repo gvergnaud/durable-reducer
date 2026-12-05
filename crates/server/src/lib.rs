@@ -151,7 +151,7 @@ fn required_role(path: &str) -> Option<AuthRole> {
         "/v1/health" => return None,
         "/v1/send" | "/v1/update" | "/v1/entity" => AuthRole::Client,
         p if p.starts_with("/v1/update/") => AuthRole::Client,
-        "/v1/unblock" | "/v1/journal" => AuthRole::Admin,
+        "/v1/unblock" | "/v1/journal" | "/v1/delete" => AuthRole::Admin,
         _ => AuthRole::Worker,
     })
 }
@@ -1089,6 +1089,7 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/hosted/release", post(release))
         .route("/v1/hosted/ephemeral", post(publish_ephemeral))
         .route("/v1/terminate", post(terminate))
+        .route("/v1/delete", post(delete))
         .route("/v1/status", post(status))
         .route("/v1/events/read", post(read_events))
         .route("/v1/events/trim", post(trim_events))
@@ -1468,6 +1469,14 @@ pub struct TerminateBody {
     pub entity: EntityKey,
     #[serde(default)]
     pub reason: String,
+}
+
+/// Admin: delete an entity now (ended or not), with its events, Update
+/// results, timers and effects.
+async fn delete(State(s): State<Arc<Shared>>, Json(b): Json<TerminateBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
+    exec(&s, move |n, now| n.delete(now, &b.entity, b.reason)).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn terminate(State(s): State<Arc<Shared>>, Json(b): Json<TerminateBody>) -> ApiResult<Value> {

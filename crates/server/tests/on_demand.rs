@@ -71,7 +71,7 @@ fn seed(pg: PgConfig) {
         lsn += 1;
         let rows: Vec<(EntityKey, Entity)> =
             chunk.iter().map(|e| (e.key.clone(), e.clone())).collect();
-        store.checkpoint_entities(lsn, &meta, &rows).unwrap();
+        store.checkpoint_entities(lsn, &meta, &rows, &[]).unwrap();
     }
 }
 

@@ -89,15 +89,16 @@ pub trait Store: Send {
     }
 
     /// Per-entity checkpoint at `lsn`: `meta` is the image without its
-    /// entities, `changed` the entities changed since the last checkpoint
-    /// (entities are never removed). Recovery reads `meta` with every row.
+    /// entities, `changed` the entities changed since the last checkpoint,
+    /// `deleted` those expired since (their rows go). Recovery reads `meta` with every row.
     fn checkpoint_entities(
         &mut self,
         lsn: Lsn,
         meta: &Durable,
         changed: &[(EntityKey, Entity)],
+        deleted: &[EntityKey],
     ) -> Result<(), StoreError> {
-        let _ = (lsn, meta, changed);
+        let _ = (lsn, meta, changed, deleted);
         Err(StoreError::Io("this store does not checkpoint by entity".into()))
     }
 
@@ -121,8 +122,12 @@ pub trait Store: Send {
     fn write_checkpoint(&mut self, lsn: Lsn, image: &CheckpointImage) -> Result<(), StoreError> {
         match image {
             CheckpointImage::Full(d) => self.checkpoint(lsn, d),
-            CheckpointImage::ByEntity { meta, changed } => {
-                self.checkpoint_entities(lsn, meta, changed)
+            CheckpointImage::ByEntity {
+                meta,
+                changed,
+                deleted,
+            } => {
+                self.checkpoint_entities(lsn, meta, changed, deleted)
             }
         }
     }

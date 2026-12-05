@@ -450,6 +450,11 @@ impl Core {
         self.run(|e| e.decide_terminate(now, entity, reason))
     }
 
+    /// Admin: delete the entity now, ended or not.
+    pub fn delete(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Gated<()> {
+        self.run(|e| e.decide_delete(now, entity, reason))
+    }
+
     pub fn publish_ephemeral(
         &mut self,
         now: Millis,
@@ -774,6 +779,16 @@ impl<S: Store> Node<S> {
     ) -> Result<(), NodeError> {
         self.ensure([entity])?;
         self.exec(|c| c.terminate(now, entity, reason))
+    }
+
+    pub fn delete(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        reason: String,
+    ) -> Result<(), NodeError> {
+        self.ensure([entity])?;
+        self.exec(|c| c.delete(now, entity, reason))
     }
 
     pub fn publish_ephemeral(
