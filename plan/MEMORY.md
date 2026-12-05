@@ -119,6 +119,7 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Profiles under cProfile miss Temporal's workflow threads and durable's native threads: compare wall-clock throughput, not profiler totals.
 - Per-entity checkpoints (T11): the engine's dirty set starts as "all" on every `Engine::new`, so the first checkpoint after a start or a reset writes every entity (also what makes old whole-image checkpoints safe to switch from). A whole image (`Store::checkpoint`) deletes the entity rows. Entities are never removed from `d.entities` today; T13 (deletion) must add a row delete.
 - The checkpoint meta image still holds `effects`, `timers` (the window), `updates` and `done_updates`: they grow with load until T11b.
+- The bench stub model's state is per process: anything it counts per turn must also be readable from the request, or a durable Session resumed in another worker process looks broken (R05). Worker RSS per sleeping session measures the peak of concurrent Sessions kept by the allocator, not what a sleeping Session holds (0 after a collection).
 - `VIBE_SESSION_BACKEND` accepts only `temporal|durable` until T27 adds `restate`; `_server_process()` in the bench finds the server by process name.
 
 ## Where things are reported
