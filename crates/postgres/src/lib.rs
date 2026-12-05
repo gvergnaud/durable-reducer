@@ -10,7 +10,8 @@
 //!   at `lsn`. Writing one drops the records the *previous* checkpoint
 //!   covered, so a follower a little behind can still read the records it
 //!   misses instead of reloading the whole image.
-//! - `<p>_leader (id = 1, node, addr, expires_at)`: the leader lease, granted
+//! - `<p>_leader (id = 1, node, addr, expires_at, term)`: the leader lease
+//!   (`term` counts its changes of hands), granted
 //!   by the database's clock (`now()`), never by the nodes' clocks.
 //!
 //! Records and images are stored as JSON bytes (`bytea`, not `jsonb`): the
@@ -132,6 +133,7 @@ impl PgStore {
                      node TEXT NOT NULL,
                      addr TEXT NOT NULL,
                      expires_at TIMESTAMPTZ NOT NULL);
+                 ALTER TABLE {leader} ADD COLUMN IF NOT EXISTS term BIGINT NOT NULL DEFAULT 1;
                  CREATE TABLE IF NOT EXISTS {timers} (
                      entity_type TEXT COLLATE \"C\" NOT NULL,
                      entity_id TEXT COLLATE \"C\" NOT NULL,
@@ -332,7 +334,8 @@ impl PgStore {
     /// Wipe this prefix's tables (tests).
     pub fn reset(&mut self) -> Result<(), StoreError> {
         let sql = format!(
-            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};",
+            // CASCADE: the read-only views (`<p>_v_*`) depend on the tables.
+            "DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE;",
             self.t_log, self.t_checkpoint, self.t_leader, self.t_timers, self.t_entities
         );
         self.client = None;
@@ -782,16 +785,18 @@ impl Leadership for PgStore {
                 "INSERT INTO {t} (id, node, addr, expires_at)
                  VALUES (1, $1, $2, clock_timestamp() + $3 * interval '1 millisecond')
                  ON CONFLICT (id) DO UPDATE
-                   SET node = EXCLUDED.node, addr = EXCLUDED.addr, expires_at = EXCLUDED.expires_at
+                   SET node = EXCLUDED.node, addr = EXCLUDED.addr, expires_at = EXCLUDED.expires_at,
+                       term = CASE WHEN {t}.node = EXCLUDED.node THEN {t}.term ELSE {t}.term + 1 END
                    WHERE {t}.node = EXCLUDED.node OR {t}.expires_at < clock_timestamp()"
             );
             c.execute(&sql, &[&node, &addr, &ttl]).map_err(io)?;
             let row = c
-                .query_one(&format!("SELECT node, addr FROM {t} WHERE id = 1"), &[])
+                .query_one(&format!("SELECT node, addr, term FROM {t} WHERE id = 1"), &[])
                 .map_err(io)?;
             Ok(Leader {
                 node: row.get(0),
                 addr: row.get(1),
+                term: row.get::<_, i64>(2) as u64,
             })
         })
     }

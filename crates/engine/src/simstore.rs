@@ -50,6 +50,7 @@ struct LeaderRow {
     node: String,
     addr: String,
     expires_at: Millis,
+    term: u64,
 }
 
 struct Db {
@@ -464,16 +465,23 @@ impl Leadership for SimStore {
             .as_ref()
             .is_none_or(|l| l.node == node || l.expires_at <= now);
         if free {
+            let term = match &db.leader {
+                Some(l) if l.node == node => l.term,
+                Some(l) => l.term + 1,
+                None => 1,
+            };
             db.leader = Some(LeaderRow {
                 node: node.into(),
                 addr: addr.into(),
                 expires_at: now + ttl_ms,
+                term,
             });
         }
         let l = db.leader.as_ref().unwrap();
         Ok(Leader {
             node: l.node.clone(),
             addr: l.addr.clone(),
+            term: l.term,
         })
     }
 

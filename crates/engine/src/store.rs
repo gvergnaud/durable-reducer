@@ -168,4 +168,9 @@ pub trait Leadership: Send {
 pub struct Leader {
     pub node: String,
     pub addr: String,
+    /// How many times the lease changed hands. A leader whose renewal comes
+    /// back with another term lost the lease meanwhile (another node may have
+    /// led and written), even if it holds it again: it must step down and
+    /// catch up, or it would serve reads from a stale core.
+    pub term: u64,
 }

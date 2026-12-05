@@ -174,7 +174,8 @@ fn the_lease_goes_to_one_node_until_it_expires_or_is_released() {
         b.acquire("b", "http://b", 300).unwrap(),
         Leader {
             node: "a".into(),
-            addr: "http://a".into()
+            addr: "http://a".into(),
+            term: 1
         }
     );
     assert_eq!(

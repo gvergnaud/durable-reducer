@@ -638,6 +638,8 @@ enum Seat {
         store: SimStore,
         lease_until: Millis,
         renew_at: Millis,
+        /// The lease's term when this node took it.
+        term: u64,
     },
 }
 
@@ -700,7 +702,7 @@ impl ClusterBackend {
 
     /// Write the epoch at the end of the log and serve, or go down when
     /// another node wrote first.
-    fn lead(&mut self, i: usize, rng: &mut ChaCha8Rng, now: Millis, local_now: Millis, stats: &mut Stats) {
+    fn lead(&mut self, i: usize, term: u64, rng: &mut ChaCha8Rng, now: Millis, local_now: Millis, stats: &mut Stats) {
         let name = self.nodes[i].name.clone();
         let n = &mut self.nodes[i];
         let Seat::Follower {
@@ -727,6 +729,7 @@ impl ClusterBackend {
                             store,
                             lease_until,
                             renew_at: local_now + self.lease_ms / 4,
+                            term,
                         };
                     }
                     // Fenced (another node wrote first) or ambiguous: crash-only.
@@ -790,7 +793,7 @@ impl ClusterBackend {
                         Err(_) => return,
                     }
                 }
-                self.lead(i, rng, now, local_now, stats);
+                self.lead(i, leader.term, rng, now, local_now, stats);
             }
             Seat::Follower { core, store } => {
                 // Tail the log.
@@ -818,13 +821,14 @@ impl ClusterBackend {
                         Err(_) => return,
                     }
                 }
-                self.lead(i, rng, now, local_now, stats);
+                self.lead(i, leader.term, rng, now, local_now, stats);
             }
             Seat::Leader {
                 core,
                 store,
                 lease_until,
                 renew_at,
+                term,
             } => {
                 if core.is_down().is_some() {
                     if core.is_down().is_some_and(|w| w.contains("deposed")) {
@@ -834,6 +838,9 @@ impl ClusterBackend {
                 }
                 if local_now >= *renew_at {
                     match store.acquire(&name, &name, self.lease_ms) {
+                        // Held again after it changed hands: another node may
+                        // have written meanwhile, and this core missed it.
+                        Ok(l) if l.node == name && l.term != *term => return self.down(i, rng, now),
                         Ok(l) if l.node == name => {
                             *lease_until = local_now + self.lease_ms * 2 / 3;
                             *renew_at = local_now + self.lease_ms / 4;
@@ -1009,7 +1016,12 @@ impl Backend for ClusterBackend {
 struct Sim<B: Backend> {
     rng: ChaCha8Rng,
     now: Millis,
-    backend: B,
+    /// One backend per shard: each its own log, store, leader and faults.
+    /// An entity lives in shard `shard_of(key, shards.len())`.
+    shards: Vec<B>,
+    /// How many reducer and hosted entities the clients address.
+    entities: usize,
+    hosted_entities: usize,
     cfg: Config,
     faults: Faults,
     clients: Vec<Client>,
@@ -1067,21 +1079,29 @@ fn sim_config(rng: &mut ChaCha8Rng) -> Config {
 
 impl Sim<WalBackend> {
     fn single(seed: u64) -> Self {
+        Self::single_sharded(seed, 1)
+    }
+
+    /// `shards` nodes, each on its own simulated disk.
+    fn single_sharded(seed: u64, shards: usize) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let faults = faulty();
         let cfg = sim_config(&mut rng);
-        let backend = WalBackend::new(&mut rng, &cfg, &faults);
-        Sim::with(rng, backend, cfg, faults)
+        let backends = (0..shards)
+            .map(|_| WalBackend::new(&mut rng, &cfg, &faults))
+            .collect();
+        Sim::with(rng, backends, cfg, faults)
     }
 }
 
 impl Sim<ClusterBackend> {
     fn cluster(seed: u64) -> Self {
-        Self::cluster_with(seed, env("SIM_MUTANT_SKIP_FENCE").is_some())
+        Self::cluster_with(seed, env("SIM_MUTANT_SKIP_FENCE").is_some(), 1)
     }
 
     /// `skip_fence`: the mutant whose database lets a deposed leader append.
-    fn cluster_with(seed: u64, skip_fence: bool) -> Self {
+    /// `shards`: clusters of three nodes, each on its own simulated database.
+    fn cluster_with(seed: u64, skip_fence: bool, shards: usize) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let faults = Faults {
             // Node crashes are process crashes; the database keeps what it
@@ -1096,22 +1116,34 @@ impl Sim<ClusterBackend> {
             ..faulty()
         };
         let cfg = sim_config(&mut rng);
-        let backend = ClusterBackend::new(&mut rng, &cfg);
-        backend.db.set_faults(SimDbFaults {
-            append_fail: 0.01,
-            append_ambiguous: 0.01,
-            skip_fence,
-        });
-        Sim::with(rng, backend, cfg, faults)
+        let backends: Vec<ClusterBackend> = (0..shards)
+            .map(|_| ClusterBackend::new(&mut rng, &cfg))
+            .collect();
+        for backend in &backends {
+            backend.db.set_faults(SimDbFaults {
+                append_fail: 0.01,
+                append_ambiguous: 0.01,
+                skip_fence,
+            });
+        }
+        Sim::with(rng, backends, cfg, faults)
     }
 }
 
 impl<B: Backend> Sim<B> {
-    fn with(rng: ChaCha8Rng, backend: B, cfg: Config, faults: Faults) -> Self {
+    fn with(rng: ChaCha8Rng, shards: Vec<B>, cfg: Config, faults: Faults) -> Self {
+        // More entities when sharded, so most shards hold some of each.
+        let (entities, hosted_entities) = if shards.len() > 1 {
+            (ENTITIES * 3, HOSTED_ENTITIES * 2)
+        } else {
+            (ENTITIES, HOSTED_ENTITIES)
+        };
         Sim {
             rng,
             now: 1_000,
-            backend,
+            shards,
+            entities,
+            hosted_entities,
             cfg,
             faults,
             clients: (0..4)
@@ -1164,14 +1196,13 @@ impl<B: Backend> Sim<B> {
     /// flushes now (with everything else pending) or keeps the reply waiting
     /// for a later flush; the waiting reply is never delivered (the caller
     /// sees a lost reply and retries), and a crash drops what is pending.
-    fn call<T>(&mut self, f: impl FnOnce(&mut Core, Millis) -> Gated<T>) -> Net<T> {
+    fn call<T>(&mut self, shard: usize, f: impl FnOnce(&mut Core, Millis) -> Gated<T>) -> Net<T> {
         if self.chance(self.faults.lost_request) {
             self.stats.lost += 1;
             return Net::Lost;
         }
         let Some(result) =
-            self.backend
-                .call(&mut self.rng, self.now, &self.faults, &mut self.stats, f)
+            self.shards[shard].call(&mut self.rng, self.now, &self.faults, &mut self.stats, f)
         else {
             return Net::Lost;
         };
@@ -1188,6 +1219,20 @@ impl<B: Backend> Sim<B> {
         }
     }
 
+    /// The shard that owns `key`.
+    fn at(&self, key: &EntityKey) -> usize {
+        shard_of(key, self.shards.len())
+    }
+
+    /// Any shard, for a call with no entity (a poll): a server polls the
+    /// shards it leads in turn.
+    fn any(&mut self) -> usize {
+        match self.shards.len() {
+            1 => 0,
+            n => self.rng.gen_range(0..n),
+        }
+    }
+
     // --- clients ------------------------------------------------------
 
     fn new_op(&mut self) -> Op {
@@ -1195,7 +1240,7 @@ impl<B: Backend> Sim<B> {
         let id = format!("op{}", self.op_counter);
         if self.rng.gen_bool(0.3) {
             // A message to a Session: its owner applies it and appends an event.
-            let entity = hosted_key(self.rng.gen_range(0..HOSTED_ENTITIES));
+            let entity = hosted_key(self.rng.gen_range(0..self.hosted_entities));
             return Op::Send {
                 entity,
                 action: Action {
@@ -1206,9 +1251,17 @@ impl<B: Backend> Sim<B> {
                 acked: false,
             };
         }
-        let ei = self.rng.gen_range(0..ENTITIES);
+        let ei = self.rng.gen_range(0..self.entities);
         let entity = key(ei);
-        let roll = self.rng.gen_range(0..100);
+        let mut roll = self.rng.gen_range(0..100);
+        // A send to another shard needs an outbox (T19): until then, only
+        // transfers between entities of one shard.
+        let peers: Vec<usize> = (0..self.entities)
+            .filter(|&j| j != ei && self.at(&key(j)) == self.at(&entity))
+            .collect();
+        if peers.is_empty() && (45..=64).contains(&roll) {
+            roll = 0;
+        }
         let (ty, payload, update) = match roll {
             0..=44 => {
                 let n = self.rng.gen_range(1..100);
@@ -1231,7 +1284,8 @@ impl<B: Backend> Sim<B> {
                 )
             }
             45..=64 => {
-                let to = (ei + self.rng.gen_range(1..ENTITIES)) % ENTITIES;
+                let to = (ei + self.rng.gen_range(1..self.entities)) % self.entities;
+                let to = if peers.contains(&to) { to } else { peers[to % peers.len()] };
                 let n = self.rng.gen_range(1..50);
                 self.oracle.deltas.insert(id.clone(), (entity.clone(), -n));
                 self.oracle.deltas.insert(format!("{id}>rx"), (key(to), n));
@@ -1292,7 +1346,7 @@ impl<B: Backend> Sim<B> {
                 acked,
             } => {
                 let (e, a, k) = (entity.clone(), action.clone(), id.clone());
-                match self.call(move |n, now| n.send(now, &e, a, Some(k))) {
+                match self.call(self.at(&entity), move |n, now| n.send(now, &e, a, Some(k))) {
                     Net::Ok(_) if entity.ty == HOSTED => {
                         self.oracle.hosted_acked.insert(id.clone(), entity.clone());
                         done = true;
@@ -1319,7 +1373,7 @@ impl<B: Backend> Sim<B> {
             } => {
                 let (e, a, u) = (entity.clone(), action.clone(), id.clone());
                 // Registering again is idempotent: it returns the status.
-                match self.call(move |n, now| n.update(now, &e, a, u)) {
+                match self.call(self.at(&entity), move |n, now| n.update(now, &e, a, u)) {
                     Net::Ok(reply) => {
                         self.oracle.acked.insert(id.clone(), entity.clone());
                         if let UpdateReply::Done { outcome, .. } = reply {
@@ -1388,7 +1442,8 @@ impl<B: Backend> Sim<B> {
             None => {
                 let name = self.workers[w].name.clone();
                 let types = vec![TYPE.to_string()];
-                match self.call(move |n, now| n.poll_activation(now, &name, &types)) {
+                let shard = self.any();
+                match self.call(shard, move |n, now| n.poll_activation(now, &name, &types)) {
                     Net::Ok(Some(a)) => a,
                     _ => return,
                 }
@@ -1399,7 +1454,7 @@ impl<B: Backend> Sim<B> {
             Some((v, st)) if v == act.version => st,
             _ => {
                 let e = act.entity.clone();
-                let r = match self.call(move |n, _| n.rehydrate(&e)) {
+                let r = match self.call(self.at(&act.entity), move |n, _| n.rehydrate(&e)) {
                     Net::Ok(r) => r,
                     _ => return, // the lease will expire
                 };
@@ -1455,7 +1510,7 @@ impl<B: Backend> Sim<B> {
     fn try_commit(&mut self, w: usize) {
         let p = self.workers[w].pending.take().unwrap();
         let req = p.req.clone();
-        match self.call(move |n, now| n.commit(now, req)) {
+        match self.call(self.at(&p.req.entity), move |n, now| n.commit(now, req)) {
             Net::Ok(reply) => {
                 let k = (p.req.entity.clone(), reply.version);
                 if let Some(prev) = self.oracle.commits.insert(k.clone(), p.req.token) {
@@ -1524,7 +1579,7 @@ impl<B: Backend> Sim<B> {
             schema: 1,
             state: serde_json::to_value(&st).unwrap(),
         };
-        let _ = self.call(move |n, now| n.snapshot(now, &entity, version, blob));
+        let _ = self.call(self.at(&entity), move |n, now| n.snapshot(now, &entity, version, blob));
     }
 
     // --- effect runners -------------------------------------------------
@@ -1542,13 +1597,14 @@ impl<B: Backend> Sim<B> {
             };
             for _ in 0..times {
                 let (id, attempt, res) = (task.effect_id.clone(), task.attempt, result.clone());
-                let _ = self.call(move |n, now| n.complete_effect(now, &id, attempt, res));
+                let _ = self.call(self.at(&task.entity), move |n, now| n.complete_effect(now, &id, attempt, res));
             }
             return;
         }
         let name = self.runners[r].name.clone();
         let types = vec![TYPE.to_string()];
-        let Net::Ok(Some(task)) = self.call(move |n, now| n.poll_effect(now, &name, &types)) else {
+        let shard = self.any();
+        let Net::Ok(Some(task)) = self.call(shard, move |n, now| n.poll_effect(now, &name, &types)) else {
             return;
         };
         let (result, at) = self.run_effect(&task);
@@ -1608,7 +1664,7 @@ impl<B: Backend> Sim<B> {
                 result.clone(),
                 activate.clone(),
             );
-            if let Net::Ok(reply) = self.call(move |n, now| {
+            if let Net::Ok(reply) = self.call(self.at(&task.entity), move |n, now| {
                 n.complete_effect_eager(now, &id, attempt, res, activate.as_ref())
             }) {
                 if let Some(activation) = reply.activation {
@@ -1633,9 +1689,10 @@ impl<B: Backend> Sim<B> {
             + self.runners.len();
         let mut pick = self.rng.gen_range(0..actors);
         if pick == 0 {
-            return self
-                .backend
-                .step(&mut self.rng, self.now, &self.faults, &mut self.stats);
+            for shard in &mut self.shards {
+                shard.step(&mut self.rng, self.now, &self.faults, &mut self.stats);
+            }
+            return;
         }
         pick -= 1;
         if pick < self.clients.len() {
@@ -1657,7 +1714,7 @@ impl<B: Backend> Sim<B> {
     }
 
     fn idle(&self) -> bool {
-        self.backend.idle()
+        self.shards.iter().all(|b| b.idle())
             && self.clients.iter().all(|c| c.op.is_none())
             && self.workers.iter().all(|w| w.pending.is_none())
             && self
@@ -1674,7 +1731,9 @@ impl<B: Backend> Sim<B> {
         // Calm phase: no more faults (except benign effect errors), no new
         // ops; everything in flight must drain.
         self.faults = Faults::calm();
-        self.backend.calm();
+        for shard in &mut self.shards {
+            shard.calm();
+        }
         self.new_ops = false;
         for _ in 0..200_000 {
             if self.idle() && self.hosted_drained() {
@@ -1684,7 +1743,7 @@ impl<B: Backend> Sim<B> {
         }
         panic!(
             "the system did not drain: backend={} now={} clients={} workers={} runners={}",
-            self.backend.describe(),
+            self.shards.iter().map(|b| b.describe()).collect::<Vec<_>>().join(" | "),
             self.now,
             self.clients.iter().filter(|c| c.op.is_some()).count(),
             self.workers.iter().filter(|w| w.pending.is_some()).count(),
@@ -1696,11 +1755,18 @@ impl<B: Backend> Sim<B> {
 
     fn check(&mut self) {
         // Recover once more from storage, so the checks read what it kept.
-        let node = self.backend.recover();
-        let node = &node.engine;
+        if debug() {
+            for (i, b) in self.shards.iter().enumerate() {
+                eprintln!("shard {i}: {}", b.describe());
+            }
+        }
+        let cores: Vec<Core> = self.shards.iter_mut().map(|b| b.recover()).collect();
+        let engines: Vec<&Engine> = cores.iter().map(|c| &c.engine).collect();
+        let node_of = |k: &EntityKey| engines[shard_of(k, engines.len())];
         let mut states = BTreeMap::new();
-        for i in 0..ENTITIES {
+        for i in 0..self.entities {
             let k = key(i);
+            let node = node_of(&k);
             let r = node.rehydrate(&k);
             let st = rehydrate(&r);
             // Guarantee 7: a worker that kept its state in memory agrees with
@@ -1721,9 +1787,11 @@ impl<B: Backend> Sim<B> {
             }
             states.insert(k, st);
         }
-        self.check_hosted(node);
-        assert!(node.d.effects.is_empty(), "outbox drained");
-        assert!(node.d.timers.is_empty(), "timers drained");
+        self.check_hosted(&engines);
+        for node in &engines {
+            assert!(node.d.effects.is_empty(), "outbox drained");
+            assert!(node.d.timers.is_empty(), "timers drained");
+        }
 
         // Guarantee 2: no item applied twice, ever (acked or not).
         let mut applied: BTreeMap<String, EntityKey> = BTreeMap::new();
@@ -1820,7 +1888,8 @@ impl<B: Backend> Sim<B> {
                 .unwrap_or_else(|| panic!("update {id} has a known entity"))
         };
         for (id, seen) in &self.oracle.observed {
-            let Some(UpdateReply::Done { outcome: truth, .. }) = node.update_status(&entity_of(id), id) else {
+            let k = entity_of(id);
+            let Some(UpdateReply::Done { outcome: truth, .. }) = node_of(&k).update_status(&k, id) else {
                 panic!("update {id} was observed done but is not done after recovery");
             };
             if let Some(computed) = self.oracle.committed_results.get(id) {
@@ -1840,8 +1909,9 @@ impl<B: Backend> Sim<B> {
             .filter(|id| self.oracle.deltas.get(*id).is_some_and(|d| d.1 == 0))
         {
             if !id.contains('>') {
+                let k = entity_of(id);
                 assert!(
-                    matches!(node.update_status(&entity_of(id), id), Some(UpdateReply::Done { .. })),
+                    matches!(node_of(&k).update_status(&k, id), Some(UpdateReply::Done { .. })),
                     "acknowledged update {id} is answered"
                 );
             }
@@ -1893,7 +1963,7 @@ impl<B: Backend> Sim<B> {
         if self.chance(0.03) {
             // Idle: it lets the lease go (a Session unloaded from memory).
             let (e, token) = (owned.entity.clone(), owned.token);
-            let _ = self.call(move |n, _| n.release(&e, token));
+            let _ = self.call(self.at(&owned.entity), move |n, _| n.release(&e, token));
             self.stats.hosted_releases += 1;
             return;
         }
@@ -1903,7 +1973,7 @@ impl<B: Backend> Sim<B> {
             token: owned.token,
             after_seq: owned.through_seq,
         };
-        match self.call(move |n, now| n.poll_inbox(now, &poll)) {
+        match self.call(self.at(&owned.entity), move |n, now| n.poll_inbox(now, &poll)) {
             Net::Ok(batch) => {
                 self.apply_hosted(&mut owned, &batch.items);
                 self.hosted[h].owned = Some(owned);
@@ -1916,14 +1986,15 @@ impl<B: Backend> Sim<B> {
     fn take_hosted_lease(&mut self, h: usize) {
         let name = self.hosted[h].name.clone();
         let types = vec![HOSTED.to_string()];
-        let Net::Ok(Some(act)) = self.call(move |n, now| n.poll_hosted_activation(now, &name, &types))
+        let shard = self.any();
+        let Net::Ok(Some(act)) = self.call(shard, move |n, now| n.poll_hosted_activation(now, &name, &types))
         else {
             return;
         };
         self.stats.hosted_grants += 1;
         // Restore from the stored snapshot: every commit carries the whole state.
         let e = act.entity.clone();
-        let Net::Ok(r) = self.call(move |n, _| n.rehydrate(&e)) else {
+        let Net::Ok(r) = self.call(self.at(&act.entity), move |n, _| n.rehydrate(&e)) else {
             return; // the lease will expire
         };
         if r.version != act.version {
@@ -1986,7 +2057,7 @@ impl<B: Backend> Sim<B> {
     fn commit_hosted(&mut self, owned: &mut Owned) -> bool {
         let req = owned.pending.as_ref().expect("a pending commit").req.clone();
         let through = req.through_seq;
-        match self.call(move |n, now| n.commit(now, req)) {
+        match self.call(self.at(&owned.entity), move |n, now| n.commit(now, req)) {
             Net::Ok(reply) => {
                 let commit = owned.pending.take().unwrap();
                 assert_eq!(reply.version, owned.version + 1, "a hosted commit adds one version");
@@ -2024,11 +2095,11 @@ impl<B: Backend> Sim<B> {
 
     /// The reader follows one hosted entity's events from its cursor.
     fn step_reader(&mut self) {
-        let k = hosted_key(self.rng.gen_range(0..HOSTED_ENTITIES));
+        let k = hosted_key(self.rng.gen_range(0..self.hosted_entities));
         let after = self.reader.get(&k).copied().unwrap_or(0);
         let limit = self.rng.gen_range(1..20);
         let e = k.clone();
-        let Net::Ok(page) = self.call(move |n, _| n.read_events(&e, after, false, limit)) else {
+        let Net::Ok(page) = self.call(self.at(&k), move |n, _| n.read_events(&e, after, false, limit)) else {
             return;
         };
         let seen = page
@@ -2042,9 +2113,9 @@ impl<B: Backend> Sim<B> {
 
     /// No hosted input left to apply (calm phase only).
     fn hosted_drained(&mut self) -> bool {
-        (0..HOSTED_ENTITIES).all(|i| {
+        (0..self.hosted_entities).all(|i| {
             let k = hosted_key(i);
-            match self.call(move |n, _| n.entity_view(&k)) {
+            match self.call(self.at(&k), move |n, _| n.entity_view(&k)) {
                 Net::Ok(view) => view.is_none_or(|v| v.inbox.is_empty()),
                 _ => false,
             }
@@ -2054,10 +2125,12 @@ impl<B: Backend> Sim<B> {
     /// Hosted guarantees, on a fresh recovery: each acknowledged input applied
     /// exactly once, by the entity it was sent to; the event log is exactly
     /// the applied inputs, in order; the stored state is the last commit's.
-    fn check_hosted(&self, node: &Engine) {
+    fn check_hosted(&self, engines: &[&Engine]) {
+        let node_of = |k: &EntityKey| engines[shard_of(k, engines.len())];
         let mut applied: BTreeMap<String, EntityKey> = BTreeMap::new();
-        for i in 0..HOSTED_ENTITIES {
+        for i in 0..self.hosted_entities {
             let k = hosted_key(i);
+            let node = node_of(&k);
             let r = node.rehydrate(&k);
             let state: Sess = match &r.snapshot {
                 Some(s) => {
@@ -2078,10 +2151,10 @@ impl<B: Backend> Sim<B> {
         for (id, k) in &self.oracle.hosted_acked {
             assert_eq!(applied.get(id), Some(k), "acknowledged {id} lost");
         }
-        let logs = (0..HOSTED_ENTITIES)
+        let logs = (0..self.hosted_entities)
             .map(hosted_key)
             .map(|k| {
-                let events = node
+                let events = node_of(&k)
                     .read_events(&k, 0, false, 1_000_000)
                     .map(|page| {
                         page.events
@@ -2093,7 +2166,8 @@ impl<B: Backend> Sim<B> {
                 (k, events)
             })
             .collect();
-        self.history.check(&logs, self.backend.clock_spread());
+        let spread = self.shards.iter().map(|b| b.clock_spread()).max().unwrap_or(0);
+        self.history.check(&logs, spread);
     }
 }
 
@@ -2109,12 +2183,22 @@ fn run_seed(seed: u64, steps: u64) -> Stats {
 
 fn run_cluster_seed(seed: u64, steps: u64) -> Stats {
     let sim = Sim::cluster(seed);
-    let db = sim.backend.db.clone();
+    let db = sim.shards[0].db.clone();
     let stats = run_sim(sim, steps);
     if debug() {
         eprintln!("db: {:?}", db.stats());
     }
     stats
+}
+
+const SHARDS: usize = 8;
+
+fn run_sharded_seed(seed: u64, steps: u64) -> Stats {
+    run_sim(Sim::single_sharded(seed, SHARDS), steps)
+}
+
+fn run_sharded_cluster_seed(seed: u64, steps: u64) -> Stats {
+    run_sim(Sim::cluster_with(seed, false, SHARDS), steps)
 }
 
 fn env(name: &str) -> Option<u64> {
@@ -2154,6 +2238,20 @@ fn simulation() {
     run_seeds(run_seed);
 }
 
+/// Eight shards, each a node on its own simulated disk with its own faults:
+/// every guarantee holds per entity, wherever its shard is.
+#[test]
+fn sharded_simulation() {
+    run_seeds(run_sharded_seed);
+}
+
+/// Eight shards, each a cluster of three nodes on its own simulated database:
+/// failovers in one shard leave the others' guarantees intact.
+#[test]
+fn sharded_cluster_simulation() {
+    run_seeds(run_sharded_cluster_seed);
+}
+
 /// The simulation catches a store without its fence: a deposed leader's
 /// append overwrites the new leader's records, and some seed of the first 10
 /// sees an acknowledged write lost or applied twice.
@@ -2164,7 +2262,7 @@ fn a_store_without_its_fence_fails_within_10_seeds() {
     std::panic::set_hook(Box::new(|_| {}));
     let failure = |seed: u64| {
         let failure =
-            std::panic::catch_unwind(|| run_sim(Sim::cluster_with(seed, true), steps)).err()?;
+            std::panic::catch_unwind(|| run_sim(Sim::cluster_with(seed, true, 1), steps)).err()?;
         failure
             .downcast_ref::<String>()
             .cloned()

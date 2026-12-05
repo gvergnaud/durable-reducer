@@ -32,6 +32,21 @@ impl fmt::Display for EntityKey {
     }
 }
 
+/// The shard that owns an entity, among `shards`: FNV-1a 64 of `type/id`,
+/// mod `shards`. Stable across processes and languages, so a server, its
+/// peers and a client that routes agree. One shard: always 0.
+pub fn shard_of(key: &EntityKey, shards: usize) -> usize {
+    if shards <= 1 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.ty.bytes().chain(*b"/").chain(key.id.bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h % shards as u64) as usize
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Action {
     #[serde(rename = "type")]

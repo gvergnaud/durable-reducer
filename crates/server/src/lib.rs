@@ -672,6 +672,8 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
     // Serve only well inside the lease: it was granted at or after `asked`.
     let margin = |asked: Instant| asked + Duration::from_millis(cfg.lease_ms * 2 / 3);
     let mut lease_until: Option<Instant> = None;
+    // The lease's term when this node took it (see `Leader::term`).
+    let mut held_term = 0;
     let rebuild = |ctl: &mut PgStore| match recover_core(ctl, cfg) {
         Ok(core) => {
             install(shared, core);
@@ -729,6 +731,7 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
                 }
                 if rebuild(&mut ctl) && take_over(shared, &mut ctl, cfg) {
                     lease_until = Some(margin(asked));
+                    held_term = leader.term;
                     tracing::info!("{}: leading", cfg.node_id);
                 } else {
                     let _ = ctl.release(&cfg.node_id);
@@ -760,6 +763,7 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
                 }
                 if take_over(shared, &mut ctl, cfg) {
                     lease_until = Some(margin(asked));
+                    held_term = leader.term;
                     tracing::info!("{}: leading", cfg.node_id);
                 } else {
                     let _ = ctl.release(&cfg.node_id);
@@ -768,6 +772,14 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
             Role::Leader => {
                 let asked = Instant::now();
                 match ctl.acquire(&cfg.node_id, &cfg.advertise, cfg.lease_ms) {
+                    Ok(l) if l.node == cfg.node_id && l.term != held_term => {
+                        // Held again after it changed hands: another node may
+                        // have led and written meanwhile.
+                        tracing::warn!("{}: the lease changed hands meanwhile: stepping down", cfg.node_id);
+                        lease_until = None;
+                        step_down(shared, "the lease changed hands");
+                        rebuild(&mut ctl);
+                    }
                     Ok(l) if l.node == cfg.node_id => lease_until = Some(margin(asked)),
                     Ok(l) => {
                         set_hint(&l);
