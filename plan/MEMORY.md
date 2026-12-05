@@ -133,6 +133,8 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - The Python client's polls run in executor threads: cancelling the asyncio task does not drop the HTTP request; only `abort_polls` (or process death) does.
 - Docker here is OrbStack (context `orbstack`), not Docker Desktop. If the pg tests hang in `PgStore::reset` (connect) and `docker ps` hangs too, the engine is wedged: `orb stop && orb start`, then `docker start durable-pg durable-pg-standby`. Not a code bug.
 - `__retry` is a reserved timer key like `__expire`. A paused entity is out of the schedule until `/v1/resume`; commits reset its failure count, so a flaky activation that sometimes commits never pauses.
+- A leader must check the lease's `term` on every renewal: a lease that lapsed, went to another node (which wrote) and came back looks renewed, but the core missed those records and serves stale reads and leaves their work undone. `Leader::term` counts changes of hands (sim, Postgres column `term`, server role loop). Found by the 8-shard cluster sim (seed 1479), latent with one shard.
+- Shards (T18): `shard_of(key, S)` in `model.rs` is FNV-1a 64 of `type/id` mod S; effect ids are `type/id/version/i`, so their shard is the hash of all but the last two segments. Until T19, sends must stay within one shard (the sim only makes same-shard transfers).
 
 ## Where things are reported
 
