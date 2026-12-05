@@ -136,6 +136,9 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - A leader must check the lease's `term` on every renewal: a lease that lapsed, went to another node (which wrote) and came back looks renewed, but the core missed those records and serves stale reads and leaves their work undone. `Leader::term` counts changes of hands (sim, Postgres column `term`, server role loop). Found by the 8-shard cluster sim (seed 1479), latent with one shard.
 - Shards (T18): `shard_of(key, S)` in `model.rs` is FNV-1a 64 of `type/id` mod S; effect ids are `type/id/version/i`, so their shard is the hash of all but the last two segments. Until T19, sends must stay within one shard (the sim only makes same-shard transfers).
 - Sharded server: polls fan out to peer leaders with wait 0 every re-check (100 ms) when nothing is local: chatty with many idle workers until T20 routes clients per shard. A forwarded call carries `x-durable-forwarded` and is never forwarded again.
+- Cross-shard sends are exactly once only within the target's idempotency window (`idempotency_retention_ms`, 24 h; `dedup_cap` bounds memory): an outbox send stuck longer than that (its shard down a day) could land twice.
+- The courier's calls to a peer use the first worker-or-admin token of the server's auth file (`Auth::internal_token`): every node needs the same tokens.
+- The cluster sim's `idle` must check the lease holder: "any node that thinks it leads is quiescent" let a deposed idle leader end the drain while the real leader still had work.
 
 ## Where things are reported
 

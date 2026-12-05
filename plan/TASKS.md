@@ -367,7 +367,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T17.
 
 ### T19 · sends across shards
-- status: todo
+- status: done · DR 707e92d: per-shard outbox (`Durable::outbox`, id `<from>/<version>/s<i>`), `/v1/outbox/deliver` deduped by that id, `OutboxDelivered` record, a courier per server and one in the sim (lossy calls). 8-shard WAL and cluster sims green over 3 000 seeds with cross-shard transfers; the send-dedup mutant is caught on 8 shards too. tests/shards.rs: a commit's send to another shard lands once in ~2 ms.
 - goal: a send to an entity in another shard goes through an outbox, delivered exactly once.
 - touches: DR engine, simulation oracle.
 - done when: the cluster simulation with cross-shard sends finds no lost or duplicated delivery over 3 000 seeds.
