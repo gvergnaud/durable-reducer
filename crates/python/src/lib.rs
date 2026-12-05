@@ -582,17 +582,25 @@ impl NativeHost {
     }
 
     /// Queue, in order, what one entity's code committed (`kind` "c", a JSON `Change`) and published
-    /// ("e", JSON data) in one turn of its event loop: they group as one flush.
-    fn queue_many(&self, py: Python<'_>, key: &str, items: Vec<(String, u64, String)>) -> PyResult<()> {
+    /// ("e", JSON data) in one turn of its event loop: they group as one flush. A commit's fourth item, when
+    /// set, is its new state as JSON text, read here: the state never becomes a Python dict to dump.
+    fn queue_many(&self, py: Python<'_>, key: &str, items: Vec<(String, u64, String, Option<String>)>) -> PyResult<()> {
         let pending = py
             .detach(|| {
                 items
                     .into_iter()
-                    .map(|(kind, id, json)| match kind.as_str() {
-                        "c" => serde_json::from_str(&json).map(|c| durable_host::Pending::Commit(id, c)),
+                    .map(|(kind, id, json, state)| match kind.as_str() {
+                        "c" => {
+                            let mut change: durable_host::Change = serde_json::from_str(&json)?;
+                            if let Some(state) = state {
+                                change.state = serde_json::from_str(&state)?;
+                                change.has_state = true;
+                            }
+                            Ok(durable_host::Pending::Commit(id, change))
+                        }
                         _ => serde_json::from_str(&json).map(|d| durable_host::Pending::Ephemeral(id, d)),
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect::<Result<Vec<_>, serde_json::Error>>()
             })
             .map_err(|e| PyValueError::new_err(format!("queued item: {e}")))?;
         self.inner.queue_many(key, pending);

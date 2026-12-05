@@ -142,6 +142,11 @@ pub struct Host {
     /// Commits sent, and the requests that carried them (fewer when batched).
     pub commits_sent: AtomicU64,
     pub commit_requests: AtomicU64,
+    /// How long an entity's flusher waits after a commit lands before it takes the next group
+    /// (`DURABLE_FLUSH_LINGER_US`): the owner's next commits join it, as with the Python host, whose flusher
+    /// sees a landing only on its loop's next turn. 2 ms by default: on S3, 0 / 0.5 / 2 / 5 ms gave 146 / 119 /
+    /// 102 / 102 KB stored per turn and 1366 / 1171 / 1063 / 1063 commit requests for 150 turns.
+    flush_linger: Duration,
 }
 
 fn lost_code(code: &str) -> bool {
@@ -166,6 +171,9 @@ impl Host {
             rt,
             commits_sent: AtomicU64::new(0),
             commit_requests: AtomicU64::new(0),
+            flush_linger: Duration::from_micros(
+                std::env::var("DURABLE_FLUSH_LINGER_US").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000),
+            ),
         })
     }
 
@@ -466,7 +474,12 @@ fn take_group(pending: &mut VecDeque<Pending>) -> Option<Group> {
 
 /// Send the entity's pending commits, grouped, one group at a time, until none is left.
 async fn flush(host: Arc<Host>, entity: Arc<Entity>) {
+    let mut sent = false;
     loop {
+        if sent && !host.flush_linger.is_zero() {
+            tokio::time::sleep(host.flush_linger).await;
+        }
+        sent = true;
         let group = {
             let mut st = entity.st.lock().unwrap();
             match take_group(&mut st.pending) {

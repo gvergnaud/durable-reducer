@@ -33,7 +33,7 @@ class RustHostedContext:
         self.id: str = act["entity"]["id"]
         self.token: int = act["token"]
         self.version: int = act["version"]
-        self.state: Any = state
+        self._state: Any = state
         self.schema: Optional[int] = schema
         consumed = act["through_seq"] - len(act["items"])
         self.consumed: int = consumed if act["items"] else act["through_seq"]
@@ -47,6 +47,19 @@ class RustHostedContext:
         self._follow_clock(act.get("now_ms"))
         self.commits_sent = 0
         self.move_to: Optional[str] = None
+
+    # The owner commits its state as JSON text (``state_json``): read back only when someone asks.
+    accepts_state_json = True
+
+    @property
+    def state(self) -> Any:
+        if isinstance(self._state, _JsonText):
+            self._state = json.loads(self._state.text)
+        return self._state
+
+    @state.setter
+    def state(self, value: Any) -> None:
+        self._state = value
 
     @property
     def key(self) -> str:
@@ -104,7 +117,10 @@ class RustHostedContext:
         timers: Sequence[Mapping[str, Any]] = (),
         cancel_timers: Sequence[str] = (),
         promises: Sequence[str] = (),
+        state_json: Optional[str] = None,
     ) -> "asyncio.Future[int]":
+        """``state_json``: the new state as JSON text, instead of ``state``: Rust reads it, so a large state is
+        never dumped to JSON by Python, and its diff with the last committed state is computed in Rust."""
         if self.lost.is_set():
             raise LeaseLost(self.key)
         results = [{"update_id": uid, "status": "ok", "result": r} for uid, r in (update_results or {}).items()]
@@ -126,8 +142,10 @@ class RustHostedContext:
         if state is not _UNCHANGED:
             change["has_state"] = True
             change["state"] = state
+        if state_json is not None:
+            state = _JsonText(state_json)
         landed = self._host._expect(self, consume, state, schema, end)
-        self._host._queue(self.key, "c", landed[0], json.dumps(change))
+        self._host._queue(self.key, "c", landed[0], json.dumps(change), state_json)
         return landed[1]
 
     async def publish_ephemeral(self, data: Any) -> int:
@@ -137,8 +155,17 @@ class RustHostedContext:
         if self.lost.is_set():
             raise LeaseLost(self.key)
         landed = self._host._expect(self, None, _UNCHANGED, None, None, ephemeral=True)
-        self._host._queue(self.key, "e", landed[0], json.dumps(data))
+        self._host._queue(self.key, "e", landed[0], json.dumps(data), None)
         return landed[1]
+
+
+class _JsonText:
+    """A state committed as JSON text, parsed only if read."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
 
 
 HostedRun = Callable[[RustHostedContext], Coroutine[Any, Any, None]]
@@ -195,8 +222,8 @@ class RustHost:
         self._outbox: Dict[str, List[tuple]] = {}
         self._ship_scheduled = False
 
-    def _queue(self, key: str, kind: str, id: int, data: str) -> None:
-        self._outbox.setdefault(key, []).append((kind, id, data))
+    def _queue(self, key: str, kind: str, id: int, data: str, state_json: Optional[str]) -> None:
+        self._outbox.setdefault(key, []).append((kind, id, data, state_json))
         if not self._ship_scheduled:
             self._ship_scheduled = True
             asyncio.get_running_loop().call_soon(self._ship)
