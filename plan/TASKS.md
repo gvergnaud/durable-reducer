@@ -301,7 +301,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T11.
 
 ### T12 · R2: entities loaded on demand, evicted when idle
-- status: todo
+- status: doing
 - goal: a node keeps only live entities in memory. A send, a due timer or a poll loads one from its row; an idle, unleased entity leaves memory.
 - how: `Core` returns `NodeError::Load(keys)` when a key it needs is not resident; the server loads outside the lock and installs the rows only if no eviction ran meanwhile (an eviction generation counter); a sync `Node` loads inline; a known-absent set for keys with no row. Evict when not leased, untouched since the last checkpoint LSN and idle > `evict_idle_ms`; an evicted entity that is still eligible keeps a tiny summary (inbox non-empty, active) in the ready queue and is loaded when polled. Followers stop tailing: a takeover recovers (meta + live keys + the rows the log tail touches); a follower that tails with lazy loads goes inconsistent when a checkpoint writes rows past its LSN.
 - trap: `decide_send` / `decide_update` on an entity missing from memory assume it is new (seq 1). Every command loads its entity before it decides, and the targets of its records (sends, timer firings, effect results) before apply.
