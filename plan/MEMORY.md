@@ -82,6 +82,7 @@ Worker CPU (cProfile of the main thread, many_sessions, Mac, plain fsync, before
 durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker Desktop: an upper bound). Failover: kill -9 of the leader → writes in 1.6 s; SIGTERM 34-391 ms; Postgres restart 0.7 s; standby promoted 676 ms. Simulations: 3 000 seeds per backend, 0 violations; two mutants (no LSN fence, no output gate) fail at seed 0.
 
 ## Decisions
+- T29 (5 Dec): the Rust worker host (T30-T31) does not pay now: the durable host is ~3.5 % of worker CPU (T09), so ≤ ~35 ms/turn of 965 on vibebot_day (VM). Held unless main/Gabriel says otherwise.
 
 - Build and own (Gabriel, 4 Dec). Restate is benched as a yardstick (T27-T28) only.
 - Keep the hosted-entity model; v2 = per-session storage + shards (server, Rust), then a Rust worker host (last, gated by T29).

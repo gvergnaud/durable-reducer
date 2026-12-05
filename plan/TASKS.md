@@ -475,7 +475,8 @@ Kairos is Paul Cacheux's Temporal server in Rust, wire-compatible with Temporal,
 ## Phase H: the Rust worker host (chunk 4, R10), last
 
 ### T29 · gate: is the Rust worker host worth it?
-- status: todo
+- status: done
+- result: no, not now. The durable host's own share of worker CPU is ~3.5 % (T09 profile, S3 Mac: durable SDK files 0.5 %, the snapshot path `_changed_state` 3 %, 8.6 ms/turn; it was ~26 % before T05-T09). On the VM the bench process (controller + workers) spends 965 ms/turn on vibebot_day with durable: a Rust host could save at most ~35 ms/turn of it. T28 gives no Restate worker-side number: its Sessions ran the same Python durable worker behind the gateway, so 'Restate's Rust shared core' was not measured. The remaining worker CPU is the harness, the model stream and the controller (Python), which T30-T31 do not move. Under the 10 % bar: asked main (m_ below); T30-T31 wait for that answer.
 - goal: from T09's profile (durable share of worker CPU) and T28 (Restate's worker CPU with its Rust shared core), decide whether T30-T31 pay. Write the numbers and the call; ask main if the gain is under ~10 % of worker CPU.
 - touches: plan only.
 - done when: a decision line here and in MEMORY.md.
