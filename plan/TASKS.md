@@ -392,7 +392,7 @@ Design: `plan/handoff/durable-pinning.md`.
 - depends on: T20.
 
 ### T22 · worker registry, liveness for the reaper (G7 rest)
-- status: todo
+- status: done · DR ea1f35c (polls carry `deployment`; volatile last poll + `Record::WorkersSeen` once a minute; `/v1/workers/liveness` active / inactive+last / unknown for 3 leases after a leader starts / not_found; shards answer the best; Python `deployment_liveness`, `Host(deployment=, build=)`), DASH f63cffd8df83 (`DurableSessionWorker(deployment=)`, `DurableSessionWorkflowClient.get_deployment_liveness`, `test_durable_deployment_liveness.py` active → inactive after a kill). #93480 G7 row closed. Note: production `agents serve` on durable does not exist yet; only tests and workloads build `DurableSessionWorker`.
 - goal: a registry {worker, build, last poll}, filled by the poll announce, answers `get_deployment_liveness` (alive / missing / unknown until one lease TTL after a restart). Wire the controller's AgentLivenessReaper to it.
 - touches: DR engine/server; DASH `infrastructure/workflows/durable.py`, the reaper.
 - done when: a controller test sees a worker's deployment go missing after its kill; G7 closed in #93480.
