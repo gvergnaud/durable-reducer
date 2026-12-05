@@ -426,7 +426,7 @@ Design: `plan/handoff/durable-turns.md`.
 - depends on: T24.
 
 ### T26 · a suspended turn stays pinned
-- status: todo
+- status: done · DASH 5406bdb65a8e. The continue-as-new commit sends `pin=_mid_turn(carried)`: pinned when `continuation_state.hosted.state.runtime.turns_to_drive` is not empty (a Turn suspended on a wait), unpinned between Turns. `test_durable_suspend_pinned.py`: approval suspends on A, B made current, B never takes it, the answer ends the Turn on A, the next Turn runs on B (with pin=False the tool ran on B). Gap: an encrypted Session's continuation is sealed, so it reads as between Turns (unpinned, as before). 9 suites + build_move + approval_suspend green.
 - goal: the suspend commit (T04) sends `pin=true` explicitly, so a waiting turn resumes on the build that started it.
 - touches: DASH `sessions.py`; DR none.
 - done when: a test suspends a turn on build A, deploys B, resolves the wait: the turn ends on A; new turns go to B.
@@ -437,7 +437,7 @@ Design: `plan/handoff/durable-turns.md`.
 Design: `plan/handoff/restate-bench.md`. A yardstick: where Restate beats durable-reducer and why. Not an option to buy.
 
 ### T27 · restate-gateway
-- status: todo
+- status: doing
 - goal: a process serving the durable-server HTTP subset the hosted path uses, backed by a self-hosted Restate (one Virtual Object per entity; exclusive handlers for enqueue/commit/acquire/release; shared ones for reads; Restate idempotency keys for sends and Updates; timers as delayed self-sends). Leases, long-poll wakeups, the ready queue and ephemeral deltas stay in gateway memory as hints.
 - touches: RB (new `restate_gateway/`), `durable_session_backend.py` (`VIBE_SESSION_BACKEND=restate`).
 - done when: messaging, recovery, results and durable_faults pass with the backend set to restate (the 3-day simulated-clock timer test is a known gap: a short real-clock version instead).
