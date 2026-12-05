@@ -108,8 +108,10 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Never run `ruff format` with the default config in durable-reducer: its 88-column limit rewrites whole files. Use `--line-length 120`, on your own files only.
 - The skip-unchanged-snapshot counter hung one turn (120 s TimeoutError on turn 6) in 2 of 3 VM many_sessions runs, 0 of 3 without it; cause unknown, reverted. T09 must find it first.
 - Long polls that wake themselves on every read spin and starve the Python dev server's 2-thread runtime (SDK tests hang).
-- `decide_send` / `decide_update` treat an entity missing from memory as new (seq 1): with on-demand load, load before deciding (T12).
-- A follower that tails with lazy loads goes inconsistent when a checkpoint writes rows past its LSN (T12).
+- `decide_send` / `decide_update` treat an entity missing from memory as new (seq 1). With `evict_idle_ms`, `Core` refuses (`NodeError::NotLoaded`) any command whose records touch an evicted entity and any read of one; callers load first (`Node::ensure`, server `ensure`). A new command or read path on an entity must go through `run` or `read_on`.
+- On demand, followers never tail (a row loaded after a checkpoint past their LSN would be newer than the records they replay): they recover with `recover_live` when they take the lead, and recover again if records landed meanwhile.
+- Eviction needs the entity's row written: an entity in `dirty` or `unwritten` (image taken, rows not yet written) stays; `wants_checkpoint_to_evict` asks the flusher for a checkpoint so idle sessions do not wait for 50 000 records.
+- The server's loader is a sync Postgres client: drop it off the async runtime (`Running::stop` does), or tokio panics "Cannot start a runtime from within a runtime".
 - A scan of `ready` that skips pinned keys grows when a pinned build has no worker (T21). Watch the same-build move loop (VIB2-460) in T23.
 - Turn journal: Python-side per-step changes (pending_actions, event_outbox, genai ops, receipts) must be rebuildable from the replay; read `_commit_command_locked` (runtime.py ~2754) first (T25).
 - Restate: a long-running exclusive handler that hosts the live actor fails (Restate replays its journal, the actor is not deterministic, and the journal grows like a Temporal history); a waiting exclusive handler blocks every other handler of the key, so no long-poll inside one; its timers use the real clock (the 3-day simulated-clock test does not apply); no non-durable pub/sub for ephemeral deltas.
@@ -117,7 +119,7 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - After a failed fsync the node crashes and recovers; never retry an fsync (fsyncgate).
 - Postgres in Docker Desktop has a cheap fsync that may not reach the drive: its throughput is an upper bound, not a durability claim.
 - Profiles under cProfile miss Temporal's workflow threads and durable's native threads: compare wall-clock throughput, not profiler totals.
-- Per-entity checkpoints (T11): the engine's dirty set starts as "all" on every `Engine::new`, so the first checkpoint after a start or a reset writes every entity (also what makes old whole-image checkpoints safe to switch from). A whole image (`Store::checkpoint`) deletes the entity rows. Entities are never removed from `d.entities` today; T13 (deletion) must add a row delete.
+- Per-entity checkpoints: `Core::recover` sets the dirty set to the entities the replayed log touched (rows hold the rest); only an image moved from the old layout (legacy `updates`) writes every entity again
 - The checkpoint meta image still holds `effects`, `timers` (the window), `updates` and `done_updates`: they grow with load until T11b.
 - The bench stub model's state is per process: anything it counts per turn must also be readable from the request, or a durable Session resumed in another worker process looks broken (R05). Worker RSS per sleeping session measures the peak of concurrent Sessions kept by the allocator, not what a sleeping Session holds (0 after a collection).
 - `VIBE_SESSION_BACKEND` accepts only `temporal|durable` until T27 adds `restate`; `_server_process()` in the bench finds the server by process name.
