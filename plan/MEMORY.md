@@ -153,6 +153,9 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Kairos (T28a): build with `PROTOC=$TMPDIR/protoc/bin/protoc PROTOC_INCLUDE=$TMPDIR/protoc/include cargo build --release -p kairos-test-server` in `dashboard/kairos` (protoc 29.3 downloaded to durable-proto's $TMPDIR; no protoc on the Mac; rust toolchain 1.98 auto-installs). Runner: `TAG=kairos TEMPORAL_TEST_SERVER_PATH=<kairos-test-server> $TMPDIR/t-suites.sh` (Temporal backend, 7 suites).
 - #93480 body: durable-synthesis rewrites it (5 Dec, from 14:50): send them changes by message instead of editing until they hand it back.
 
+- VM T28b: Kairos built at `/work/t28b/kairos/target/release/kairos` (protoc in `/work/t28b/protoc`); `temporalio/auto-setup:1.29.1` pulled; `/work/t28b/run.sh` (all three) and `run-pg.sh` (Postgres rows only). Kairos refuses a superuser DB role: `migrate --grant-to kairos` as superuser, serve as role `kairos`. Uploading a file to `/work/t28*` does not install it: copy it into `/work/dashboard` and check its md5 there, or the run silently uses the old bench (it happened: the first Postgres rows were SQLite runs). On the VM, `pkill -f <script>` also kills the sandbox_exec shell whose command line names it: kill by pid.
+- T28 Temporal-SQLite rows ran at `synchronous=NORMAL` (VM run.sh had no BENCH_TEMPORAL_ARGS); equal-durability Temporal rows are T28b's.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).

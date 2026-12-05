@@ -465,7 +465,8 @@ Kairos is Paul Cacheux's Temporal server in Rust, wire-compatible with Temporal,
 - depends on: T28.
 
 ### T28b · bench Kairos on Postgres, plus Temporal on Postgres
-- status: todo
+- status: done
+- result: DASH 5ef9ceab8c57 (bench: BENCH_TEMPORAL_TARGET, BENCH_SERVER_PIDS, BENCH_SERVER_DATA_DIR, BENCH_BACKEND_LABEL); VM 5 Dec, median of 3, 0 failures (`/work/t28b/median.json`): Temporal-SQLite FULL, Temporal 1.29.1 on Postgres 16, Kairos on Postgres, with durable and Restate from T28. Kairos vs Temporal on PG: server CPU 3-6× lower, RSS 3× lower, same latency; durable vs Kairos: CPU 1.6-6× lower, RSS 7-20× lower, p50 0-22 % lower. Bytes left out for PG (WAL segments make dir growth meaningless). In #93480 ('Kairos and Temporal on Postgres') and page v14.
 - goal: the 5 scenarios on the VM with Kairos on Postgres, and a Temporal-on-Postgres row (not SQLite), at equal work and equal durability (`synchronous_commit = on`, `BENCH_MODEL_MS=500`).
 - touches: DASH `tests/bench_runtime_perf.py` (server process lookup for Kairos), VM setup.
 - done when: a table (CPU, RSS, bytes/turn, latency, throughput) with Temporal-SQLite, Temporal-Postgres, Kairos-Postgres, durable (and Restate from T28) in #93480 and on the page, one line per row on where each wins and why.
