@@ -9,7 +9,7 @@ use durable_engine::{
 };
 use durable_server::{Running, ServerConfig};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyValueError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
@@ -49,6 +49,8 @@ fn to_json<T: serde::Serialize>(v: &T) -> String {
 #[pyclass(module = "durable_reducer._native")]
 struct NativeClient {
     inner: Client,
+    /// Bumped by `abort_polls`: the inbox polls in flight drop their request.
+    aborts: tokio::sync::watch::Sender<u64>,
 }
 
 #[pymethods]
@@ -58,7 +60,15 @@ impl NativeClient {
     fn new(url: String, retry_for_ms: u64) -> Self {
         Self {
             inner: Client::new(url).with_retry_for(Duration::from_millis(retry_for_ms)),
+            aborts: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Drop every inbox and activation poll in flight, and refuse later
+    /// ones, as a dying process does: the server sees the connections close,
+    /// releases the worker's leases at once, and grants none to this host.
+    fn abort_polls(&self) {
+        self.aborts.send_modify(|n| *n += 1);
     }
 
     fn health(&self, py: Python<'_>) -> PyResult<String> {
@@ -248,10 +258,21 @@ impl NativeClient {
         types: Vec<String>,
         wait_ms: u64,
     ) -> PyResult<Option<String>> {
+        // Aborted too: a dead host's poll must not take a lease nobody uses.
+        let mut aborted = self.aborts.subscribe();
+        if *aborted.borrow() > 0 {
+            return Err(PyRuntimeError::new_err(("aborted", "aborted: the host stopped")));
+        }
         let r = py
             .detach(|| {
-                runtime().block_on(self.inner.poll_hosted_activation(&worker, &types, wait_ms))
+                runtime().block_on(async {
+                    tokio::select! {
+                        r = self.inner.poll_hosted_activation(&worker, &types, wait_ms) => Some(r),
+                        _ = aborted.changed() => None,
+                    }
+                })
             })
+            .ok_or_else(|| PyRuntimeError::new_err(("aborted", "aborted: the host stopped")))?
             .map_err(err)?;
         Ok(r.map(|a| to_json(&a)))
     }
@@ -272,8 +293,20 @@ impl NativeClient {
             token,
             after_seq,
         };
+        let mut aborted = self.aborts.subscribe();
+        if *aborted.borrow() > 0 {
+            return Err(PyRuntimeError::new_err(("aborted", "aborted: the host stopped")));
+        }
         let r = py
-            .detach(|| runtime().block_on(self.inner.poll_inbox(&poll, wait_ms)))
+            .detach(|| {
+                runtime().block_on(async {
+                    tokio::select! {
+                        r = self.inner.poll_inbox(&poll, wait_ms) => Some(r),
+                        _ = aborted.changed() => None,
+                    }
+                })
+            })
+            .ok_or_else(|| PyRuntimeError::new_err(("aborted", "aborted: the host stopped")))?
             .map_err(err)?;
         Ok(to_json(&r))
     }

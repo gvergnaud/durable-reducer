@@ -486,6 +486,11 @@ class Host:
         """Stop taking entities, cancel the owned ones and (by default) release
         their leases so another worker takes them at once."""
         self._running = False
+        if not release:
+            # As a dying process: the inbox polls' connections close, so the
+            # server hands the leases over at once (a live owner's token
+            # would still be fenced).
+            self._client.abort_polls()
         tasks = list(self._owned.values())
         for t in tasks:
             t.cancel()

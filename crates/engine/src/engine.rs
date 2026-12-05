@@ -934,6 +934,28 @@ impl Engine {
     }
 
     /// The owner lets the entity go (it is idle, or the worker stops).
+    /// A hosted owner is gone (its inbox poll's connection dropped): release
+    /// every hosted lease its worker holds, so they move at once, and the
+    /// ones whose poll was between two calls too. Returns how many.
+    pub fn release_worker_of(&mut self, entity: &EntityKey, token: u64) -> Option<(String, usize)> {
+        let worker = self
+            .leases
+            .get(entity)
+            .filter(|l| l.token == token && l.hosted)
+            .map(|l| l.worker.clone())?;
+        let keys: Vec<EntityKey> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.hosted && l.worker == worker)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &keys {
+            self.leases.remove(k);
+            self.mark_ready(k);
+        }
+        Some((worker, keys.len()))
+    }
+
     pub fn release(&mut self, entity: &EntityKey, token: u64) -> bool {
         if self.leases.get(entity).is_some_and(|l| l.token == token) {
             self.leases.remove(entity);

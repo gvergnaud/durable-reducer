@@ -36,6 +36,7 @@ use durable_engine::*;
 use durable_postgres::{PgConfig, PgStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -232,6 +233,9 @@ struct Shared {
     /// loads the rows of evicted entities, outside the term's lock.
     loader: Mutex<Option<Box<dyn Store>>>,
     on_demand: bool,
+    /// Workers whose inbox poll dropped (they died), and when: their
+    /// activation polls pending since then get nothing.
+    gone: Mutex<HashMap<String, Instant>>,
 }
 
 /// Append latency buckets, in seconds (Prometheus `le`).
@@ -248,6 +252,8 @@ struct Metrics {
     append_micros: AtomicU64,
     append_buckets: [AtomicU64; APPEND_BUCKETS.len()],
     update_waiters: AtomicU64,
+    /// Leases released because their owner's inbox poll dropped.
+    dropped_releases: AtomicU64,
     /// Entities on demand: rows loaded back, and the time spent loading.
     entity_loads: AtomicU64,
     load_micros: AtomicU64,
@@ -298,6 +304,7 @@ async fn metrics(State(s): State<Arc<Shared>>) -> Response {
     metric("commits_total", "counter", "Entity commits made durable.", load(&m.commits).to_string());
     metric("timers_fired_total", "counter", "Timers fired.", load(&m.timers_fired).to_string());
     metric("update_waiters", "gauge", "Update calls waiting for their answer.", load(&m.update_waiters).to_string());
+    metric("dropped_releases_total", "counter", "Leases released when their owner's inbox poll dropped.", load(&m.dropped_releases).to_string());
     metric("entity_loads_total", "counter", "Entity rows loaded back into memory.", load(&m.entity_loads).to_string());
     metric("entity_load_seconds_total", "counter", "Time spent loading entity rows.", format!("{}", load(&m.load_micros) as f64 / 1e6));
     metric("entities", "gauge", "Entities held.", g.entities.to_string());
@@ -421,6 +428,7 @@ fn new_shared(
         auth,
         on_demand: loader.is_some(),
         loader: Mutex::new(loader),
+        gone: Mutex::new(HashMap::new()),
     })
 }
 
@@ -1392,7 +1400,20 @@ async fn poll_hosted_activation(
     Json(b): Json<PollBody>,
 ) -> ApiResult<Option<Activation>> {
     let (worker, types) = (b.worker, b.types);
+    let started = Instant::now();
+    // A new poll: the worker is alive (again).
+    s.gone.lock().unwrap().remove(&worker);
+    let shared = s.clone();
     long_poll(&s, b.wait_ms, move |n, now| {
+        // Its inbox poll dropped while this one waited: a dead worker's
+        // poll, whose answer nobody would read.
+        let dead = shared.gone.lock().unwrap().get(&worker).is_some_and(|at| *at >= started);
+        if dead {
+            return Gated {
+                lsn: 0,
+                result: Ok(None),
+            };
+        }
         n.poll_hosted_activation(now, &worker, &types)
     })
     .await
@@ -1409,19 +1430,68 @@ pub struct InboxBody {
 
 /// Renews the lease at once, then waits for items after `after_seq`; the
 /// last try renews it again.
+/// An owner long-polls its inbox for as long as it holds the lease. When
+/// the poll's connection drops before an answer (the owner died: `kill -9`,
+/// a lost host), every hosted lease of its worker is released at once
+/// instead of at their expiry. A live owner cut off by mistake only loses
+/// its leases: their tokens fence it.
+struct ReleaseIfDropped {
+    shared: Arc<Shared>,
+    poll: InboxPoll,
+    armed: bool,
+}
+
+impl Drop for ReleaseIfDropped {
+    fn drop(&mut self) {
+        if !self.armed || self.shared.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let released = {
+            let mut t = self.shared.term.lock().unwrap();
+            if t.core.role() != Role::Leader || t.core.is_down().is_some() {
+                return;
+            }
+            match t.core.engine.release_worker_of(&self.poll.entity, self.poll.token) {
+                Some((worker, n)) => {
+                    // Its activation polls still pending would take the
+                    // released entities back: they get nothing.
+                    self.shared.gone.lock().unwrap().insert(worker, Instant::now());
+                    n
+                }
+                None => 0,
+            }
+        };
+        if released > 0 {
+            self.shared.metrics.dropped_releases.fetch_add(released as u64, Ordering::Relaxed);
+            self.shared.changed.notify_waiters();
+        }
+    }
+}
+
 async fn poll_inbox(
     State(s): State<Arc<Shared>>,
     Json(b): Json<InboxBody>,
 ) -> ApiResult<InboxBatch> {
     let poll = b.poll;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(b.wait_ms.min(MAX_WAIT_MS));
+    let mut guard = ReleaseIfDropped {
+        shared: s.clone(),
+        poll: poll.clone(),
+        armed: b.wait_ms > 0,
+    };
+    let answer = poll_inbox_until(&s, poll, b.wait_ms).await;
+    guard.armed = false;
+    answer
+}
+
+async fn poll_inbox_until(s: &Arc<Shared>, poll: InboxPoll, wait_ms: u64) -> ApiResult<InboxBatch> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
     loop {
         let notified = s.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let p = poll.clone();
-        ensure(&s, vec![p.entity.clone()]).await?;
-        let batch = exec(&s, move |n, now| n.poll_inbox(now, &p)).await?;
+        ensure(s, vec![p.entity.clone()]).await?;
+        let batch = exec(s, move |n, now| n.poll_inbox(now, &p)).await?;
         let now = tokio::time::Instant::now();
         if !batch.items.is_empty() || now >= deadline {
             return Ok(Json(batch));
