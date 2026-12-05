@@ -268,7 +268,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - depends on: T07.
 
 ### T09 · harness state version: never re-dump an unchanged state
-- status: doing · step 1 DASH c36c90793b6c (no deep copy of the publications per snapshot). Next: dump only the runtime fields whose object changed (commits share the unchanged ones), then the earlier counter's hang
+- status: done · step 1 DASH c36c90793b6c (no deep copy of the publications per snapshot): S3 Mac CPU client+workers 287 → 252 ms/turn (Temporal 275), TTFT p50 329 → 293 ms. Measured after it (S3 Mac, `BENCH_COUNT_COMMITS`, `BENCH_PROFILE`): 1.0 state commit per turn (the other 6 snapshots a turn compare equal and commit nothing); the whole snapshot path (`_changed_state`, 2 106 calls) is 2.6 s per 300 turns, 8.6 ms/turn = 3 % of the CPU; the durable SDK files themselves 0.65 s of 142.7 s profiled (0.5 %), the rest is the controller and the bench in the same process. A state version would save at most those 3 %: not built, so the hang of the earlier counter does not come back. many_sessions 3/3 on the VM: in `loop full` (r05.sh)
 - goal: the harness exposes a version of its state; the host dumps and diffs only when it moved. First find why the earlier counter hung one turn in 2 of 3 VM runs of many_sessions (a 120 s TimeoutError on turn 6; 0 of 3 without it).
 - touches: DASH harness `transaction.py` / state, `sessions.py` (`_persist`, `_changed_state`).
 - done when: many_sessions 3 of 3 VM runs clean; CPU per turn on the worker lower than before (profile with `BENCH_PROFILE`); the durable share of worker CPU recorded (was ~26 %).
