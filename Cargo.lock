@@ -248,6 +248,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-cli"
+version = "0.1.0"
+dependencies = [
+ "durable-client",
+ "durable-engine",
+ "postgres",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "durable-client"
 version = "0.1.0"
 dependencies = [
@@ -316,6 +327,7 @@ name = "durable-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "durable-cli",
  "durable-client",
  "durable-engine",
  "durable-postgres",

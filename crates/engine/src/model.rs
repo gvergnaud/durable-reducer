@@ -639,6 +639,13 @@ pub enum Record {
         entity: EntityKey,
         at: Millis,
     },
+    /// An admin pauses an entity: its lease goes and it is not activated
+    /// again until resumed. Messages still queue in its inbox.
+    PausedByAdmin {
+        entity: EntityKey,
+        at: Millis,
+        reason: String,
+    },
     /// An ended entity's retention ran out, or an admin deleted it: the
     /// entity, its events, Update results, timers and effects are gone. A
     /// later message to its key starts a new entity.
@@ -706,6 +713,7 @@ impl Record {
             | Record::Expired { entity, .. }
             | Record::ActivationFailed { entity, .. }
             | Record::Resumed { entity, .. }
+            | Record::PausedByAdmin { entity, .. }
             | Record::EventsTrimmed { entity, .. }
             | Record::Snapshotted { entity, .. }
             | Record::TimerFired { entity, .. }

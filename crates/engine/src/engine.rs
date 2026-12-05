@@ -1318,6 +1318,28 @@ impl Engine {
         }
     }
 
+    /// Admin: stop activating an entity until it is resumed; its owner loses
+    /// the lease (its next commit is refused).
+    pub fn decide_pause(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        reason: String,
+    ) -> Result<Plan<()>, EngineError> {
+        match self.d.entities.get(entity) {
+            None => Err(EngineError::NotFound(entity.to_string())),
+            Some(e) if e.paused.is_some() || e.ended.is_some() => Ok(Plan::reply(())),
+            Some(_) => Ok(Plan::with(
+                vec![Record::PausedByAdmin {
+                    entity: entity.clone(),
+                    at: now,
+                    reason,
+                }],
+                (),
+            )),
+        }
+    }
+
     pub fn decide_unblock(&self, now: Millis, entity: &EntityKey) -> Result<Plan<()>, EngineError> {
         match self.d.entities.get(entity) {
             None => Err(EngineError::NotFound(entity.to_string())),
@@ -1902,6 +1924,7 @@ impl Engine {
             | Record::Expired { entity, .. }
             | Record::ActivationFailed { entity, .. }
             | Record::Resumed { entity, .. }
+            | Record::PausedByAdmin { entity, .. }
             | Record::EventsTrimmed { entity, .. }
             | Record::Snapshotted { entity, .. }
             | Record::TimerFired { entity, .. }
@@ -2076,6 +2099,16 @@ impl Engine {
                 e.retry_wait = false;
                 self.journal(&entity, at, "resumed", Json::Null);
                 self.mark_ready(&entity);
+            }
+            Record::PausedByAdmin { entity, at, reason } => {
+                self.leases.remove(&entity);
+                let e = self.d.entities.get_mut(&entity).expect("known entity");
+                e.paused = Some(Paused {
+                    at,
+                    failures: e.failures,
+                    error: reason.clone(),
+                });
+                self.journal(&entity, at, "paused", json!({ "reason": reason }));
             }
             Record::Terminated {
                 entity,

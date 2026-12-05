@@ -152,7 +152,7 @@ fn required_role(path: &str) -> Option<AuthRole> {
         "/v1/health" => return None,
         "/v1/send" | "/v1/update" | "/v1/entity" => AuthRole::Client,
         p if p.starts_with("/v1/update/") => AuthRole::Client,
-        "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" => AuthRole::Admin,
+        "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" | "/v1/pause" => AuthRole::Admin,
         _ => AuthRole::Worker,
     })
 }
@@ -1099,6 +1099,7 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/terminate", post(terminate))
         .route("/v1/delete", post(delete))
         .route("/v1/resume", post(resume))
+        .route("/v1/pause", post(pause))
         .route("/v1/hosted/fail", post(fail_activation))
         .route("/v1/status", post(status))
         .route("/v1/events/read", post(read_events))
@@ -1563,6 +1564,13 @@ async fn fail_activation(State(s): State<Arc<Shared>>, Json(b): Json<FailBody>) 
 async fn resume(State(s): State<Arc<Shared>>, Json(b): Json<EntityBody>) -> ApiResult<Value> {
     ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |n, now| n.resume(now, &b.entity)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Admin: stop activating an entity until it is resumed.
+async fn pause(State(s): State<Arc<Shared>>, Json(b): Json<TerminateBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
+    exec(&s, move |n, now| n.pause(now, &b.entity, b.reason)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 

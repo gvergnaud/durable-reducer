@@ -90,6 +90,12 @@ async fn tokens_and_roles() {
         "resuming a paused entity is for admins"
     );
     assert_eq!(status(as_(Some(ADMIN)).resume(&e).await), 200);
+    assert_eq!(
+        status(as_(Some(WORKER)).pause(&e, "x").await),
+        403,
+        "pausing is for admins"
+    );
+    assert_eq!(status(as_(Some(ADMIN)).pause(&e, "x").await), 200);
     assert_eq!(status(as_(Some(WORKER)).delete(&e, "x").await), 403);
     assert_eq!(status(as_(Some(ADMIN)).journal(&e).await), 200);
     assert!(

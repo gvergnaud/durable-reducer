@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 durable-client = { path = "../client" }
+durable-cli = { path = "../cli" }
 rand.workspace = true
 rand_chacha.workspace = true
 reqwest.workspace = true

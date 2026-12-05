@@ -445,6 +445,14 @@ impl Client {
         Ok(())
     }
 
+    /// Admin: stop activating an entity until it is resumed.
+    pub async fn pause(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
+        let _: Value = self
+            .call("/v1/pause", &json!({ "entity": entity, "reason": reason }), 0)
+            .await?;
+        Ok(())
+    }
+
     /// Admin: delete an entity now, ended or not.
     pub async fn delete(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
         let _: Value = self

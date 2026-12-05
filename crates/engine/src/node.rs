@@ -471,6 +471,11 @@ impl Core {
         self.run(|e| e.decide_resume(now, entity))
     }
 
+    /// Admin: stop activating an entity until it is resumed.
+    pub fn pause(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Gated<()> {
+        self.run(|e| e.decide_pause(now, entity, reason))
+    }
+
     pub fn publish_ephemeral(
         &mut self,
         now: Millis,
@@ -821,6 +826,11 @@ impl<S: Store> Node<S> {
     pub fn resume(&mut self, now: Millis, entity: &EntityKey) -> Result<(), NodeError> {
         self.ensure([entity])?;
         self.exec(|c| c.resume(now, entity))
+    }
+
+    pub fn pause(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Result<(), NodeError> {
+        self.ensure([entity])?;
+        self.exec(|c| c.pause(now, entity, reason))
     }
 
     pub fn publish_ephemeral(

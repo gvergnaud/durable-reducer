@@ -147,7 +147,9 @@ impl PgStore {
                      ckpt_lsn BIGINT NOT NULL,
                      body BYTEA NOT NULL,
                      PRIMARY KEY (entity_type, entity_id));
-                 ALTER TABLE {entities} ADD COLUMN IF NOT EXISTS live BOOLEAN NOT NULL DEFAULT TRUE;",
+                 ALTER TABLE {entities} ADD COLUMN IF NOT EXISTS live BOOLEAN NOT NULL DEFAULT TRUE;
+                 {views}",
+                views = views(&self.cfg.prefix, &self.t_entities, &self.t_timers),
                 log = self.t_log,
                 cp = self.t_checkpoint,
                 leader = self.t_leader,
@@ -337,6 +339,45 @@ impl PgStore {
         let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
         c.batch_execute(&sql).map_err(io)
     }
+}
+
+/// Read-only views over the tables, for operators (`durable sql`). Entity rows
+/// are written at each checkpoint, so the views show every entity as of its
+/// last checkpoint (`ckpt_lsn`): `/v1/status` has the live state and leases.
+fn views(prefix: &str, entities: &str, timers: &str) -> String {
+    format!(
+        "CREATE OR REPLACE VIEW {prefix}_v_entities AS
+             SELECT entity_type, entity_id, live, ckpt_lsn,
+                    (b->>'version')::BIGINT AS version,
+                    jsonb_array_length(COALESCE(b->'inbox', '[]'::jsonb)) AS inbox_len,
+                    COALESCE((b->>'active')::BOOLEAN, FALSE) AS active,
+                    b ? 'paused' AS paused,
+                    b->'paused'->>'error' AS paused_reason,
+                    to_timestamp((b->'paused'->>'at')::BIGINT / 1000.0) AS paused_at,
+                    COALESCE((b->>'failures')::INT, 0) AS failures,
+                    b->>'blocked' AS blocked,
+                    b->'ended'->>'status' AS ended_status,
+                    to_timestamp((b->'ended'->>'at')::BIGINT / 1000.0) AS ended_at
+             FROM (SELECT entity_type, entity_id, live, ckpt_lsn,
+                          convert_from(body, 'UTF8')::jsonb AS b
+                   FROM {entities}) e;
+         CREATE OR REPLACE VIEW {prefix}_v_paused AS
+             SELECT entity_type, entity_id, paused_at, paused_reason, failures, inbox_len
+             FROM {prefix}_v_entities WHERE paused;
+         CREATE OR REPLACE VIEW {prefix}_v_inbox AS
+             SELECT entity_type, entity_id, (i->>'seq')::BIGINT AS seq,
+                    i->'action'->>'type' AS action_type, i->>'update_id' AS update_id,
+                    i->'action'->'payload' AS payload
+             FROM {entities}, jsonb_array_elements(convert_from(body, 'UTF8')::jsonb->'inbox') i;
+         CREATE OR REPLACE VIEW {prefix}_v_updates AS
+             SELECT entity_type, entity_id, u.key AS update_id, (u.value->>'seq')::BIGINT AS seq,
+                    u.value->'status' AS status,
+                    to_timestamp(NULLIF((u.value->>'done_at')::BIGINT, 0) / 1000.0) AS done_at
+             FROM {entities}, jsonb_each(COALESCE(convert_from(body, 'UTF8')::jsonb->'updates', '{{}}'::jsonb)) u;
+         CREATE OR REPLACE VIEW {prefix}_v_timers AS
+             SELECT entity_type, entity_id, key, to_timestamp(fire_at / 1000.0) AS fire_at
+             FROM {timers};"
+    )
 }
 
 fn crc(bytes: &[u8]) -> i32 {
