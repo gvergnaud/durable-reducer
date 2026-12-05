@@ -445,7 +445,8 @@ Design: `plan/handoff/restate-bench.md`. A yardstick: where Restate beats durabl
 - depends on: T26.
 
 ### T28 · bench Restate next to durable and Temporal
-- status: todo
+- status: done
+- result: DASH 3eb703c9b12a (bench `restate` backend, gateway CPU apart); VM 5 Dec, 3 backends back to back, median of 3, 0 failures (`/work/t28/median.json`); table in #93480 ('Restate as a yardstick') and page agent-sdk-durable v12. Restate: p50 even with durable (−6 to +7 %), server CPU 2-6× durable's (+ gateway as much again), RSS 320-815 MB (RocksDB budget), bytes 2-6× (no patch: whole state per commit); p95 wins many_sessions, loses tool_storm (14 s).
 - goal: the 5 scenarios on the VM, with `_server_process()` summing restate-server (and the gateway apart), Restate's fsync settings stated next to Temporal's and durable's.
 - touches: RB `tests/bench_runtime_perf.py`.
 - done when: a table (CPU, RSS, bytes/turn, latency, throughput) for the three backends in #93480 and on the page, with one line per row on where Restate wins and why.

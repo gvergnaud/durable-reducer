@@ -148,6 +148,8 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Restate K/V has no patch primitive: a state patch is applied in the gateway and the whole `snap` is written again; bytes per turn on Restate will reflect that (T28).
 - Use `enable_lazy_state=True` on the Virtual Object: eager state loading ships every key (all `ev/<n>` events) on each invocation.
 
+- VM Restate (T28): binary `/work/t28/rs/restate-server-aarch64-unknown-linux-musl/restate-server` (1.8.1, sha256 checked against the release), gateway venv `/work/durable-reducer/tools/restate-gateway`, the fixture patch applied to `/work/dashboard`; `/work/t28/run.sh` runs 3 rounds × 5 scenarios × {temporal, durable, restate}; `/work/t28/med.py` writes `/work/t28/median.json`. The VM tree is older than #93480's head (sessions.py, durable.py, engine.rs differ): compare backends within one VM run only.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).
