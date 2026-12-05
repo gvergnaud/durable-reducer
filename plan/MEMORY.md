@@ -126,6 +126,9 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 
 - Expiry rides on the timers: the `__expire` timer key is reserved (a client timer with that key would delete its entity); `Expired` needs `TimerChange::RemoveAll` in every store that pages timers.
 
+- A dropped inbox poll releases ALL hosted leases of that worker name: worker names must be unique per process (two hosts sharing a name would fence each other on one blip).
+- The Python client's polls run in executor threads: cancelling the asyncio task does not drop the HTTP request; only `abort_polls` (or process death) does.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).

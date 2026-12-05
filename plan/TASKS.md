@@ -324,7 +324,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T12.
 
 ### T15 · G8 rest: a dead worker's leases move at once
-- status: todo
+- status: done · DR 8bb4179, DASH 6fda98936d46. A hosted owner's inbox long-poll that drops before its answer releases every hosted lease of its worker, and the worker's activation polls pending then get nothing (else they took the released sessions back for a dead host; a new poll clears it). Python `Host.stop(release=False)` aborts its polls (`NativeClient.abort_polls`, sticky), as a dying process. `durable_faults` (4 sessions mid-tool, worker lost): handover 0.44-0.51 s in 6 of 6 runs (was the 3 s TTL, 10 s with a 10 s TTL); assertion now < the lease TTL. `handover.rs`: 0.3 ms, old token refused. All 9 durable suites, sim 3000, Pg/server, 43 Python tests green
 - goal: when a worker's connection (inbox long-poll) drops, its leases are released at once instead of after the 10 s TTL. A paused worker still gets fenced by its token.
 - touches: DR server (long-poll lifecycle), engine (`release`).
 - done when: `durable_faults` measures handover after `kill -9` < 1 s; simulations green (a paused worker's commit is still refused).
