@@ -350,6 +350,28 @@ impl Store for SimStore {
         self.write(lsn, meta, Some(changed))
     }
 
+    fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
+        let mut rec = self.recover()?;
+        let needed: std::collections::BTreeSet<EntityKey> = rec
+            .records
+            .iter()
+            .flat_map(|r| r.entity_keys())
+            .chain(rec.image.effects.values().map(|fx| &fx.entity))
+            .cloned()
+            .collect();
+        let evicted: Vec<EntityKey> = rec
+            .image
+            .entities
+            .iter()
+            .filter(|(k, e)| !e.live() && !needed.contains(*k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &evicted {
+            rec.image.entities.remove(k);
+        }
+        Ok((rec, evicted))
+    }
+
     fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
         let mut db = self.db.db.lock().unwrap();
         db.reachable(&self.node)?;

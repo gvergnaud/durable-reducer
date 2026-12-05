@@ -109,6 +109,14 @@ pub trait Store: Send {
         Err(StoreError::Io("this store does not load entities".into()))
     }
 
+    /// Entities on demand: recovery with only the entities it needs in the
+    /// image (live ones, those of pending effects, those the records after
+    /// the checkpoint name), and the keys of the others, all read in one
+    /// consistent snapshot. Default: everything in the image.
+    fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
+        Ok((self.recover()?, Vec::new()))
+    }
+
     /// Write a checkpoint made by `Engine::checkpoint_image`.
     fn write_checkpoint(&mut self, lsn: Lsn, image: &CheckpointImage) -> Result<(), StoreError> {
         match image {

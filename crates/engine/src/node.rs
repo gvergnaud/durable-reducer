@@ -85,11 +85,22 @@ pub struct Core {
 }
 
 impl Core {
+    /// `recover` from `Store::recover_live`: the image holds the entities
+    /// recovery needs, `evicted` the keys of the others (loaded on demand).
+    pub fn recover_live(rec: Recovered, evicted: Vec<EntityKey>, cfg: Config) -> Self {
+        Self::recover_with(rec, cfg, |engine| engine.set_evicted(evicted))
+    }
+
     /// A follower at the end of what the store holds.
     pub fn recover(rec: Recovered, cfg: Config) -> Self {
+        Self::recover_with(rec, cfg, |_| {})
+    }
+
+    fn recover_with(rec: Recovered, cfg: Config, before: impl FnOnce(&mut Engine)) -> Self {
         let last = rec.last();
         let legacy = !rec.image.updates.is_empty();
         let mut engine = Engine::new(rec.image, cfg);
+        before(&mut engine);
         let mut changed = std::collections::BTreeSet::new();
         for r in &rec.records {
             changed.extend(engine.touched(r));
@@ -524,7 +535,9 @@ pub fn flush_and_checkpoint<S: Store + ?Sized>(
             break;
         }
     }
-    if core.down.is_none() && store.wants_checkpoint() {
+    if core.down.is_none()
+        && (store.wants_checkpoint() || core.engine.wants_checkpoint_to_evict())
+    {
         let image = core.engine.checkpoint_image(store.checkpoints_by_entity());
         match store.write_checkpoint(core.durable, &image) {
             Ok(()) => core.engine.checkpoint_written(),

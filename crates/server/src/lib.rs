@@ -230,7 +230,8 @@ struct Shared {
     auth: Option<Auth>,
     /// Entities on demand (`Config::evict_idle_ms`): a store handle that
     /// loads the rows of evicted entities, outside the term's lock.
-    loader: Option<Mutex<Box<dyn Store>>>,
+    loader: Mutex<Option<Box<dyn Store>>>,
+    on_demand: bool,
 }
 
 /// Append latency buckets, in seconds (Prometheus `le`).
@@ -300,6 +301,7 @@ async fn metrics(State(s): State<Arc<Shared>>) -> Response {
     metric("entity_loads_total", "counter", "Entity rows loaded back into memory.", load(&m.entity_loads).to_string());
     metric("entity_load_seconds_total", "counter", "Time spent loading entity rows.", format!("{}", load(&m.load_micros) as f64 / 1e6));
     metric("entities", "gauge", "Entities held.", g.entities.to_string());
+    metric("entities_evicted", "gauge", "Entities with a row in the store and none in memory.", g.evicted.to_string());
     metric("leases", "gauge", "Live leases.", g.leases.to_string());
     metric("hosted_leases", "gauge", "Live hosted leases (owners holding an entity).", g.hosted_leases.to_string());
     metric("ready_entities", "gauge", "Entities waiting for a worker.", g.ready.to_string());
@@ -384,10 +386,13 @@ impl Running {
         self.shared.stopping.store(true, Ordering::SeqCst);
         let _ = self.shared.term.lock().unwrap().kick.send(());
         let threads = std::mem::take(&mut self.threads);
+        // The sync Postgres client must not be dropped on the async runtime.
+        let loader = self.shared.loader.lock().unwrap().take();
         let _ = tokio::task::spawn_blocking(move || {
             for t in threads {
                 let _ = t.join();
             }
+            drop(loader);
         })
         .await;
     }
@@ -403,7 +408,7 @@ fn new_shared(
     core: Core,
     on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
     auth: Option<Auth>,
-    loader: Option<Mutex<Box<dyn Store>>>,
+    loader: Option<Box<dyn Store>>,
 ) -> Arc<Shared> {
     Arc::new(Shared {
         metrics: Metrics::default(),
@@ -414,7 +419,8 @@ fn new_shared(
         stopping: AtomicBool::new(false),
         leader_hint: Mutex::new(None),
         auth,
-        loader,
+        on_demand: loader.is_some(),
+        loader: Mutex::new(loader),
     })
 }
 
@@ -472,7 +478,7 @@ pub async fn start_cluster(cfg: ClusterConfig) -> Result<Running, String> {
     let recovered = core.applied() as usize;
     let loader = if on_demand {
         let store = PgStore::new(cfg.pg.clone()).map_err(|e| e.to_string())?;
-        Some(Mutex::new(Box::new(store) as Box<dyn Store>))
+        Some(Box::new(store) as Box<dyn Store>)
     } else {
         None
     };
@@ -594,7 +600,8 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
                 return;
             }
         }
-        if store.wants_checkpoint() {
+        let for_eviction = ours().is_some_and(|t| t.core.engine.wants_checkpoint_to_evict());
+        if store.wants_checkpoint() || for_eviction {
             let image = {
                 let Some(mut t) = ours() else { return };
                 match flush_now(&mut t.core, store.as_mut()) {
@@ -657,9 +664,9 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
     // Serve only well inside the lease: it was granted at or after `asked`.
     let margin = |asked: Instant| asked + Duration::from_millis(cfg.lease_ms * 2 / 3);
     let mut lease_until: Option<Instant> = None;
-    let rebuild = |ctl: &mut PgStore| match ctl.recover() {
-        Ok(rec) => {
-            install(shared, Core::recover(rec, cfg.engine.clone()));
+    let rebuild = |ctl: &mut PgStore| match recover_core(ctl, cfg) {
+        Ok(core) => {
+            install(shared, core);
             true
         }
         Err(e) => {
@@ -788,6 +795,16 @@ fn step_down(shared: &Shared, why: &str) {
     t.flushed.send_replace(state);
 }
 
+/// Recover a core from the store: whole, or (entities on demand) with only
+/// the entities recovery needs in memory.
+fn recover_core(ctl: &mut PgStore, cfg: &ClusterConfig) -> Result<Core, StoreError> {
+    if cfg.engine.evict_idle_ms.is_some() {
+        let (rec, evicted) = ctl.recover_live()?;
+        return Ok(Core::recover_live(rec, evicted, cfg.engine.clone()));
+    }
+    Ok(Core::recover(ctl.recover()?, cfg.engine.clone()))
+}
+
 /// Catch up with the end of the log, write a new epoch there and start the
 /// flusher. Requests are served as soon as the epoch is durable; if another
 /// node wrote first, the epoch is fenced and the core goes down.
@@ -799,6 +816,15 @@ fn take_over(shared: &Arc<Shared>, ctl: &mut PgStore, cfg: &ClusterConfig) -> bo
         };
         match ctl.read_after(applied, 10_000) {
             Ok(Tail::Records(r)) if r.is_empty() => break,
+            Ok(Tail::Records(_)) if cfg.engine.evict_idle_ms.is_some() => {
+                // On demand, records may touch entities this core does not
+                // hold, and a row loaded now may be newer than them: recover
+                // again at the new end of the log instead.
+                match recover_core(ctl, cfg) {
+                    Ok(core) => install(shared, core),
+                    Err(_) => return false,
+                }
+            }
             Ok(Tail::Records(r)) => {
                 let mut t = shared.term.lock().unwrap();
                 if t.id != term_id {
@@ -806,6 +832,10 @@ fn take_over(shared: &Arc<Shared>, ctl: &mut PgStore, cfg: &ClusterConfig) -> bo
                 }
                 t.core.follow(&r);
             }
+            Ok(Tail::Reset(_)) if cfg.engine.evict_idle_ms.is_some() => match recover_core(ctl, cfg) {
+                Ok(core) => install(shared, core),
+                Err(_) => return false,
+            },
             Ok(Tail::Reset(rec)) => install(shared, Core::recover(rec, cfg.engine.clone())),
             Err(_) => return false,
         }
@@ -842,7 +872,7 @@ async fn tick_loop(shared: Arc<Shared>) {
             }
             let _ = exec(&shared, |c, now| c.tick(now)).await;
         }
-        if shared.loader.is_some() {
+        if shared.on_demand {
             let mut t = shared.term.lock().unwrap();
             t.core.evict(now_ms());
         }
@@ -910,7 +940,7 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 /// entity left memory meanwhile (a row read before an eviction may be older
 /// than the one that eviction followed), else the load runs again.
 async fn ensure(shared: &Arc<Shared>, keys: Vec<EntityKey>) -> Result<(), ApiError> {
-    if shared.loader.is_none() {
+    if !shared.on_demand {
         return Ok(());
     }
     for _ in 0..16 {
@@ -924,8 +954,10 @@ async fn ensure(shared: &Arc<Shared>, keys: Vec<EntityKey>) -> Result<(), ApiErr
         let s = shared.clone();
         let started = Instant::now();
         let rows = tokio::task::spawn_blocking(move || {
-            let loader = s.loader.as_ref().expect("checked above");
-            loader.lock().unwrap().load_entities(&missing)
+            match s.loader.lock().unwrap().as_mut() {
+                Some(loader) => loader.load_entities(&missing),
+                None => Err(StoreError::Io("stopping".into())),
+            }
         })
         .await
         .map_err(|e| ApiError(NodeError::Down(e.to_string())))?

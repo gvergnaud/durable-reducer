@@ -698,58 +698,12 @@ impl ClusterBackend {
         };
     }
 
-    fn step_node(&mut self, i: usize, rng: &mut ChaCha8Rng, now: Millis, stats: &mut Stats) {
+    /// Write the epoch at the end of the log and serve, or go down when
+    /// another node wrote first.
+    fn lead(&mut self, i: usize, rng: &mut ChaCha8Rng, now: Millis, local_now: Millis, stats: &mut Stats) {
+        let name = self.nodes[i].name.clone();
         let n = &mut self.nodes[i];
-        let name = n.name.clone();
-        let local_now = (now as i64 - n.skew).max(0) as Millis;
-        match &mut n.role {
-            Seat::Down { restart_at } => {
-                if now < *restart_at {
-                    return;
-                }
-                let mut store = self.db.handle(&name, self.checkpoint_every);
-                match store.recover() {
-                    Ok(rec) => {
-                        n.role = Seat::Follower {
-                            core: Core::recover(rec, self.cfg.clone()),
-                            store,
-                        }
-                    }
-                    Err(StoreError::Corrupt(m)) => panic!("{name}: corrupt store: {m}"),
-                    Err(_) => {
-                        n.role = Seat::Down {
-                            restart_at: now + 100,
-                        }
-                    }
-                }
-            }
-            Seat::Follower { core, store } => {
-                // Tail the log.
-                match store.read_after(core.applied(), 1 + rng.gen_range(0..40)) {
-                    Ok(Tail::Records(r)) => core.follow(&r),
-                    Ok(Tail::Reset(rec)) => *core = Core::recover(rec, self.cfg.clone()),
-                    Err(StoreError::Corrupt(m)) => panic!("{name}: corrupt store: {m}"),
-                    Err(_) => return,
-                }
-                if !chance(rng, 0.3) {
-                    return;
-                }
-                let Ok(leader) = store.acquire(&name, &name, self.lease_ms) else {
-                    return;
-                };
-                if leader.node != name {
-                    return;
-                }
-                // Catch up to the end of the log, then write the epoch there.
-                loop {
-                    match store.read_after(core.applied(), 1000) {
-                        Ok(Tail::Records(r)) if r.is_empty() => break,
-                        Ok(Tail::Records(r)) => core.follow(&r),
-                        Ok(Tail::Reset(rec)) => *core = Core::recover(rec, self.cfg.clone()),
-                        Err(_) => return,
-                    }
-                }
-                let Seat::Follower {
+        let Seat::Follower {
                     mut core,
                     mut store,
                 } = std::mem::replace(&mut n.role, Seat::Down { restart_at: now })
@@ -782,6 +736,89 @@ impl ClusterBackend {
                         }
                     }
                 }
+    }
+
+    fn step_node(&mut self, i: usize, rng: &mut ChaCha8Rng, now: Millis, stats: &mut Stats) {
+        let n = &mut self.nodes[i];
+        let name = n.name.clone();
+        let local_now = (now as i64 - n.skew).max(0) as Millis;
+        match &mut n.role {
+            Seat::Down { restart_at } => {
+                if now < *restart_at {
+                    return;
+                }
+                let mut store = self.db.handle(&name, self.checkpoint_every);
+                let on_demand = self.cfg.evict_idle_ms.is_some();
+                let recovered = if on_demand {
+                    store
+                        .recover_live()
+                        .map(|(rec, evicted)| Core::recover_live(rec, evicted, self.cfg.clone()))
+                } else {
+                    store.recover().map(|rec| Core::recover(rec, self.cfg.clone()))
+                };
+                match recovered {
+                    Ok(core) => n.role = Seat::Follower { core, store },
+                    Err(StoreError::Corrupt(m)) => panic!("{name}: corrupt store: {m}"),
+                    Err(_) => {
+                        n.role = Seat::Down {
+                            restart_at: now + 100,
+                        }
+                    }
+                }
+            }
+            Seat::Follower { core, store } if self.cfg.evict_idle_ms.is_some() => {
+                // On demand, as the server: no tailing; recover at the end of
+                // the log when taking the lead.
+                if !chance(rng, 0.3) {
+                    return;
+                }
+                let Ok(leader) = store.acquire(&name, &name, self.lease_ms) else {
+                    return;
+                };
+                if leader.node != name {
+                    return;
+                }
+                loop {
+                    match store.read_after(core.applied(), 1000) {
+                        Ok(Tail::Records(r)) if r.is_empty() => break,
+                        Ok(_) => match store.recover_live() {
+                            Ok((rec, evicted)) => {
+                                *core = Core::recover_live(rec, evicted, self.cfg.clone())
+                            }
+                            Err(_) => return,
+                        },
+                        Err(_) => return,
+                    }
+                }
+                self.lead(i, rng, now, local_now, stats);
+            }
+            Seat::Follower { core, store } => {
+                // Tail the log.
+                match store.read_after(core.applied(), 1 + rng.gen_range(0..40)) {
+                    Ok(Tail::Records(r)) => core.follow(&r),
+                    Ok(Tail::Reset(rec)) => *core = Core::recover(rec, self.cfg.clone()),
+                    Err(StoreError::Corrupt(m)) => panic!("{name}: corrupt store: {m}"),
+                    Err(_) => return,
+                }
+                if !chance(rng, 0.3) {
+                    return;
+                }
+                let Ok(leader) = store.acquire(&name, &name, self.lease_ms) else {
+                    return;
+                };
+                if leader.node != name {
+                    return;
+                }
+                // Catch up to the end of the log, then write the epoch there.
+                loop {
+                    match store.read_after(core.applied(), 1000) {
+                        Ok(Tail::Records(r)) if r.is_empty() => break,
+                        Ok(Tail::Records(r)) => core.follow(&r),
+                        Ok(Tail::Reset(rec)) => *core = Core::recover(rec, self.cfg.clone()),
+                        Err(_) => return,
+                    }
+                }
+                self.lead(i, rng, now, local_now, stats);
             }
             Seat::Leader {
                 core,

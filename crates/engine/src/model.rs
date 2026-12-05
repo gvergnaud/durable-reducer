@@ -274,6 +274,15 @@ fn first_seq() -> u64 {
 }
 
 impl Entity {
+    /// Something may run on it without a new record: its inbox holds items,
+    /// it re-activates by itself (hosted), or an Update waits on it.
+    /// Recovery keeps live entities in memory; the others load on demand.
+    pub fn live(&self) -> bool {
+        !self.inbox.is_empty()
+            || self.active
+            || self.updates.values().any(|u| u.status == UpdateStatus::Pending)
+    }
+
     pub fn new(key: EntityKey) -> Self {
         Self {
             key,
@@ -546,6 +555,31 @@ pub enum Record {
         entity: EntityKey,
         at: Millis,
     },
+}
+
+impl Record {
+    /// The entities this record names: its entity and the targets of its
+    /// sends. Effect results name none (their entity is the effect's).
+    pub fn entity_keys(&self) -> Vec<&EntityKey> {
+        match self {
+            Record::Epoch { .. }
+            | Record::TimersPaged { .. }
+            | Record::EffectCompleted { .. }
+            | Record::EffectFailed { .. } => vec![],
+            Record::Enqueued { entity, .. }
+            | Record::Terminated { entity, .. }
+            | Record::EventsTrimmed { entity, .. }
+            | Record::Snapshotted { entity, .. }
+            | Record::TimerFired { entity, .. }
+            | Record::Blocked { entity, .. }
+            | Record::Unblocked { entity, .. } => vec![entity],
+            Record::Committed {
+                entity, outcome, ..
+            } => std::iter::once(entity)
+                .chain(outcome.sends.iter().map(|s| &s.to))
+                .collect(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

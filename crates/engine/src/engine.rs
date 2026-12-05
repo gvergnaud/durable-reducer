@@ -230,6 +230,9 @@ pub struct Engine {
     /// Counts evictions, so a load that ran without the lock can tell
     /// whether its rows may be stale.
     evict_gen: u64,
+    /// The last sweep found idle entities whose row is not written yet: a
+    /// checkpoint lets the next one drop them.
+    evict_wants_checkpoint: bool,
 }
 
 /// What a checkpoint writes: the whole image, or (stores that keep one row
@@ -251,6 +254,8 @@ pub enum CheckpointImage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gauges {
     pub entities: usize,
+    /// Entities with a row in the store and none in memory.
+    pub evicted: usize,
     pub leases: usize,
     pub hosted_leases: usize,
     pub ready: usize,
@@ -292,6 +297,7 @@ impl Engine {
             recent: BTreeSet::new(),
             last_sweep: 0,
             evict_gen: 0,
+            evict_wants_checkpoint: false,
         };
         // An image written before Updates moved into their entity.
         for (id, u) in std::mem::take(&mut engine.d.updates) {
@@ -1336,6 +1342,7 @@ impl Engine {
             .collect();
         Gauges {
             entities: self.d.entities.len(),
+            evicted: self.evicted.len(),
             leases: self.leases.len(),
             hosted_leases: self.leases.values().filter(|l| l.hosted).count(),
             ready: self.ready.len(),
@@ -1534,6 +1541,7 @@ impl Engine {
     /// may be evicted now.
     pub fn checkpoint_written(&mut self) {
         self.unwritten.clear();
+        self.evict_wants_checkpoint = false;
     }
 
     /// The recovered image matches the store's rows but for the entities the
@@ -1576,6 +1584,20 @@ impl Engine {
             return Vec::new();
         }
         self.evicted_among(&self.touched(record))
+    }
+
+    /// Recovery on demand: these entities have a row but stay out of memory.
+    pub fn set_evicted(&mut self, keys: Vec<EntityKey>) {
+        for k in keys {
+            debug_assert!(!self.d.entities.contains_key(&k));
+            self.evicted.insert(k);
+        }
+    }
+
+    /// Idle entities wait for their row: checkpoint now rather than when the
+    /// log is long enough.
+    pub fn wants_checkpoint_to_evict(&self) -> bool {
+        self.evict_wants_checkpoint && self.unwritten.is_empty()
     }
 
     pub fn evict_gen(&self) -> u64 {
@@ -1624,21 +1646,23 @@ impl Engine {
             .map(|fx| &fx.entity)
             .chain(self.leases.keys())
             .chain(self.in_ready.iter())
-            .chain(dirty.iter())
-            .chain(self.unwritten.iter())
             .chain(self.recent.iter())
             .collect();
+        let idle = |k: &EntityKey, e: &Entity| !busy.contains(k) && !e.live();
+        let unwritten = |k: &EntityKey| dirty.contains(k) || self.unwritten.contains(k);
+        // Idle but not written yet: wait for a checkpoint.
+        let waiting = dirty
+            .iter()
+            .chain(self.unwritten.iter())
+            .any(|k| self.d.entities.get(k).is_some_and(|e| idle(k, e)));
         let idle_keys: Vec<EntityKey> = self
             .d
             .entities
             .iter()
-            .filter(|(k, e)| {
-                !busy.contains(k)
-                    && e.inbox.is_empty()
-                    && !e.updates.values().any(|u| u.status == UpdateStatus::Pending)
-            })
+            .filter(|(k, e)| idle(k, e) && !unwritten(k))
             .map(|(k, _)| k.clone())
             .collect();
+        self.evict_wants_checkpoint = waiting;
         for k in &idle_keys {
             self.d.entities.remove(k);
             self.ephemeral.remove(k);

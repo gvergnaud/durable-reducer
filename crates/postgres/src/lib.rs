@@ -146,7 +146,8 @@ impl PgStore {
                      entity_id TEXT COLLATE \"C\" NOT NULL,
                      ckpt_lsn BIGINT NOT NULL,
                      body BYTEA NOT NULL,
-                     PRIMARY KEY (entity_type, entity_id));",
+                     PRIMARY KEY (entity_type, entity_id));
+                 ALTER TABLE {entities} ADD COLUMN IF NOT EXISTS live BOOLEAN NOT NULL DEFAULT TRUE;",
                 log = self.t_log,
                 cp = self.t_checkpoint,
                 leader = self.t_leader,
@@ -227,6 +228,103 @@ impl PgStore {
             entities,
         });
         Ok((cp, records))
+    }
+
+    /// `recover_live` in one repeatable-read transaction: the checkpoint,
+    /// the live rows, the log after it, the rows of the entities the log and
+    /// the pending effects name, and the keys of every other row.
+    fn read_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
+        let (t_log, t_cp) = (self.t_log.clone(), self.t_checkpoint.clone());
+        let t_entities = self.t_entities.clone();
+        let c = self.client()?;
+        let mut tx = c
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(io)?;
+        let cp = tx
+            .query_opt(&format!("SELECT lsn, image FROM {t_cp} WHERE id = 1"), &[])
+            .map_err(io)?
+            .map(|row| (row.get::<_, i64>(0) as Lsn, row.get::<_, Vec<u8>>(1)));
+        let base = cp.as_ref().map_or(0, |c| c.0);
+        let mut image = match &cp {
+            Some((lsn, bytes)) => serde_json::from_slice::<Durable>(bytes)
+                .map_err(|e| corrupt(format!("checkpoint {lsn}: {e}")))?,
+            None => Durable::default(),
+        };
+        let entity = |body: Vec<u8>| -> Result<Entity, StoreError> {
+            serde_json::from_slice(&body).map_err(|e| corrupt(format!("entity row: {e}")))
+        };
+        if cp.is_some() {
+            for r in tx
+                .query(&format!("SELECT body FROM {t_entities} WHERE live"), &[])
+                .map_err(io)?
+            {
+                let e = entity(r.get(0))?;
+                image.entities.insert(e.key.clone(), e);
+            }
+        }
+        let rows = tx
+            .query(
+                &format!("SELECT lsn, record FROM {t_log} WHERE lsn > $1 ORDER BY lsn"),
+                &[&(base as i64)],
+            )
+            .map_err(io)?
+            .into_iter()
+            .map(|r| (r.get::<_, i64>(0) as Lsn, r.get::<_, Vec<u8>>(1)))
+            .collect();
+        let records = parse(base + 1, rows)?;
+        let mut needed: std::collections::BTreeSet<EntityKey> = records
+            .iter()
+            .flat_map(|r| r.entity_keys())
+            .chain(image.effects.values().map(|fx| &fx.entity))
+            .filter(|k| !image.entities.contains_key(*k))
+            .cloned()
+            .collect();
+        let mut evicted = Vec::new();
+        if cp.is_some() {
+            let (types, ids): (Vec<&str>, Vec<&str>) =
+                needed.iter().map(|k| (k.ty.as_str(), k.id.as_str())).unzip();
+            for r in tx
+                .query(
+                    &format!(
+                        "SELECT e.body FROM {t_entities} e
+                         JOIN UNNEST($1::text[], $2::text[]) AS k(ty, id)
+                           ON e.entity_type = k.ty AND e.entity_id = k.id"
+                    ),
+                    &[&types, &ids],
+                )
+                .map_err(io)?
+            {
+                let e = entity(r.get(0))?;
+                image.entities.insert(e.key.clone(), e);
+            }
+            needed.clear();
+            for r in tx
+                .query(
+                    &format!("SELECT entity_type, entity_id FROM {t_entities} WHERE NOT live"),
+                    &[],
+                )
+                .map_err(io)?
+            {
+                let key = EntityKey {
+                    ty: r.get(0),
+                    id: r.get(1),
+                };
+                if !image.entities.contains_key(&key) {
+                    evicted.push(key);
+                }
+            }
+        }
+        tx.commit().map_err(io)?;
+        let rec = Recovered {
+            base,
+            image,
+            records,
+            truncated_bytes: 0,
+        };
+        Ok((rec, evicted))
     }
 
     /// Wipe this prefix's tables (tests).
@@ -485,6 +583,15 @@ impl Store for PgStore {
         self.write_checkpoint_rows(lsn, meta, Some(changed))
     }
 
+    fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
+        self.run(|s| {
+            let (rec, evicted) = s.read_live()?;
+            s.records_since_checkpoint = rec.records.len() as u64;
+            s.bytes_since_checkpoint = 0;
+            Ok((rec, evicted))
+        })
+    }
+
     fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
         let types: Vec<&str> = keys.iter().map(|k| k.ty.as_str()).collect();
         let ids: Vec<&str> = keys.iter().map(|k| k.id.as_str()).collect();
@@ -522,11 +629,13 @@ impl PgStore {
         changed: Option<&[(EntityKey, Entity)]>,
     ) -> Result<(), StoreError> {
         let body = serde_json::to_vec(durable).map_err(io)?;
-        let (mut types, mut ids, mut bodies) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut types, mut ids, mut bodies, mut live) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (k, e) in changed.unwrap_or_default() {
             types.push(k.ty.clone());
             ids.push(k.id.clone());
             bodies.push(serde_json::to_vec(e).map_err(io)?);
+            live.push(e.live());
         }
         self.run(|s| {
             let (t_log, t_cp) = (s.t_log.clone(), s.t_checkpoint.clone());
@@ -559,13 +668,15 @@ impl PgStore {
             if !types.is_empty() {
                 tx.execute(
                     &format!(
-                        "INSERT INTO {t_entities} (entity_type, entity_id, ckpt_lsn, body)
-                         SELECT d.ty, d.id, $4, d.body
-                         FROM UNNEST($1::text[], $2::text[], $3::bytea[]) AS d(ty, id, body)
+                        "INSERT INTO {t_entities} (entity_type, entity_id, ckpt_lsn, body, live)
+                         SELECT d.ty, d.id, $4, d.body, d.live
+                         FROM UNNEST($1::text[], $2::text[], $3::bytea[], $5::bool[])
+                           AS d(ty, id, body, live)
                          ON CONFLICT (entity_type, entity_id)
-                         DO UPDATE SET ckpt_lsn = EXCLUDED.ckpt_lsn, body = EXCLUDED.body"
+                         DO UPDATE SET ckpt_lsn = EXCLUDED.ckpt_lsn, body = EXCLUDED.body,
+                                       live = EXCLUDED.live"
                     ),
-                    &[&types, &ids, &bodies, &(lsn as i64)],
+                    &[&types, &ids, &bodies, &(lsn as i64), &live],
                 )
                 .map_err(io)?;
             }
