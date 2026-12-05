@@ -124,6 +124,8 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - The bench stub model's state is per process: anything it counts per turn must also be readable from the request, or a durable Session resumed in another worker process looks broken (R05). Worker RSS per sleeping session measures the peak of concurrent Sessions kept by the allocator, not what a sleeping Session holds (0 after a collection).
 - `VIBE_SESSION_BACKEND` accepts only `temporal|durable` until T27 adds `restate`; `_server_process()` in the bench finds the server by process name.
 
+- Expiry rides on the timers: the `__expire` timer key is reserved (a client timer with that key would delete its entity); `Expired` needs `TimerChange::RemoveAll` in every store that pages timers.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).

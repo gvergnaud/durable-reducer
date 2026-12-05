@@ -310,7 +310,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T11.
 
 ### T13 · entity TTL and deletion
-- status: todo
+- status: done · DR 1023abb. `Config::ended_retention_ms` (30 days): an ending commit or terminate carries `expire_at` and sets an `__expire` timer (Postgres timers table included); the tick writes `Expired`, which forgets the entity, events, Update results, timers and effects; the next checkpoint deletes its row. `POST /v1/delete` (admin) ends and expires one now. `expiry.rs` (simulated store, across a restart, then the key starts at seq 1) and `pg.rs::an_expired_entity_leaves_no_row_and_no_timer`; sim 3000 seeds and all Pg/server tests green
 - goal: an ended entity is deleted after a retention (default 30 days), by an `Expired` record so replays agree; an admin delete for one entity.
 - touches: DR engine, postgres, server routes.
 - done when: a test ends an entity, advances the clock past the TTL, and finds no row, no event, no timer left.
