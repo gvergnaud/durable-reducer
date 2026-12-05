@@ -457,7 +457,8 @@ Design: `plan/handoff/restate-bench.md`. A yardstick: where Restate beats durabl
 Kairos is Paul Cacheux's Temporal server in Rust, wire-compatible with Temporal, in `dashboard/kairos` (analysis: page `kairos-review`). No session code change: the sessions speak Temporal's protocol to it. A yardstick, like Restate; the plan stays to build durable-reducer (phases C and D are not held).
 
 ### T28a · session suites on kairos-test-server
-- status: todo
+- status: done
+- result: 5 Dec, Mac, kairos-test-server (release, dashboard/kairos at the PR worktree) as `TEMPORAL_TEST_SERVER_PATH`: callbacks 7, results 9, messaging 12, recovery 5, interrupts 14, encryption 2, public_controls 6 pass, same counts as Temporal's test server. One callbacks run failed on a Docker API error removing a test container (env), then passed 2/2 alone. In #93480 'What has been tested'.
 - goal: run the correctness suites (callbacks, results, messaging, recovery, interrupts, encryption, public_controls) with the Temporal backend pointed at `kairos-test-server` instead of Temporal's test server.
 - touches: DASH test env only (`TEMPORAL_TEST_SERVER_PATH` or the fixture's server address); no session code.
 - done when: each suite's pass/fail count on Kairos next to Temporal's, failures explained (Kairos gap or test assumption).
