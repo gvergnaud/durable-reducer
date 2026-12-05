@@ -118,6 +118,8 @@ async fn a_leader_holds_the_live_set_and_loads_the_rest() {
         },
         lease_ms: 2_000,
         auth: None,
+        shards: 1,
+        place: None,
     })
     .await
     .unwrap();

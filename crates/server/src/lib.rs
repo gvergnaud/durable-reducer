@@ -45,6 +45,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Notify};
 
+mod shards;
+
 pub use durable_postgres;
 
 pub struct ServerConfig {
@@ -72,6 +74,15 @@ pub struct ClusterConfig {
     /// most this long.
     pub lease_ms: u64,
     pub auth: Option<Auth>,
+    /// How many shards the cluster runs (fixed per cluster, recorded in
+    /// `<p>_shards`). 1: today's tables `<p>_*`; more: `<p>_s<k>_*`, one
+    /// lease and log per shard, entities placed by `shard_of`.
+    pub shards: usize,
+    /// This node's index among the cluster's nodes, and their number: node i
+    /// takes shard k's free lease at once when `k % n == i`, the others only
+    /// after it stayed free for a whole lease, so the leaders spread.
+    /// `None`: every node takes any free lease at once.
+    pub place: Option<(usize, usize)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +247,18 @@ struct Shared {
     /// Workers whose inbox poll dropped (they died), and when: their
     /// activation polls pending since then get nothing.
     gone: Mutex<HashMap<String, Instant>>,
+    /// Sharded: fires with `changed`, for the polls that wait on every shard.
+    wake: Option<Arc<Notify>>,
+}
+
+impl Shared {
+    /// Records were applied, or a lease let go: wake the long polls.
+    fn notify_changed(&self) {
+        self.changed.notify_waiters();
+        if let Some(w) = &self.wake {
+            w.notify_waiters();
+        }
+    }
 }
 
 /// Append latency buckets, in seconds (Prometheus `le`).
@@ -365,7 +388,7 @@ async fn advance_clock(State(s): State<Arc<Shared>>, Json(b): Json<ClockBody>) -
             .into_response();
     }
     CLOCK_AHEAD_MS.fetch_add(b.advance_ms, Ordering::SeqCst);
-    s.changed.notify_waiters();
+    s.notify_changed();
     Json(json!({ "now_ms": now_ms() })).into_response()
 }
 
@@ -380,7 +403,8 @@ pub struct Running {
     pub truncated_bytes: u64,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
-    shared: Arc<Shared>,
+    /// One per shard (one without shards).
+    shards: Vec<Arc<Shared>>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -390,24 +414,37 @@ impl Running {
             let _ = tx.send(());
         }
         let _ = (&mut self.task).await;
-        self.shared.stopping.store(true, Ordering::SeqCst);
-        let _ = self.shared.term.lock().unwrap().kick.send(());
+        for shared in &self.shards {
+            shared.stopping.store(true, Ordering::SeqCst);
+            let _ = shared.term.lock().unwrap().kick.send(());
+        }
         let threads = std::mem::take(&mut self.threads);
         // The sync Postgres client must not be dropped on the async runtime.
-        let loader = self.shared.loader.lock().unwrap().take();
+        let loaders: Vec<_> = self.shards.iter().map(|s| s.loader.lock().unwrap().take()).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for t in threads {
                 let _ = t.join();
             }
-            drop(loader);
+            drop(loaders);
         })
         .await;
     }
 
-    /// This node's role and durable LSN, for tests and health checks.
+    /// This node's role and durable LSN, for tests and health checks (the
+    /// first shard's when sharded).
     pub fn role(&self) -> (Role, Lsn) {
-        let t = self.shared.term.lock().unwrap();
-        (t.core.role(), t.core.durable())
+        self.shard_roles()[0]
+    }
+
+    /// Each shard's role and durable LSN here.
+    pub fn shard_roles(&self) -> Vec<(Role, Lsn)> {
+        self.shards
+            .iter()
+            .map(|s| {
+                let t = s.term.lock().unwrap();
+                (t.core.role(), t.core.durable())
+            })
+            .collect()
     }
 }
 
@@ -416,6 +453,7 @@ fn new_shared(
     on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
     auth: Option<Auth>,
     loader: Option<Box<dyn Store>>,
+    wake: Option<Arc<Notify>>,
 ) -> Arc<Shared> {
     Arc::new(Shared {
         metrics: Metrics::default(),
@@ -429,6 +467,7 @@ fn new_shared(
         on_demand: loader.is_some(),
         loader: Mutex::new(loader),
         gone: Mutex::new(HashMap::new()),
+        wake,
     })
 }
 
@@ -456,9 +495,10 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
         })
         .await
         .map_err(|e| e.to_string())??;
-    let shared = new_shared(core, cfg.on_down, cfg.auth, None);
+    let shared = new_shared(core, cfg.on_down, cfg.auth, None, None);
     let flusher = spawn_flusher(&shared, store)?;
-    let mut running = serve(shared, cfg.addr, vec![flusher]).await?;
+    let app = router(shared.clone());
+    let mut running = serve(app, vec![shared], cfg.addr, vec![flusher]).await?;
     running.recovered_records = recovered_records;
     running.truncated_bytes = truncated_bytes;
     Ok(running)
@@ -467,6 +507,69 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
 /// A node of a cluster on Postgres: recover as a follower, bind, and serve;
 /// a background thread follows the log and takes the lead when it can.
 pub async fn start_cluster(cfg: ClusterConfig) -> Result<Running, String> {
+    if cfg.shards > 1 {
+        return start_sharded(cfg).await;
+    }
+    let addr = cfg.addr;
+    let (shared, roles, recovered) = start_shard(Arc::new(cfg), 0, true, None).await?;
+    let app = router(shared.clone());
+    let mut running = serve(app, vec![shared], addr, vec![roles]).await?;
+    running.recovered_records = recovered;
+    Ok(running)
+}
+
+/// S shards in one process: one `Shared` and role loop each, on the tables
+/// `<p>_s<k>_*`, behind one router that places each call (see `shards`).
+async fn start_sharded(cfg: ClusterConfig) -> Result<Running, String> {
+    let (url, prefix, n) = (cfg.pg.url.clone(), cfg.pg.prefix.clone(), cfg.shards);
+    tokio::task::spawn_blocking(move || PgStore::ensure_shards(&url, &prefix, n))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let wake = Arc::new(Notify::new());
+    let (addr, advertise) = (cfg.addr, cfg.advertise.clone());
+    let cfg = Arc::new(cfg);
+    let mut shards = Vec::new();
+    let mut threads = Vec::new();
+    let mut recovered = 0;
+    for k in 0..cfg.shards {
+        let prefer = cfg.place.is_none_or(|(i, nodes)| k % nodes.max(1) == i);
+        let (shared, roles, n) = start_shard(cfg.clone(), k, prefer, Some(wake.clone())).await?;
+        shards.push(shared);
+        threads.push(roles);
+        recovered += n;
+    }
+    let app = shards::router(shards.clone(), advertise, wake);
+    let mut running = serve(app, shards, addr, threads).await?;
+    running.recovered_records = recovered;
+    Ok(running)
+}
+
+/// One shard of a cluster node: its core recovered as a follower, and the
+/// thread of its role loop. Shard `k` of several uses the tables `<p>_s<k>_*`.
+async fn start_shard(
+    cluster: Arc<ClusterConfig>,
+    k: usize,
+    prefer: bool,
+    wake: Option<Arc<Notify>>,
+) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>, usize), String> {
+    let mut pg = cluster.pg.clone();
+    if cluster.shards > 1 {
+        pg.prefix = format!("{}_s{k}", pg.prefix);
+    }
+    let cfg = ShardConfig {
+        pg,
+        node_id: cluster.node_id.clone(),
+        advertise: cluster.advertise.clone(),
+        engine: cluster.engine.clone(),
+        lease_ms: cluster.lease_ms,
+        prefer,
+        name: if cluster.shards > 1 {
+            format!("{}/s{k}", cluster.node_id)
+        } else {
+            cluster.node_id.clone()
+        },
+    };
     let mut ctl = PgStore::new(cfg.pg.clone()).map_err(|e| e.to_string())?;
     let engine = cfg.engine.clone();
     let on_demand = engine.evict_idle_ms.is_some();
@@ -490,22 +593,33 @@ pub async fn start_cluster(cfg: ClusterConfig) -> Result<Running, String> {
     } else {
         None
     };
-    let shared = new_shared(core, None, cfg.auth.clone(), loader);
-    let addr = cfg.addr;
+    let shared = new_shared(core, None, cluster.auth.clone(), loader, wake);
     let roles = {
         let shared = shared.clone();
         std::thread::Builder::new()
-            .name(format!("durable-roles-{}", cfg.node_id))
+            .name(format!("durable-roles-{}", cfg.name))
             .spawn(move || role_loop(&shared, ctl, &cfg))
             .map_err(|e| e.to_string())?
     };
-    let mut running = serve(shared, addr, vec![roles]).await?;
-    running.recovered_records = recovered;
-    Ok(running)
+    Ok((shared, roles, recovered))
+}
+
+/// What a shard's role loop needs: the cluster's settings, its own tables.
+struct ShardConfig {
+    pg: PgConfig,
+    node_id: String,
+    advertise: String,
+    engine: Config,
+    lease_ms: u64,
+    /// Take the free lease at once (see `ClusterConfig::place`).
+    prefer: bool,
+    /// For logs and thread names: the node, and the shard if several.
+    name: String,
 }
 
 async fn serve(
-    shared: Arc<Shared>,
+    app: Router,
+    shards: Vec<Arc<Shared>>,
     addr: SocketAddr,
     threads: Vec<std::thread::JoinHandle<()>>,
 ) -> Result<Running, String> {
@@ -513,16 +627,17 @@ async fn serve(
         .await
         .map_err(|e| format!("bind: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let app = router(shared.clone());
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let ticker = tokio::spawn(tick_loop(shared.clone()));
+    let tickers: Vec<_> = shards.iter().map(|s| tokio::spawn(tick_loop(s.clone()))).collect();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = rx.await;
             })
             .await;
-        ticker.abort();
+        for t in tickers {
+            t.abort();
+        }
     });
     Ok(Running {
         addr,
@@ -530,7 +645,7 @@ async fn serve(
         truncated_bytes: 0,
         shutdown: Some(tx),
         task,
-        shared,
+        shards,
         threads,
     })
 }
@@ -661,19 +776,21 @@ fn install(shared: &Shared, core: Core) {
     let id = t.id + 1;
     *t = Term::new(id, core);
     drop(t);
-    shared.changed.notify_waiters();
+    shared.notify_changed();
 }
 
 /// A cluster node's life: follow the log; take the lease when it is free,
 /// catch up, write the epoch and lead; renew the lease; step down (and
 /// rebuild as a follower) when it is lost or when the core went down.
-fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
+fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ShardConfig) {
     let step = Duration::from_millis((cfg.lease_ms / 5).clamp(10, 200));
     // Serve only well inside the lease: it was granted at or after `asked`.
     let margin = |asked: Instant| asked + Duration::from_millis(cfg.lease_ms * 2 / 3);
     let mut lease_until: Option<Instant> = None;
     // The lease's term when this node took it (see `Leader::term`).
     let mut held_term = 0;
+    // A shard this node does not prefer: since when its lease looks free.
+    let mut free_since: Option<Instant> = None;
     let rebuild = |ctl: &mut PgStore| match recover_core(ctl, cfg) {
         Ok(core) => {
             install(shared, core);
@@ -720,6 +837,9 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
             Role::Follower if cfg.engine.evict_idle_ms.is_some() => {
                 // Entities on demand: a follower keeps nothing in memory and
                 // recovers from the store when it takes the lead.
+                if !cfg.prefer && !waited_out(shared, &mut ctl, &mut free_since, cfg) {
+                    continue;
+                }
                 let asked = Instant::now();
                 let leader = match ctl.acquire(&cfg.node_id, &cfg.advertise, cfg.lease_ms) {
                     Ok(l) => l,
@@ -751,6 +871,9 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
                         tracing::debug!("{}: tail failed: {e}", cfg.node_id);
                         continue;
                     }
+                }
+                if !cfg.prefer && !waited_out(shared, &mut ctl, &mut free_since, cfg) {
+                    continue;
                 }
                 let asked = Instant::now();
                 let leader = match ctl.acquire(&cfg.node_id, &cfg.advertise, cfg.lease_ms) {
@@ -804,6 +927,22 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
     }
 }
 
+/// For a shard this node does not prefer: whether to try for its lease now,
+/// once it has stayed free for a whole lease period (its preferred node is
+/// down). A live lease held by another node only refreshes the hint.
+fn waited_out(shared: &Shared, ctl: &mut PgStore, free_since: &mut Option<Instant>, cfg: &ShardConfig) -> bool {
+    match ctl.peek_leader() {
+        Ok(Some((l, true))) if l.node == cfg.node_id => true,
+        Ok(Some((l, true))) => {
+            *shared.leader_hint.lock().unwrap() = Some(l.addr);
+            *free_since = None;
+            false
+        }
+        Ok(_) => free_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(cfg.lease_ms),
+        Err(_) => false,
+    }
+}
+
 /// Stop serving at once: every pending reply of this term gets 503.
 fn step_down(shared: &Shared, why: &str) {
     let mut t = shared.term.lock().unwrap();
@@ -817,7 +956,7 @@ fn step_down(shared: &Shared, why: &str) {
 
 /// Recover a core from the store: whole, or (entities on demand) with only
 /// the entities recovery needs in memory.
-fn recover_core(ctl: &mut PgStore, cfg: &ClusterConfig) -> Result<Core, StoreError> {
+fn recover_core(ctl: &mut PgStore, cfg: &ShardConfig) -> Result<Core, StoreError> {
     if cfg.engine.evict_idle_ms.is_some() {
         let (rec, evicted) = ctl.recover_live()?;
         return Ok(Core::recover_live(rec, evicted, cfg.engine.clone()));
@@ -828,7 +967,7 @@ fn recover_core(ctl: &mut PgStore, cfg: &ClusterConfig) -> Result<Core, StoreErr
 /// Catch up with the end of the log, write a new epoch there and start the
 /// flusher. Requests are served as soon as the epoch is durable; if another
 /// node wrote first, the epoch is fenced and the core goes down.
-fn take_over(shared: &Arc<Shared>, ctl: &mut PgStore, cfg: &ClusterConfig) -> bool {
+fn take_over(shared: &Arc<Shared>, ctl: &mut PgStore, cfg: &ShardConfig) -> bool {
     loop {
         let (applied, term_id) = {
             let t = shared.term.lock().unwrap();
@@ -1008,7 +1147,7 @@ where
     // Wake the long polls only when records were applied: a read waking
     // every poller (itself included) would spin them.
     if changed {
-        shared.changed.notify_waiters();
+        shared.notify_changed();
     }
     if rx.borrow().lsn < gated.lsn && !mutants::ungated_replies() {
         let _ = kick.send(());
@@ -1086,6 +1225,11 @@ where
 // ---------------------------------------------------------------------------
 
 fn router(shared: Arc<Shared>) -> Router {
+    routes(shared.clone()).layer(middleware::from_fn_with_state(shared, authorize))
+}
+
+/// The API on one core, without auth.
+fn routes(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/metrics", get(metrics))
@@ -1116,7 +1260,6 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/status", post(status))
         .route("/v1/events/read", post(read_events))
         .route("/v1/events/trim", post(trim_events))
-        .layer(middleware::from_fn_with_state(shared.clone(), authorize))
         // The engine bounds what it keeps (state, events); a request may carry
         // up to that much, not axum's 2 MB default.
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1478,7 +1621,7 @@ impl Drop for ReleaseIfDropped {
         };
         if released > 0 {
             self.shared.metrics.dropped_releases.fetch_add(released as u64, Ordering::Relaxed);
-            self.shared.changed.notify_waiters();
+            self.shared.notify_changed();
         }
     }
 }
@@ -1545,7 +1688,7 @@ async fn publish_ephemeral(
     .await?;
     // It applies no record, so `exec` wakes no one: wake the readers tailing
     // the entity, or they would see it only with its next durable event.
-    s.changed.notify_waiters();
+    s.notify_changed();
     Ok(Json(json!({ "cursor": cursor })))
 }
 

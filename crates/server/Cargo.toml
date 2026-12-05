@@ -24,6 +24,9 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Shards: a call for a shard another node leads is forwarded there.
+reqwest.workspace = true
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 durable-client = { path = "../client" }

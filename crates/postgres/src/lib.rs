@@ -331,13 +331,72 @@ impl PgStore {
         Ok((rec, evicted))
     }
 
+    /// The lease as it stands, without taking it: its holder and whether it
+    /// is still live by the database's clock. `None`: never taken.
+    pub fn peek_leader(&mut self) -> Result<Option<(Leader, bool)>, StoreError> {
+        self.run(|s| {
+            let t = s.t_leader.clone();
+            let c = s.client()?;
+            let row = c
+                .query_opt(
+                    &format!("SELECT node, addr, term, expires_at > clock_timestamp() FROM {t} WHERE id = 1"),
+                    &[],
+                )
+                .map_err(io)?;
+            Ok(row.map(|r| {
+                let leader = Leader {
+                    node: r.get(0),
+                    addr: r.get(1),
+                    term: r.get::<_, i64>(2) as u64,
+                };
+                (leader, r.get(3))
+            }))
+        })
+    }
+
+    /// Record that the cluster under `prefix` runs `shards` shards, or check
+    /// that it already does: the shard of an entity is its hash mod this
+    /// number, so a node started with another one would misplace entities.
+    pub fn ensure_shards(url: &str, prefix: &str, shards: usize) -> Result<(), StoreError> {
+        if !valid_prefix(prefix) {
+            return Err(StoreError::Io(format!("bad table prefix {prefix:?}")));
+        }
+        let mut c = Client::connect(url, NoTls).map_err(io)?;
+        let t = format!("{prefix}_shards");
+        // Nodes start together: concurrent CREATE TABLE IF NOT EXISTS can
+        // fail, so they take turns, as for the tables of a prefix.
+        let lock_key = i64::from(crc(prefix.as_bytes()));
+        let mut tx = c.transaction().map_err(io)?;
+        tx.batch_execute(&format!(
+            "SELECT pg_advisory_xact_lock({lock_key});
+             CREATE TABLE IF NOT EXISTS {t} (id INT PRIMARY KEY CHECK (id = 1), shards INT NOT NULL)"
+        ))
+        .map_err(io)?;
+        tx.execute(
+            &format!("INSERT INTO {t} (id, shards) VALUES (1, $1) ON CONFLICT (id) DO NOTHING"),
+            &[&(shards as i32)],
+        )
+        .map_err(io)?;
+        let have: i32 = tx
+            .query_one(&format!("SELECT shards FROM {t} WHERE id = 1"), &[])
+            .map_err(io)?
+            .get(0);
+        tx.commit().map_err(io)?;
+        if have as usize != shards {
+            return Err(StoreError::Corrupt(format!(
+                "the cluster {prefix} runs {have} shards, not {shards}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Wipe this prefix's tables (tests).
     pub fn reset(&mut self) -> Result<(), StoreError> {
         let sql = format!(
             // CASCADE: the read-only views (`<p>_v_*`) depend on the tables.
             "DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE;",
             self.t_log, self.t_checkpoint, self.t_leader, self.t_timers, self.t_entities
-        );
+        ) + &format!(" DROP TABLE IF EXISTS {}_shards;", self.cfg.prefix);
         self.client = None;
         let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
         c.batch_execute(&sql).map_err(io)

@@ -7,7 +7,12 @@
 //!
 //! `durable-server --postgres postgres://user:pw@host/db --node-id n1
 //!   --advertise http://10.0.0.1:7233 --host 0.0.0.0 --port 7233
-//!   [--pg-prefix durable] [--lease-ms 5000]`
+//!   [--pg-prefix durable] [--lease-ms 5000]
+//!   [--shards 8 [--node-index 0 --nodes 3]]`
+//!
+//! `--shards S` runs S shards (fixed per cluster); with `--node-index i
+//! --nodes n`, node i takes the free leases of the shards k with k % n == i
+//! at once and the others only after they stayed free for a whole lease.
 //!
 //! Auth (either mode): `--auth-file tokens.txt`, lines of `<role> <token>`
 //! with role `client`, `worker` or `admin`; or the same lines, separated by
@@ -93,6 +98,10 @@ async fn main() {
             engine,
             lease_ms: num(&args, "--lease-ms", 5_000),
             auth,
+            shards: num(&args, "--shards", 1),
+            place: arg(&args, "--node-index").map(|_| {
+                (num(&args, "--node-index", 0), num(&args, "--nodes", 1))
+            }),
         };
         start_cluster(cfg).await
     } else {
