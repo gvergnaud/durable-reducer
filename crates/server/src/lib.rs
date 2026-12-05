@@ -152,7 +152,7 @@ fn required_role(path: &str) -> Option<AuthRole> {
         "/v1/health" => return None,
         "/v1/send" | "/v1/update" | "/v1/entity" => AuthRole::Client,
         p if p.starts_with("/v1/update/") => AuthRole::Client,
-        "/v1/unblock" | "/v1/journal" | "/v1/delete" => AuthRole::Admin,
+        "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" => AuthRole::Admin,
         _ => AuthRole::Worker,
     })
 }
@@ -1098,6 +1098,8 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/hosted/ephemeral", post(publish_ephemeral))
         .route("/v1/terminate", post(terminate))
         .route("/v1/delete", post(delete))
+        .route("/v1/resume", post(resume))
+        .route("/v1/hosted/fail", post(fail_activation))
         .route("/v1/status", post(status))
         .route("/v1/events/read", post(read_events))
         .route("/v1/events/trim", post(trim_events))
@@ -1539,6 +1541,29 @@ pub struct TerminateBody {
     pub entity: EntityKey,
     #[serde(default)]
     pub reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FailBody {
+    pub entity: EntityKey,
+    pub token: u64,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// The owner of an activation reports it failed: retried after a backoff,
+/// paused once out of retries.
+async fn fail_activation(State(s): State<Arc<Shared>>, Json(b): Json<FailBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
+    exec(&s, move |n, now| n.fail_activation(now, &b.entity, b.token, b.error)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Admin: a paused entity runs again from its last commit.
+async fn resume(State(s): State<Arc<Shared>>, Json(b): Json<EntityBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
+    exec(&s, move |n, now| n.resume(now, &b.entity)).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Admin: delete an entity now (ended or not), with its events, Update

@@ -268,7 +268,32 @@ pub struct Entity {
     /// checkpoint writes them with it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updates: BTreeMap<String, UpdateRecord>,
+    /// Activations in a row whose owner reported a failure (reset by a
+    /// commit).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failures: u32,
+    /// Waiting for its retry timer after a failure: not activated before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_wait: bool,
+    /// Out of retries: nothing runs it until an admin resumes or cancels it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<Paused>,
 }
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Why an entity stopped being activated: its last failures.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Paused {
+    pub at: Millis,
+    pub failures: u32,
+    pub error: String,
+}
+
+/// The timer that activates an entity again after a failed activation.
+pub const RETRY_TIMER: &str = "__retry";
 
 fn first_seq() -> u64 {
     1
@@ -282,6 +307,7 @@ impl Entity {
         !self.inbox.is_empty()
             || self.active
             || self.updates.values().any(|u| u.status == UpdateStatus::Pending)
+            || self.retry_wait
     }
 
     pub fn new(key: EntityKey) -> Self {
@@ -304,6 +330,9 @@ impl Entity {
             next_event_seq: 1,
             done_updates: VecDeque::new(),
             updates: BTreeMap::new(),
+            failures: 0,
+            retry_wait: false,
+            paused: None,
         }
     }
 }
@@ -405,6 +434,19 @@ pub fn timer_changes(record: &Record) -> Vec<TimerChange> {
         Record::Expired { entity, .. } => vec![TimerChange::RemoveAll {
             entity: entity.clone(),
         }],
+        Record::ActivationFailed {
+            entity,
+            retry_at: Some(at),
+            ..
+        } => vec![TimerChange::Set(Timer {
+            entity: entity.clone(),
+            key: RETRY_TIMER.into(),
+            fire_at: *at,
+            action: Action {
+                ty: RETRY_TIMER.into(),
+                payload: Json::Null,
+            },
+        })],
         Record::TimerFired { entity, key, .. } => vec![TimerChange::Remove {
             entity: entity.clone(),
             key: key.clone(),
@@ -581,6 +623,22 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expire_at: Option<Millis>,
     },
+    /// The owner of an activation reports it failed (an error it did not
+    /// handle): the lease goes; the entity is activated again at `retry_at`,
+    /// or, out of retries (`None`), paused.
+    ActivationFailed {
+        entity: EntityKey,
+        at: Millis,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<Millis>,
+    },
+    /// An admin resumes a paused entity: activated again from its last
+    /// commit, its failure count back to 0.
+    Resumed {
+        entity: EntityKey,
+        at: Millis,
+    },
     /// An ended entity's retention ran out, or an admin deleted it: the
     /// entity, its events, Update results, timers and effects are gone. A
     /// later message to its key starts a new entity.
@@ -646,6 +704,8 @@ impl Record {
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
+            | Record::ActivationFailed { entity, .. }
+            | Record::Resumed { entity, .. }
             | Record::EventsTrimmed { entity, .. }
             | Record::Snapshotted { entity, .. }
             | Record::TimerFired { entity, .. }
@@ -885,6 +945,11 @@ pub struct EntityStatus {
     pub inbox_len: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
+    /// Failed activations in a row.
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<Paused>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

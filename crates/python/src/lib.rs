@@ -311,6 +311,28 @@ impl NativeClient {
         Ok(to_json(&r))
     }
 
+    /// The owner reports its activation failed: retried after a backoff,
+    /// paused once out of retries.
+    fn fail_activation(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        token: u64,
+        error: String,
+    ) -> PyResult<()> {
+        let key = EntityKey::new(ty, id);
+        py.detach(|| runtime().block_on(self.inner.fail_activation(&key, token, &error)))
+            .map_err(err)
+    }
+
+    /// Admin: run a paused entity again from its last commit.
+    fn resume(&self, py: Python<'_>, ty: String, id: String) -> PyResult<()> {
+        let key = EntityKey::new(ty, id);
+        py.detach(|| runtime().block_on(self.inner.resume(&key)))
+            .map_err(err)
+    }
+
     fn release(&self, py: Python<'_>, ty: String, id: String, token: u64) -> PyResult<bool> {
         let key = EntityKey::new(ty, id);
         py.detach(|| runtime().block_on(self.inner.release(&key, token)))

@@ -121,6 +121,21 @@ pub struct Config {
     /// `update_retention` only bound memory.
     #[serde(default = "default_idempotency")]
     pub idempotency_retention_ms: Millis,
+    /// Failed activations in a row before an entity is paused (an admin
+    /// resumes or cancels it). Between them it waits `retry_base_ms`,
+    /// doubling, at most a minute.
+    #[serde(default = "default_max_failures")]
+    pub max_activation_failures: u32,
+    #[serde(default = "default_retry_base")]
+    pub retry_base_ms: Millis,
+}
+
+fn default_max_failures() -> u32 {
+    10
+}
+
+fn default_retry_base() -> Millis {
+    1_000
 }
 
 fn default_idempotency() -> Millis {
@@ -151,6 +166,8 @@ impl Default for Config {
             evict_idle_ms: None,
             ended_retention_ms: default_retention(),
             idempotency_retention_ms: default_idempotency(),
+            max_activation_failures: default_max_failures(),
+            retry_base_ms: default_retry_base(),
         }
     }
 }
@@ -466,7 +483,11 @@ impl Engine {
 
     fn eligible(&self, key: &EntityKey) -> bool {
         self.d.entities.get(key).is_some_and(|e| {
-            (!e.inbox.is_empty() || e.active) && e.blocked.is_none() && e.ended.is_none()
+            (!e.inbox.is_empty() || e.active)
+                && e.blocked.is_none()
+                && e.ended.is_none()
+                && e.paused.is_none()
+                && !e.retry_wait
         }) && !self.leases.contains_key(key)
     }
 
@@ -1178,6 +1199,8 @@ impl Engine {
             leased: self.leases.contains_key(entity),
             inbox_len: e.inbox.len(),
             ended: e.ended.clone(),
+            failures: e.failures,
+            paused: e.paused.clone(),
         })
     }
 
@@ -1241,6 +1264,58 @@ impl Engine {
             }],
             (),
         ))
+    }
+
+    /// The owner of an activation reports it failed. The entity is activated
+    /// again after a backoff, or paused once out of retries.
+    pub fn decide_fail_activation(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        token: u64,
+        error: String,
+    ) -> Result<Plan<()>, EngineError> {
+        let e = self
+            .d
+            .entities
+            .get(entity)
+            .ok_or_else(|| EngineError::NotFound(entity.to_string()))?;
+        if self.leases.get(entity).is_none_or(|l| l.token != token) {
+            return Err(EngineError::StaleLease);
+        }
+        let failures = e.failures + 1;
+        let retry_at = (failures < self.cfg.max_activation_failures).then(|| {
+            let backoff = self
+                .cfg
+                .retry_base_ms
+                .saturating_mul(1 << (failures - 1).min(16))
+                .min(60_000);
+            now + backoff
+        });
+        Ok(Plan::with(
+            vec![Record::ActivationFailed {
+                entity: entity.clone(),
+                at: now,
+                error,
+                retry_at,
+            }],
+            (),
+        ))
+    }
+
+    /// Admin: a paused entity runs again from its last commit.
+    pub fn decide_resume(&self, now: Millis, entity: &EntityKey) -> Result<Plan<()>, EngineError> {
+        match self.d.entities.get(entity) {
+            None => Err(EngineError::NotFound(entity.to_string())),
+            Some(e) if e.paused.is_none() => Ok(Plan::reply(())),
+            Some(_) => Ok(Plan::with(
+                vec![Record::Resumed {
+                    entity: entity.clone(),
+                    at: now,
+                }],
+                (),
+            )),
+        }
     }
 
     pub fn decide_unblock(&self, now: Millis, entity: &EntityKey) -> Result<Plan<()>, EngineError> {
@@ -1825,6 +1900,8 @@ impl Engine {
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
+            | Record::ActivationFailed { entity, .. }
+            | Record::Resumed { entity, .. }
             | Record::EventsTrimmed { entity, .. }
             | Record::Snapshotted { entity, .. }
             | Record::TimerFired { entity, .. }
@@ -1958,6 +2035,48 @@ impl Engine {
                 }
             }
             Record::Expired { entity, .. } => self.expire(&entity),
+            Record::ActivationFailed {
+                entity,
+                at,
+                error,
+                retry_at,
+            } => {
+                self.leases.remove(&entity);
+                let e = self.d.entities.get_mut(&entity).expect("known entity");
+                e.failures += 1;
+                let failures = e.failures;
+                match retry_at {
+                    Some(fire_at) => {
+                        e.retry_wait = true;
+                        self.add_timer(Timer {
+                            entity: entity.clone(),
+                            key: RETRY_TIMER.into(),
+                            fire_at,
+                            action: Action {
+                                ty: RETRY_TIMER.into(),
+                                payload: Json::Null,
+                            },
+                        });
+                    }
+                    None => {
+                        e.paused = Some(Paused {
+                            at,
+                            failures,
+                            error: error.clone(),
+                        })
+                    }
+                }
+                let detail = json!({ "error": error, "failures": failures, "retry_at": retry_at });
+                self.journal(&entity, at, "activation_failed", detail);
+            }
+            Record::Resumed { entity, at } => {
+                let e = self.d.entities.get_mut(&entity).expect("known entity");
+                e.paused = None;
+                e.failures = 0;
+                e.retry_wait = false;
+                self.journal(&entity, at, "resumed", Json::Null);
+                self.mark_ready(&entity);
+            }
             Record::Terminated {
                 entity,
                 at,
@@ -2090,7 +2209,14 @@ impl Engine {
                     .expect("fired timer exists");
                 assert!(at >= t.fire_at, "a timer never fires early");
                 self.journal(&entity, at, "timer_fired", json!({ "key": key }));
-                self.push_item(&entity, t.action, Source::Timer { key });
+                if key == RETRY_TIMER {
+                    if let Some(e) = self.d.entities.get_mut(&entity) {
+                        e.retry_wait = false;
+                    }
+                    self.mark_ready(&entity);
+                } else {
+                    self.push_item(&entity, t.action, Source::Timer { key });
+                }
             }
             Record::TimersPaged { timers, beyond } => {
                 self.d.timers_beyond = None;
@@ -2173,6 +2299,7 @@ impl Engine {
         }
         e.version = version;
         e.last_commit_token = Some(token);
+        e.failures = 0;
         if let Some(s) = snapshot {
             e.snapshot = Some(s);
             e.log.clear();
@@ -2256,6 +2383,7 @@ impl Engine {
         assert!(!items.is_empty(), "a commit consumes at least one item");
         e.version = version;
         e.last_commit_token = Some(token);
+        e.failures = 0;
         match snapshot {
             Some(s) => {
                 e.snapshot = Some(s);

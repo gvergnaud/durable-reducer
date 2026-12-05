@@ -455,6 +455,22 @@ impl Core {
         self.run(|e| e.decide_delete(now, entity, reason))
     }
 
+    /// The owner of an activation reports it failed.
+    pub fn fail_activation(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        token: u64,
+        error: String,
+    ) -> Gated<()> {
+        self.run(|e| e.decide_fail_activation(now, entity, token, error))
+    }
+
+    /// Admin: run a paused entity again from its last commit.
+    pub fn resume(&mut self, now: Millis, entity: &EntityKey) -> Gated<()> {
+        self.run(|e| e.decide_resume(now, entity))
+    }
+
     pub fn publish_ephemeral(
         &mut self,
         now: Millis,
@@ -789,6 +805,22 @@ impl<S: Store> Node<S> {
     ) -> Result<(), NodeError> {
         self.ensure([entity])?;
         self.exec(|c| c.delete(now, entity, reason))
+    }
+
+    pub fn fail_activation(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        token: u64,
+        error: String,
+    ) -> Result<(), NodeError> {
+        self.ensure([entity])?;
+        self.exec(|c| c.fail_activation(now, entity, token, error))
+    }
+
+    pub fn resume(&mut self, now: Millis, entity: &EntityKey) -> Result<(), NodeError> {
+        self.ensure([entity])?;
+        self.exec(|c| c.resume(now, entity))
     }
 
     pub fn publish_ephemeral(

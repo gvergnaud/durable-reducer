@@ -422,6 +422,29 @@ impl Client {
         Ok(v["cursor"].as_u64().unwrap_or(0))
     }
 
+    /// The owner of an activation reports it failed.
+    pub async fn fail_activation(
+        &self,
+        entity: &EntityKey,
+        token: u64,
+        error: &str,
+    ) -> Result<(), ClientError> {
+        let _: Value = self
+            .call(
+                "/v1/hosted/fail",
+                &json!({ "entity": entity, "token": token, "error": error }),
+                0,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Admin: run a paused entity again from its last commit.
+    pub async fn resume(&self, entity: &EntityKey) -> Result<(), ClientError> {
+        let _: Value = self.call("/v1/resume", &json!({ "entity": entity }), 0).await?;
+        Ok(())
+    }
+
     /// Admin: delete an entity now, ended or not.
     pub async fn delete(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
         let _: Value = self

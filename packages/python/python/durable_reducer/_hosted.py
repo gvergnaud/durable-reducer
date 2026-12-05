@@ -525,6 +525,7 @@ class Host:
                 raise RuntimeError(f"{key}: rehydration at v{r['version']}, activation at v{ctx.version}")
             self._log("owned", entity=key, version=ctx.version, items=len(act["items"]))
             renew = asyncio.create_task(self._renew(ctx))
+            failure: Optional[BaseException] = None
             work: "asyncio.Task[None]" = asyncio.create_task(self.run_entity(ctx))
             self._works[key] = work
             try:
@@ -534,11 +535,18 @@ class Host:
                     work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
                 if work.done() and not work.cancelled() and work.exception() is not None:
-                    self._log("run_failed", entity=key, error=repr(work.exception()))
+                    failure = work.exception()
+                    self._log("run_failed", entity=key, error=repr(failure))
             finally:
                 renew.cancel()
                 await asyncio.gather(renew, return_exceptions=True)
-            if not ctx.ended and not ctx.lost.is_set() and getattr(self, "_release_on_exit", True):
+            if failure is not None and not ctx.ended and not ctx.lost.is_set():
+                # Retried after a backoff, paused once out of retries.
+                try:
+                    await self._call(self._client.fail_activation, ty, id, ctx.token, repr(failure)[:2000])
+                except DurableError:
+                    pass
+            elif not ctx.ended and not ctx.lost.is_set() and getattr(self, "_release_on_exit", True):
                 try:
                     await self._call(self._client.release, ty, id, ctx.token)
                 except DurableError:
