@@ -105,6 +105,9 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 
 ## Traps
 
+- A workload is fair only if both backends do the same work: check `tool_calls` and `burst_steered` match. With an instant stub model a fast backend ends turns before the next message and runs more of them (burst: 240 vs 120 tool calls), which reads as a slowdown.
+- Durable Session waits re-check on a timer (`AsyncioSessionExecution`): at 10 ms every live Session cost ~100 wake-ups/s per wait; it backs off to 250 ms now. A wait that needs faster wake-ups needs a `notify_changed`, not a shorter poll.
+
 - Never run `ruff format` with the default config in durable-reducer: its 88-column limit rewrites whole files. Use `--line-length 120`, on your own files only.
 - The skip-unchanged-snapshot counter hung one turn (120 s TimeoutError on turn 6) in 2 of 3 VM many_sessions runs, 0 of 3 without it; cause unknown, reverted. T09 must find it first.
 - Long polls that wake themselves on every read spin and starve the Python dev server's 2-thread runtime (SDK tests hang).
