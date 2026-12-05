@@ -1,0 +1,488 @@
+diff --git a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/runtime.py b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/runtime.py
+index ac3de309b8ca..82efafa1c108 100644
+--- a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/runtime.py
++++ b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/runtime.py
+@@ -264,6 +264,7 @@ from .transaction import (
+     moved_checkpoint,
+     session_uuid_namespace,
+ )
++from .turn_journal import folded_checkpoint
+ from .turn_policy import DEFAULT_TURN_EXECUTION_POLICY, TurnExecutionPolicy
+ from .turns import (
+     NeverRequestTurnContinuation,
+@@ -778,6 +779,11 @@ class SessionRuntime(SessionCommandHandler):
+         )
+         created_at = determinism.next().time_unix_ms
+         restored_state = await journal.load()
++        if restored_state is not None and restored_state.core_journal:
++            # The journal replays only under the configuration it was recorded under, which the
++            # restore below may change: fold it first.
++            restored_state.core_checkpoint = folded_checkpoint(restored_state)
++            restored_state.core_journal = []
+         interrupted_calls = (
+             interrupted_on_restore(restored_state.pending_actions)
+             if interrupt_restored_tool_calls and restored_state is not None
+@@ -901,9 +907,10 @@ class SessionRuntime(SessionCommandHandler):
+                     # checkpoint moved onto it too.
+                     restored_state.core_checkpoint = moved_checkpoint(
+                         restored_state.config,
+-                        restored_state.core_checkpoint,
++                        folded_checkpoint(restored_state),
+                         moved_from=checkpoint_config,
+                     )
++                    restored_state.core_journal = []
+                     checkpoint_config = restored_state.config
+                     await journal.save(restored_state)
+                 else:
+@@ -943,9 +950,10 @@ class SessionRuntime(SessionCommandHandler):
+                         )
+                         restored_state.core_checkpoint = moved_checkpoint(
+                             restored_state.config,
+-                            restored_state.core_checkpoint,
++                            folded_checkpoint(restored_state),
+                             moved_from=checkpoint_config,
+                         )
++                        restored_state.core_journal = []
+                         checkpoint_config = restored_state.config
+                         await journal.save(restored_state)
+                     skill_revisions_to_restore = {
+diff --git a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/state.py b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/state.py
+index 8a5ca320e422..8f57032ae373 100644
+--- a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/state.py
++++ b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/state.py
+@@ -467,6 +467,9 @@ class RuntimeSessionState(RuntimeModel):
+     base_config: core_protocol.HarnessConfig
+     config: core_protocol.HarnessConfig
+     core_checkpoint: str
++    # The Core inputs (`HarnessInput` JSON) accepted since `core_checkpoint`, in order: Core is
++    # the checkpoint with them applied again (`turn_journal`). A Turn's end empties it.
++    core_journal: list[str] = Field(default_factory=list, exclude_if=lambda journal: not journal)
+     # Immutable for the life of a Session; a new Session may carry new inputs,
+     # but a Session's inputs are never rewritten after open.
+     session_inputs: dict[str, JsonValue] = Field(default_factory=dict)
+@@ -658,6 +661,7 @@ class RuntimeSessionState(RuntimeModel):
+             self.event_outbox,
+             self.abandonment_outbox,
+             self.command_receipt_order,
++            self.core_journal,
+         ):
+             memo[id(entries)] = list(entries)
+         memo[id(self.command_receipts)] = dict(self.command_receipts)
+diff --git a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/transaction.py b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/transaction.py
+index 0d6913a3b479..0628c485125b 100644
+--- a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/transaction.py
++++ b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/transaction.py
+@@ -116,6 +116,7 @@ from .state import (
+     RuntimeSessionState,
+     pending_input_events,
+ )
++from .turn_journal import FOLD_AFTER_INPUTS, fold, restore_core
+ from .warning_log import log_core_warnings
+ 
+ _SUBAGENT_CONTEXT: TypeAdapter[SubagentContext] = TypeAdapter(SubagentContext)
+@@ -312,9 +313,9 @@ class SessionTransaction:
+                 or state.parent_session_id != parent_session_id
+             ):
+                 raise ValueError("journal Session lineage does not match requested Host topology")
+-            core = HarnessSession.restore(
+-                effective_config.model_dump_json(exclude_none=True),
+-                state.core_checkpoint,
++            core, next_core_input_id = restore_core(
++                state,
++                config_json=effective_config.model_dump_json(exclude_none=True),
+                 moved_from_json=_moved_from_context_json(checkpoint_config),
+             )
+         transaction = cls(
+@@ -345,9 +346,19 @@ class SessionTransaction:
+                 if isinstance(pending, PendingLLMAction) and pending.completion_history is not None
+             }
+             transaction._next_core_input_id = _rebuild_model_call_requests(
+-                restored, core, time_unix_ms=created_at_unix_ms
++                restored,
++                core,
++                time_unix_ms=created_at_unix_ms,
++                first_input_id=next_core_input_id,
+             )
+-        restored.core_checkpoint = core.checkpoint()
++        # A restore that only replayed the journal keeps it: it commits nothing new. One that
++        # moved Core or rendered a call again folds, as Core no longer matches the journal.
++        if (
++            not restored.core_journal
++            or restored.config != state.config
++            or transaction._next_core_input_id != next_core_input_id
++        ):
++            fold(restored, core)
+         if completion_catalogue is not None:
+             restored.completion_catalogue = completion_catalogue
+         if restored_state is not None:
+@@ -556,9 +567,8 @@ class SessionTransaction:
+                     determinism=determinism,
+                     command=command,
+                 )
+-                result = core_protocol.parse_apply_result(
+-                    self._core.apply(payload.model_dump_json(exclude_none=False, by_alias=True))
+-                )
++                entry = payload.model_dump_json(exclude_none=False, by_alias=True)
++                result = core_protocol.parse_apply_result(self._core.apply(entry))
+                 if isinstance(result, core_protocol.RejectedApplyResult):
+                     if index >= len(held_inputs):
+                         raise HarnessCommandRejectedError(result)
+@@ -671,7 +681,7 @@ class SessionTransaction:
+                     held_notification_ids=held_notification_ids,
+                     inspection=self.inspection,
+                 )
+-                draft.core_checkpoint = self._core.checkpoint()
++                draft.core_journal.append(entry)
+                 transitions.append(result.transition)
+                 if isinstance(command, core_protocol.UserMessageEvent) and holds_images(
+                     command.content
+@@ -698,6 +708,11 @@ class SessionTransaction:
+                 )
+             if ended_child_session is not None:
+                 record_child_session_end(draft, ended_child_session)
++            if (
++                self.inspection.active_turn_id is None
++                or len(draft.core_journal) >= FOLD_AFTER_INPUTS
++            ):
++                fold(draft, self._core)
+             has_pending_model_input = self.inspection.has_pending_model_input
+             await self._save(draft)
+         except BaseException:
+@@ -793,13 +808,11 @@ class SessionTransaction:
+         )
+         if not notifications:
+             return
+-        scratch = HarnessSession.restore(
+-            self._state.config.model_dump_json(exclude_none=True), self._state.core_checkpoint
+-        )
++        scratch, first_input_id = restore_core(self._state)
+         try:
+             for index, command in enumerate(notifications):
+                 payload = core_protocol.HarnessInput(
+-                    input_id=index + 1,
++                    input_id=first_input_id + index,
+                     determinism=core_protocol.DeterminismContext(
+                         time_unix_ms=emitted_at, random_seed=0
+                     ),
+@@ -882,9 +895,9 @@ class SessionTransaction:
+         # A refresh restores rather than reconfigures, so Core applies the
+         # reconfiguration's rule here: new model facts reset the estimate
+         # correction and are refused when the carried context cannot continue.
+-        candidate_core = HarnessSession.restore(
+-            effective_config.model_dump_json(exclude_none=True),
+-            self._state.core_checkpoint,
++        candidate_core, candidate_input_id = restore_core(
++            self._state,
++            config_json=effective_config.model_dump_json(exclude_none=True),
+             moved_from_json=_moved_from_context_json(self._state.config),
+         )
+         try:
+@@ -894,6 +907,7 @@ class SessionTransaction:
+             raise
+         draft = self._state.copy_for_commit()
+         draft.core_checkpoint = candidate_checkpoint
++        draft.core_journal = []
+         draft.base_config = base_config
+         draft.config = effective_config
+         draft.active_capability_revision = materialization.revision
+@@ -951,7 +965,7 @@ class SessionTransaction:
+             raise
+         previous_core = self._core
+         self._core = candidate_core
+-        self._next_core_input_id = 1
++        self._next_core_input_id = candidate_input_id
+         self._pre_restore_llm_action_ids.update(
+             pending.action.action_id
+             for pending in draft.pending_actions
+@@ -990,8 +1004,8 @@ class SessionTransaction:
+         ).hexdigest()[:12]
+         draft.base_config = draft.base_config.model_copy(update={"action_id_namespace": epoch})
+         draft.config = draft.config.model_copy(update={"action_id_namespace": epoch})
+-        candidate_core = HarnessSession.restore(
+-            draft.config.model_dump_json(exclude_none=True), self._state.core_checkpoint
++        candidate_core, candidate_input_id = restore_core(
++            self._state, config_json=draft.config.model_dump_json(exclude_none=True)
+         )
+         try:
+             candidate_core.rewind_conversation(
+@@ -1003,7 +1017,7 @@ class SessionTransaction:
+             candidate_core.close()
+             raise not_in_model_context(plan, reason=str(error)) from error
+         try:
+-            draft.core_checkpoint = candidate_core.checkpoint()
++            fold(draft, candidate_core)
+             # The rewind's own batch and checkpoint entry already count under the new epoch.
+             producer.id_epoch = epoch
+             # The model no longer holds a source notice the rewind removes: the next Turn gives
+@@ -1040,7 +1054,7 @@ class SessionTransaction:
+             raise
+         previous_core = self._core
+         self._core = candidate_core
+-        self._next_core_input_id = 1
++        self._next_core_input_id = candidate_input_id
+         self._pre_restore_llm_action_ids.update(
+             pending.action.action_id
+             for pending in draft.pending_actions
+@@ -1444,11 +1458,7 @@ class SessionTransaction:
+ 
+     def _restore_core(self, state: RuntimeSessionState) -> None:
+         self._core.close()
+-        self._core = HarnessSession.restore(
+-            state.config.model_dump_json(exclude_none=True),
+-            state.core_checkpoint,
+-        )
+-        self._next_core_input_id = 1
++        self._core, self._next_core_input_id = restore_core(state)
+         # Restoring Core resets its model-context message revision to 0, so a pre-restore
+         # completion history head cannot match later calls even after a failed save rollback.
+         pending_command = (
+@@ -1963,7 +1973,11 @@ def moved_checkpoint(
+ 
+ 
+ def _rebuild_model_call_requests(
+-    state: RuntimeSessionState, core: HarnessSession, *, time_unix_ms: int
++    state: RuntimeSessionState,
++    core: HarnessSession,
++    *,
++    time_unix_ms: int,
++    first_input_id: int = 1,
+ ) -> int:
+     """Give back each pending model call the request the continue-as-new payload left out.
+ 
+@@ -1984,7 +1998,7 @@ def _rebuild_model_call_requests(
+     gets the input Core holds under the configuration it now runs with.
+     """
+ 
+-    input_id = 1
++    input_id = first_input_id
+     for index, pending in enumerate(state.pending_actions):
+         if not isinstance(pending, PendingLLMAction) or pending.completion_request is not None:
+             continue
+diff --git a/agents/harness/runtimes/python/tests/completion_catalogue/test_model_changes.py b/agents/harness/runtimes/python/tests/completion_catalogue/test_model_changes.py
+index 22bc463c8487..055e0e12786b 100644
+--- a/agents/harness/runtimes/python/tests/completion_catalogue/test_model_changes.py
++++ b/agents/harness/runtimes/python/tests/completion_catalogue/test_model_changes.py
+@@ -38,7 +38,7 @@ from mistralai.vibe.harness.runtime.hosts.local import (
+     LocalDeterminismSource,
+     LocalSessionHost,
+ )
+-from mistralai.vibe.harness.runtime.session import transaction
++from mistralai.vibe.harness.runtime.session import transaction, turn_journal
+ from mistralai.vibe.harness.runtime.session.state import RuntimeSessionState
+ from mistralai.vibe.harness.runtime.session.turns import TurnCompleted
+ from tests.support.completion_catalogue import (
+@@ -677,6 +677,7 @@ async def test_a_move_sends_core_only_the_context_settings_it_moves_from(
+             )
+ 
+     monkeypatch.setattr(transaction, "HarnessSession", _RecordedSessions)
++    monkeypatch.setattr(turn_journal, "HarnessSession", _RecordedSessions)
+     fetcher = PerModelFetcher(None, windows={"test-model": 300_000, "other": 200_000})
+     journal = InMemorySessionJournal()
+ 
+diff --git a/agents/harness/runtimes/python/tests/test_local_session_residency.py b/agents/harness/runtimes/python/tests/test_local_session_residency.py
+index e89f92cbd947..e844c304d9e9 100644
+--- a/agents/harness/runtimes/python/tests/test_local_session_residency.py
++++ b/agents/harness/runtimes/python/tests/test_local_session_residency.py
+@@ -85,7 +85,7 @@ from mistralai.vibe.harness.runtime.completion.provider import CallableCompletio
+ from mistralai.vibe.harness.runtime.errors import UnboundCapabilityRouteError
+ from mistralai.vibe.harness.runtime.hosts.local.journal import InMemorySessionJournal
+ from mistralai.vibe.harness.runtime.hosts.local.residency import LocalSessionResidencyPolicy
+-from mistralai.vibe.harness.runtime.session import transaction
++from mistralai.vibe.harness.runtime.session import transaction, turn_journal
+ from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
+ from mistralai.vibe.harness.runtime.session.state import RuntimeSessionState
+ from mistralai.vibe.harness.runtime.tools.handler import BuiltinToolHandler
+@@ -299,6 +299,7 @@ async def test_idle_unload_closes_real_native_core_and_reload_restores_a_new_han
+             return core
+ 
+     monkeypatch.setattr(transaction, "HarnessSession", NativeSessions)
++    monkeypatch.setattr(turn_journal, "HarnessSession", NativeSessions)
+ 
+     async def complete(request: CompletionRequest) -> AsyncIterator[CompletionStreamItem]:
+         yield ModelAssistantContentDelta(content=[core_protocol.TextContentBlock(text="fresh")])
+diff --git a/agents/harness/runtimes/python/tests/test_session_grants.py b/agents/harness/runtimes/python/tests/test_session_grants.py
+index 730c904d823f..72d759eb533f 100644
+--- a/agents/harness/runtimes/python/tests/test_session_grants.py
++++ b/agents/harness/runtimes/python/tests/test_session_grants.py
+@@ -19,6 +19,7 @@ from mistralai.vibe.harness.runtime.session.intake import SessionIntakeLimits
+ from mistralai.vibe.harness.runtime.session.journal import SessionJournal
+ from mistralai.vibe.harness.runtime.session.state import PendingCoreCommand
+ from mistralai.vibe.harness.runtime.session.transaction import SessionTransaction
++from mistralai.vibe.harness.runtime.session.turn_journal import folded_checkpoint
+ from tests.support.model_facts import model_facts
+ 
+ 
+@@ -352,7 +353,7 @@ async def test_commits_session_grant_and_core_checkpoint_atomically() -> None:
+         )
+         pending_approval = transaction.committed_state.pending_command
+         assert pending_approval is not None
+-        checkpoint_before_approval = transaction.committed_state.core_checkpoint
++        checkpoint_before_approval = folded_checkpoint(transaction.committed_state)
+         journal.fail_next_save(RuntimeError("grant save failed"))
+ 
+         with pytest.raises(RuntimeCommitError, match="grant save failed"):
+@@ -369,11 +370,11 @@ async def test_commits_session_grant_and_core_checkpoint_atomically() -> None:
+             consumed_action_id=pending_approval.action_id,
+         )
+ 
+-        assert state_after_failure.core_checkpoint == checkpoint_before_approval
++        assert folded_checkpoint(state_after_failure) == checkpoint_before_approval
+         assert state_after_failure.pending_command == pending_approval
+         assert state_after_failure.session_grants == []
+         assert journal_state_after_failure == state_after_failure
+-        assert transaction.committed_state.core_checkpoint != checkpoint_before_approval
++        assert folded_checkpoint(transaction.committed_state) != checkpoint_before_approval
+         assert transaction.committed_state.pending_command is None
+         assert transaction.committed_state.session_grants == [approval.grant_key]
+     finally:
+diff --git a/agents/harness/runtimes/python/tests/test_session_runtime.py b/agents/harness/runtimes/python/tests/test_session_runtime.py
+index 9e712c55f10b..6a9142b37fd0 100644
+--- a/agents/harness/runtimes/python/tests/test_session_runtime.py
++++ b/agents/harness/runtimes/python/tests/test_session_runtime.py
+@@ -136,6 +136,7 @@ from mistralai.vibe.harness.runtime.session.state import (
+     PendingLLMAction,
+ )
+ from mistralai.vibe.harness.runtime.session.transaction import SessionTransaction
++from mistralai.vibe.harness.runtime.session.turn_journal import folded_checkpoint
+ from tests.support import session_runtime as session_runtime_support
+ from tests.support.completion_providers import build_completion_request
+ from tests.support.inspections import INSPECTION_WITHOUT_USAGE
+@@ -3896,7 +3897,7 @@ class SessionRuntimeTest(unittest.IsolatedAsyncioTestCase):
+ 
+         # Assert
+         self.assertEqual(inspection_after_failure.status, "idle")
+-        self.assertNotEqual(runtime.state.core_checkpoint, previous_checkpoint)
++        self.assertNotEqual(folded_checkpoint(runtime.state), previous_checkpoint)
+         self.assertEqual(runtime.inspection.status, "running")
+         self.assertEqual(len(runtime.state.pending_actions), 1)
+ 
+diff --git a/agents/harness/runtimes/python/tests/test_turn_output_type.py b/agents/harness/runtimes/python/tests/test_turn_output_type.py
+index 55bbdeb844e0..2b76cdf28b81 100644
+--- a/agents/harness/runtimes/python/tests/test_turn_output_type.py
++++ b/agents/harness/runtimes/python/tests/test_turn_output_type.py
+@@ -66,6 +66,7 @@ from mistralai.vibe.harness.runtime.hosts.local.conditions import AsyncioSession
+ from mistralai.vibe.harness.runtime.hosts.local.residency import LocalSessionResidencyPolicy
+ from mistralai.vibe.harness.runtime.session.runtime import SessionRuntime
+ from mistralai.vibe.harness.runtime.session.state import PendingLLMAction
++from mistralai.vibe.harness.runtime.session.turn_journal import folded_checkpoint
+ from tests.support.completion_catalogue import CountingFetcher, factory_of
+ from tests.support.completion_providers import build_mock_client, sse_body
+ from tests.support.workflows import NEEDS_WORKFLOWS
+@@ -906,11 +907,11 @@ async def test_saved_state_carries_the_output_type_only_on_its_turns_calls() ->
+     assert pending.action.output_type == city
+     assert pending.request.response_format is None
+     assert "turn_response_formats" not in typed_dump
+-    assert '"output_type"' in str(typed_dump["core_checkpoint"])
++    assert '"output_type"' in folded_checkpoint(restored)
+     [plain_pending] = plain_dump["pending_actions"]
+     assert "output_type" not in plain_pending["action"]
+     assert "response_format" not in plain_pending["completion_request"]
+-    assert '"output_type"' not in str(plain_dump["core_checkpoint"])
++    assert '"output_type"' not in folded_checkpoint(RuntimeSessionState.model_validate(plain_dump))
+     assert command_dump["output_type"] == CITY_TYPE.model_dump(mode="json")
+     assert StartTurnCommand.model_validate(command_dump) == _start("turn-1", CITY_TYPE)
+     assert "output_type" not in plain_command_dump
+diff --git a/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/turn_journal.py b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/turn_journal.py
+new file mode 100644
+index 000000000000..f97896c35944
+--- /dev/null
++++ b/agents/harness/runtimes/python/src/mistralai/vibe/harness/runtime/session/turn_journal.py
+@@ -0,0 +1,98 @@
++"""The turn journal: the Core inputs a Session accepted since its last Core checkpoint.
++
++Mid-Turn, a commit carries the input Core just accepted, not Core's whole checkpoint: a
++checkpoint holds the whole conversation, and a Turn commits it at every step. The input is what
++Core decided from (its command, with the clock and seed it read), so it is outputs only: a
++tool's result, a model's answer, never a model request. The Turn's end folds the journal into a
++new checkpoint.
++
++Core is deterministic and side-effect free: restoring the checkpoint and applying the journal
++again, under the configuration it was recorded under, gives the Core the Session committed. The
++rest of the Session state (pending Actions, the event outbox, GenAI operations, receipts) still
++commits whole with each input, so the replay rebuilds Core only.
++"""
++
++from __future__ import annotations
++
++import json
++from typing import TYPE_CHECKING
++
++from ...core._native import HarnessSession
++
++if TYPE_CHECKING:
++    from .state import RuntimeSessionState
++
++# A Turn with more steps folds before its end, so a restore replays at most this many inputs.
++FOLD_AFTER_INPUTS = 64
++
++
++def _input_id(entry: str) -> int:
++    return int(json.loads(entry)["input_id"])
++
++
++def restore_core(
++    state: RuntimeSessionState,
++    *,
++    config_json: str | None = None,
++    moved_from_json: str | None = None,
++) -> tuple[HarnessSession, int]:
++    """Core as `state` committed it, and the next input ID it accepts.
++
++    `config_json` and `moved_from_json` restore it under another configuration, as
++    `HarnessSession.restore` does: the journal is applied first, under the configuration it was
++    recorded under. A caller that moves Core to another configuration folds it: the journal
++    replays under the configuration it was recorded under only.
++    """
++
++    recorded_config = state.config.model_dump_json(exclude_none=True)
++    journal = state.core_journal
++    if not journal:
++        core = HarnessSession.restore(
++            config_json or recorded_config,
++            state.core_checkpoint,
++            moved_from_json=moved_from_json,
++        )
++        return core, 1
++    first = _input_id(journal[0])
++    core = HarnessSession.restore(recorded_config, state.core_checkpoint, first - 1)
++    try:
++        for entry in journal:
++            result = json.loads(core.apply(entry))
++            if result.get("type") != "accepted":
++                raise RuntimeError(f"Core refused a journaled input again: {result!r}")
++    except BaseException:
++        core.close()
++        raise
++    next_input_id = first + len(journal)
++    if moved_from_json is None and config_json in (None, recorded_config):
++        return core, next_input_id
++    try:
++        checkpoint = core.checkpoint()
++    finally:
++        core.close()
++    moved = HarnessSession.restore(
++        config_json or recorded_config,
++        checkpoint,
++        next_input_id - 1,
++        moved_from_json=moved_from_json,
++    )
++    return moved, next_input_id
++
++
++def folded_checkpoint(state: RuntimeSessionState) -> str:
++    """`state`'s Core checkpoint with its journal applied."""
++
++    if not state.core_journal:
++        return state.core_checkpoint
++    core, _ = restore_core(state)
++    try:
++        return core.checkpoint()
++    finally:
++        core.close()
++
++
++def fold(state: RuntimeSessionState, core: HarnessSession) -> None:
++    """Commit `core`'s checkpoint in `state` and empty its journal."""
++
++    state.core_checkpoint = core.checkpoint()
++    state.core_journal = []
