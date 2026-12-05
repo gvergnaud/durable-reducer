@@ -113,6 +113,9 @@ class HostedContext:
         self._flusher: Optional["asyncio.Task[None]"] = None
         self.commits_sent = 0
         """Commits sent to the server: fewer than ``commit`` calls when they group."""
+        self.move_to: Optional[str] = None
+        """The build the server routes this entity to, when it is not this worker's: move it there
+        once idle (commit ``pin=False`` and release)."""
 
     @property
     def key(self) -> str:
@@ -164,6 +167,7 @@ class HostedContext:
         update_results: Mapping[str, Any] | None = None,
         update_errors: Mapping[str, str] | None = None,
         active: Optional[bool] = None,
+        pin: Optional[bool] = None,
         end: Optional[EndStatus] = None,
         output: Any = None,
         sends: Sequence[Mapping[str, Any]] = (),
@@ -178,7 +182,9 @@ class HostedContext:
         while another is in flight leave together, as one commit, once it
         lands (their events in call order, the last state). Each call still
         returns only once its own change is durable. A commit with an end, an
-        ``active`` flag or timers leaves alone.
+        ``active`` or ``pin`` flag or timers leaves alone. ``pin``: keep the
+        entity on this worker's build (``True``) or let it move (``False``);
+        ``None`` follows ``active``.
         """
         # Shielded: a caller cancelled while its commit is in flight leaves it to land for the others.
         return await asyncio.shield(
@@ -190,6 +196,7 @@ class HostedContext:
                 update_results=update_results,
                 update_errors=update_errors,
                 active=active,
+                pin=pin,
                 end=end,
                 output=output,
                 sends=sends,
@@ -208,6 +215,7 @@ class HostedContext:
         update_results: Mapping[str, Any] | None = None,
         update_errors: Mapping[str, str] | None = None,
         active: Optional[bool] = None,
+        pin: Optional[bool] = None,
         end: Optional[EndStatus] = None,
         output: Any = None,
         sends: Sequence[Mapping[str, Any]] = (),
@@ -229,6 +237,7 @@ class HostedContext:
             "update_results": dict(update_results or {}),
             "update_errors": dict(update_errors or {}),
             "active": active,
+            "pin": pin,
             "end": end,
             "output": output,
             "sends": list(sends),
@@ -299,6 +308,7 @@ class HostedContext:
                 "ephemeral" in change
                 or change["end"] is not None
                 or change["active"] is not None
+                or change["pin"] is not None
                 or bool(change["timers"])
                 or bool(change["cancel_timers"])
             )
@@ -341,6 +351,8 @@ class HostedContext:
         }
         if last["active"] is not None:
             outcome["active"] = last["active"]
+        if last["pin"] is not None:
+            outcome["pin"] = last["pin"]
         if last["end"] is not None:
             outcome["end"] = {"status": last["end"], "output": last["output"]}
         request: Dict[str, Any] = {
@@ -590,6 +602,7 @@ class Host:
                 continue
             batch = json.loads(raw)
             ctx._follow_clock(batch.get("now_ms"))
+            ctx.move_to = batch.get("move_to")
             for item in batch["items"]:
                 if item["seq"] > ctx._delivered:
                     ctx._delivered = item["seq"]

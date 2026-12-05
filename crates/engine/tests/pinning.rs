@@ -94,6 +94,27 @@ fn the_owner_hears_where_an_idle_session_should_move() {
 }
 
 #[test]
+fn a_pinned_session_hears_where_to_move_at_its_next_safe_point() {
+    let db = SimDb::new(4);
+    let mut node = open(&db);
+    let s = key(1);
+    say(&mut node, &s);
+    node.set_builds(Some("A".into()), None, vec![]).unwrap();
+    let first = poll(&mut node, "A").unwrap();
+    commit(&mut node, &first, true, None); // pinned to A, active: A takes it back at once
+    let a = poll(&mut node, "A").expect("A takes its pinned session back");
+    let batch = |node: &mut Node<simstore::SimStore>| {
+        node.poll_inbox(0, &InboxPoll { entity: s.clone(), token: a.token, after_seq: a.through_seq })
+            .unwrap()
+    };
+    assert_eq!(batch(&mut node).move_to, None, "pinned to its target build");
+    node.set_builds(Some("B".into()), None, vec![]).unwrap();
+    // Pinned to A, routed to B: the owner closes the run between turns and lets it go unpinned.
+    assert_eq!(batch(&mut node).move_to.as_deref(), Some("B"));
+    assert!(poll(&mut node, "B").is_none(), "the pin holds until the owner lets it go");
+}
+
+#[test]
 fn a_ramp_sends_its_share_of_sessions_to_the_new_build() {
     let db = SimDb::new(3);
     let mut node = open(&db);

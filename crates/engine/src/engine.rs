@@ -1129,11 +1129,12 @@ impl Engine {
         }
         lease.expires_at = now + self.cfg.lease_ttl_ms;
         let (expires, owner_build) = (lease.expires_at, lease.build.clone());
-        // Not pinned to its owner's build, and routed to another one.
-        let move_to = match &e.pinned_build {
-            Some(_) => None,
-            None => self.target_build(&req.entity).filter(|t| Some(t) != owner_build.as_ref()),
-        };
+        // Routed to another build than the one it runs on (pinned, else its
+        // owner's): the owner moves it at its next safe point, as a Temporal
+        // auto-upgrade Workflow moves when its run closes. The pin holds
+        // until then, so a crash mid-way brings it back on its own build.
+        let here = e.pinned_build.clone().or(owner_build);
+        let move_to = self.target_build(&req.entity).filter(|t| Some(t) != here.as_ref());
         Ok(InboxBatch {
             items,
             lease_expires_at: expires,
