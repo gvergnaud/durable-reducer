@@ -135,6 +135,7 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - `__retry` is a reserved timer key like `__expire`. A paused entity is out of the schedule until `/v1/resume`; commits reset its failure count, so a flaky activation that sometimes commits never pauses.
 - A leader must check the lease's `term` on every renewal: a lease that lapsed, went to another node (which wrote) and came back looks renewed, but the core missed those records and serves stale reads and leaves their work undone. `Leader::term` counts changes of hands (sim, Postgres column `term`, server role loop). Found by the 8-shard cluster sim (seed 1479), latent with one shard.
 - Shards (T18): `shard_of(key, S)` in `model.rs` is FNV-1a 64 of `type/id` mod S; effect ids are `type/id/version/i`, so their shard is the hash of all but the last two segments. Until T19, sends must stay within one shard (the sim only makes same-shard transfers).
+- Sharded server: polls fan out to peer leaders with wait 0 every re-check (100 ms) when nothing is local: chatty with many idle workers until T20 routes clients per shard. A forwarded call carries `x-durable-forwarded` and is never forwarded again.
 
 ## Where things are reported
 
