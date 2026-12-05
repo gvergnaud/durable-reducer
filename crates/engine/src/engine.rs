@@ -102,6 +102,14 @@ pub struct Config {
     /// `None`: every pending timer stays in memory.
     #[serde(default)]
     pub timer_window: Option<usize>,
+    /// Entities on demand: an entity with nothing to run (no lease, no
+    /// inbox, no effect, no pending Update) and untouched for this long is
+    /// dropped from memory once its row is in the store, and loaded back
+    /// (`Engine::install`) before a command or a timer needs it. Needs a
+    /// store that checkpoints by entity and loads rows
+    /// (`Store::load_entities`). `None`: every entity stays in memory.
+    #[serde(default)]
+    pub evict_idle_ms: Option<Millis>,
 }
 
 impl Default for Config {
@@ -121,6 +129,7 @@ impl Default for Config {
             event_retention: 100_000,
             ephemeral_retention: 10_000,
             timer_window: None,
+            evict_idle_ms: None,
         }
     }
 }
@@ -209,6 +218,18 @@ pub struct Engine {
     /// The entities changed since the last per-entity checkpoint (`None`:
     /// all of them, until the first one after a start).
     dirty: Option<BTreeSet<EntityKey>>,
+    /// The entities of the last checkpoint image until its rows are written
+    /// (`checkpoint_written`): not evictable before.
+    unwritten: BTreeSet<EntityKey>,
+    /// Entities whose row is in the store and that memory dropped
+    /// (`evict_idle`): a command loads them back (`install`) first.
+    evicted: BTreeSet<EntityKey>,
+    /// Entities touched since the last eviction sweep.
+    recent: BTreeSet<EntityKey>,
+    last_sweep: Millis,
+    /// Counts evictions, so a load that ran without the lock can tell
+    /// whether its rows may be stale.
+    evict_gen: u64,
 }
 
 /// What a checkpoint writes: the whole image, or (stores that keep one row
@@ -266,6 +287,11 @@ impl Engine {
             token_counter: 0,
             ephemeral: BTreeMap::new(),
             dirty: None,
+            unwritten: BTreeSet::new(),
+            evicted: BTreeSet::new(),
+            recent: BTreeSet::new(),
+            last_sweep: 0,
+            evict_gen: 0,
         };
         // An image written before Updates moved into their entity.
         for (id, u) in std::mem::take(&mut engine.d.updates) {
@@ -1484,13 +1510,14 @@ impl Engine {
         if !by_entity {
             return CheckpointImage::Full(self.d.clone());
         }
-        let changed = match self.dirty.replace(BTreeSet::new()) {
+        let changed: Vec<(EntityKey, Entity)> = match self.dirty.replace(BTreeSet::new()) {
             None => self.d.entities.iter().map(|(k, e)| (k.clone(), e.clone())).collect(),
             Some(keys) => keys
                 .into_iter()
                 .filter_map(|k| self.d.entities.get(&k).map(|e| (k, e.clone())))
                 .collect(),
         };
+        self.unwritten.extend(changed.iter().map(|(k, _)| k.clone()));
         let meta = Durable {
             epoch: self.d.epoch,
             entities: BTreeMap::new(),
@@ -1503,9 +1530,130 @@ impl Engine {
         CheckpointImage::ByEntity { meta, changed }
     }
 
+    /// The rows of the last checkpoint image are in the store: its entities
+    /// may be evicted now.
+    pub fn checkpoint_written(&mut self) {
+        self.unwritten.clear();
+    }
+
+    /// The recovered image matches the store's rows but for the entities the
+    /// replayed records changed: the first checkpoint writes only those.
+    pub fn assume_written_except(&mut self, changed: BTreeSet<EntityKey>) {
+        self.dirty = Some(changed);
+    }
+
+    // ------------------------------------------------------------------
+    // Entities on demand (`Config::evict_idle_ms`)
+    // ------------------------------------------------------------------
+
+    /// The keys among `keys` that memory dropped: load their rows and
+    /// `install` them before running a command on them.
+    pub fn evicted_among<'a>(&self, keys: impl IntoIterator<Item = &'a EntityKey>) -> Vec<EntityKey> {
+        let mut out: Vec<EntityKey> = keys
+            .into_iter()
+            .filter(|k| self.evicted.contains(*k))
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The evicted entities whose timers are due at `now`: load them before a tick.
+    pub fn due_evicted(&self, now: Millis) -> Vec<EntityKey> {
+        let due = self
+            .timer_index
+            .iter()
+            .take_while(|(at, _, _)| *at <= now + early_timers_ms())
+            .map(|(_, k, _)| k);
+        self.evicted_among(due)
+    }
+
+    /// The evicted entities a record would change (none, for a record a
+    /// command planned after loading what it needs).
+    pub fn touches_evicted(&self, record: &Record) -> Vec<EntityKey> {
+        if self.evicted.is_empty() {
+            return Vec::new();
+        }
+        self.evicted_among(&self.touched(record))
+    }
+
+    pub fn evict_gen(&self) -> u64 {
+        self.evict_gen
+    }
+
+    pub fn evicted_count(&self) -> usize {
+        self.evicted.len()
+    }
+
+    /// Put loaded rows back in memory. Only rows of entities still evicted
+    /// go in: a row loaded while an entity was back in memory is stale.
+    pub fn install(&mut self, rows: Vec<Entity>) -> usize {
+        let mut n = 0;
+        for e in rows {
+            let key = e.key.clone();
+            if !self.evicted.remove(&key) {
+                continue;
+            }
+            self.d.entities.insert(key.clone(), e);
+            self.recent.insert(key.clone());
+            self.mark_ready(&key);
+            n += 1;
+        }
+        n
+    }
+
+    /// Drop from memory the entities that have nothing to run, whose row is
+    /// in the store, and that nothing touched since the last sweep. Sweeps
+    /// at most every `evict_idle_ms`; returns how many it dropped.
+    pub fn evict_idle(&mut self, now: Millis) -> usize {
+        let Some(idle) = self.cfg.evict_idle_ms else {
+            return 0;
+        };
+        let Some(dirty) = &self.dirty else {
+            return 0; // no checkpoint by entity since the start
+        };
+        if now < self.last_sweep + idle {
+            return 0;
+        }
+        self.last_sweep = now;
+        let busy: BTreeSet<&EntityKey> = self
+            .d
+            .effects
+            .values()
+            .map(|fx| &fx.entity)
+            .chain(self.leases.keys())
+            .chain(self.in_ready.iter())
+            .chain(dirty.iter())
+            .chain(self.unwritten.iter())
+            .chain(self.recent.iter())
+            .collect();
+        let idle_keys: Vec<EntityKey> = self
+            .d
+            .entities
+            .iter()
+            .filter(|(k, e)| {
+                !busy.contains(k)
+                    && e.inbox.is_empty()
+                    && !e.updates.values().any(|u| u.status == UpdateStatus::Pending)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &idle_keys {
+            self.d.entities.remove(k);
+            self.ephemeral.remove(k);
+            self.evicted.insert(k.clone());
+        }
+        if !idle_keys.is_empty() {
+            self.evict_gen += 1;
+        }
+        self.recent.clear();
+        idle_keys.len()
+    }
+
     /// The entities `record` changes, for per-entity checkpoints. Read before
     /// applying it (an effect's entity is gone after).
-    fn touched(&self, record: &Record) -> Vec<EntityKey> {
+    pub fn touched(&self, record: &Record) -> Vec<EntityKey> {
         match record {
             Record::Epoch { .. } | Record::TimersPaged { .. } => vec![],
             Record::Enqueued { entity, .. }
@@ -1527,8 +1675,11 @@ impl Engine {
     }
 
     pub fn apply(&mut self, record: &Record) {
-        if self.dirty.is_some() {
+        if self.dirty.is_some() || self.cfg.evict_idle_ms.is_some() {
             let touched = self.touched(record);
+            if self.cfg.evict_idle_ms.is_some() {
+                self.recent.extend(touched.iter().cloned());
+            }
             if let Some(dirty) = self.dirty.as_mut() {
                 dirty.extend(touched);
             }

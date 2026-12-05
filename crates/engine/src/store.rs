@@ -101,6 +101,14 @@ pub trait Store: Send {
         Err(StoreError::Io("this store does not checkpoint by entity".into()))
     }
 
+    /// Per-entity checkpoints: the rows of `keys` as of the last checkpoint,
+    /// for entities memory dropped (`Config::evict_idle_ms`). A key with no
+    /// row is left out.
+    fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
+        let _ = keys;
+        Err(StoreError::Io("this store does not load entities".into()))
+    }
+
     /// Write a checkpoint made by `Engine::checkpoint_image`.
     fn write_checkpoint(&mut self, lsn: Lsn, image: &CheckpointImage) -> Result<(), StoreError> {
         match image {

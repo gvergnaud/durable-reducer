@@ -42,6 +42,8 @@ pub struct SimDbStats {
     /// Bytes written by checkpoints: images, and entity rows.
     pub image_bytes: u64,
     pub entity_bytes: u64,
+    /// Entity rows read back for entities memory dropped.
+    pub entity_loads: u64,
 }
 
 struct LeaderRow {
@@ -346,6 +348,18 @@ impl Store for SimStore {
         changed: &[(EntityKey, Entity)],
     ) -> Result<(), StoreError> {
         self.write(lsn, meta, Some(changed))
+    }
+
+    fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        db.stats.entity_loads += keys.len() as u64;
+        keys.iter()
+            .filter_map(|k| db.entities.get(k).map(|b| (k, b)))
+            .map(|(k, b)| {
+                serde_json::from_slice(b).map_err(|e| corrupt(format!("entity {k:?}: {e}")))
+            })
+            .collect()
     }
 }
 

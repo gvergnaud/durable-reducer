@@ -384,6 +384,9 @@ struct Stats {
     outages: u64,
     partitions: u64,
     node_pauses: u64,
+    /// Entities on demand: entities a sweep dropped, commands that loaded first.
+    evictions: u64,
+    entity_loads: u64,
 }
 
 impl Stats {
@@ -405,6 +408,8 @@ impl Stats {
         self.hosted_commits += s.hosted_commits;
         self.hosted_stale += s.hosted_stale;
         self.hosted_releases += s.hosted_releases;
+        self.evictions += s.evictions;
+        self.entity_loads += s.entity_loads;
         self.hosted_crashes += s.hosted_crashes;
         self.pauses += s.pauses;
         self.lost += s.lost;
@@ -663,6 +668,11 @@ impl ClusterBackend {
         let db = SimDb::new(db_seed);
         // Half the runs checkpoint one row per entity, as Postgres does.
         db.set_by_entity(db_seed % 2 == 0);
+        let mut cfg = cfg.clone();
+        if db_seed % 4 == 0 {
+            // A quarter of the runs keep idle entities out of memory.
+            cfg.evict_idle_ms = Some(rng.gen_range(50..2000));
+        }
         let lease_ms = rng.gen_range(300..1200);
         let nodes = (0..NODES)
             .map(|i| ClusterNode {
@@ -675,7 +685,7 @@ impl ClusterBackend {
         Self {
             db,
             nodes,
-            cfg: cfg.clone(),
+            cfg,
             checkpoint_every: rng.gen_range(10..300),
             lease_ms,
             route: 0,
@@ -800,10 +810,20 @@ impl ClusterBackend {
                     return self.down(i, rng, now);
                 }
                 let _ = flush_and_checkpoint(core, store);
+                let due = core.engine.due_evicted(now);
+                if !due.is_empty() {
+                    match store.load_entities(&due) {
+                        Ok(rows) => {
+                            core.engine.install(rows);
+                        }
+                        Err(e) => core.fail(&e),
+                    }
+                }
                 let gated = core.tick(now);
                 if gated.lsn > core.durable() {
                     let _ = flush_and_checkpoint(core, store);
                 }
+                stats.evictions += core.evict(now) as u64;
             }
         }
     }
@@ -839,6 +859,18 @@ impl Backend for ClusterBackend {
         };
         let gated = f(core, now);
         let reply = deliver(core, store, gated, defer, stats);
+        if let Some(Err(NodeError::NotLoaded(keys))) = &reply {
+            // As the server does: load what the command needs; the caller
+            // retries (nothing was applied).
+            stats.entity_loads += 1;
+            match store.load_entities(keys) {
+                Ok(rows) => {
+                    core.engine.install(rows);
+                }
+                Err(e) => core.fail(&e),
+            }
+            return None;
+        }
         if let Some(Err(NodeError::NotLeader { .. })) | None = &reply {
             // The leader hint (or a retry elsewhere).
             self.route = match self
@@ -1113,7 +1145,9 @@ impl<B: Backend> Sim<B> {
         match result {
             Ok(v) => Net::Ok(v),
             Err(NodeError::Rejected(e)) => Net::Rejected(e),
-            Err(NodeError::Down(_) | NodeError::NotLeader { .. }) => Net::Lost,
+            Err(NodeError::Down(_) | NodeError::NotLeader { .. } | NodeError::NotLoaded(_)) => {
+                Net::Lost
+            }
         }
     }
 

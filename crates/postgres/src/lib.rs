@@ -484,6 +484,31 @@ impl Store for PgStore {
     ) -> Result<(), StoreError> {
         self.write_checkpoint_rows(lsn, meta, Some(changed))
     }
+
+    fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
+        let types: Vec<&str> = keys.iter().map(|k| k.ty.as_str()).collect();
+        let ids: Vec<&str> = keys.iter().map(|k| k.id.as_str()).collect();
+        self.run(|s| {
+            let t_entities = s.t_entities.clone();
+            let rows = s
+                .client()?
+                .query(
+                    &format!(
+                        "SELECT e.body FROM {t_entities} e
+                         JOIN UNNEST($1::text[], $2::text[]) AS k(ty, id)
+                           ON e.entity_type = k.ty AND e.entity_id = k.id"
+                    ),
+                    &[&types, &ids],
+                )
+                .map_err(io)?;
+            rows.iter()
+                .map(|r| {
+                    serde_json::from_slice(&r.get::<_, Vec<u8>>(0))
+                        .map_err(|e| corrupt(format!("entity row: {e}")))
+                })
+                .collect()
+        })
+    }
 }
 
 impl PgStore {

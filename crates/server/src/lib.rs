@@ -228,6 +228,9 @@ struct Shared {
     stopping: AtomicBool,
     leader_hint: Mutex<Option<String>>,
     auth: Option<Auth>,
+    /// Entities on demand (`Config::evict_idle_ms`): a store handle that
+    /// loads the rows of evicted entities, outside the term's lock.
+    loader: Option<Mutex<Box<dyn Store>>>,
 }
 
 /// Append latency buckets, in seconds (Prometheus `le`).
@@ -244,9 +247,17 @@ struct Metrics {
     append_micros: AtomicU64,
     append_buckets: [AtomicU64; APPEND_BUCKETS.len()],
     update_waiters: AtomicU64,
+    /// Entities on demand: rows loaded back, and the time spent loading.
+    entity_loads: AtomicU64,
+    load_micros: AtomicU64,
 }
 
 impl Metrics {
+    fn loaded(&self, rows: usize, took: Duration) {
+        self.entity_loads.fetch_add(rows as u64, Ordering::Relaxed);
+        self.load_micros.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    }
+
     fn appended(&self, records: &[Record], took: Duration) {
         self.appends.fetch_add(1, Ordering::Relaxed);
         self.appended_records.fetch_add(records.len() as u64, Ordering::Relaxed);
@@ -286,6 +297,8 @@ async fn metrics(State(s): State<Arc<Shared>>) -> Response {
     metric("commits_total", "counter", "Entity commits made durable.", load(&m.commits).to_string());
     metric("timers_fired_total", "counter", "Timers fired.", load(&m.timers_fired).to_string());
     metric("update_waiters", "gauge", "Update calls waiting for their answer.", load(&m.update_waiters).to_string());
+    metric("entity_loads_total", "counter", "Entity rows loaded back into memory.", load(&m.entity_loads).to_string());
+    metric("entity_load_seconds_total", "counter", "Time spent loading entity rows.", format!("{}", load(&m.load_micros) as f64 / 1e6));
     metric("entities", "gauge", "Entities held.", g.entities.to_string());
     metric("leases", "gauge", "Live leases.", g.leases.to_string());
     metric("hosted_leases", "gauge", "Live hosted leases (owners holding an entity).", g.hosted_leases.to_string());
@@ -390,6 +403,7 @@ fn new_shared(
     core: Core,
     on_down: Option<Box<dyn Fn(&str) + Send + Sync>>,
     auth: Option<Auth>,
+    loader: Option<Mutex<Box<dyn Store>>>,
 ) -> Arc<Shared> {
     Arc::new(Shared {
         metrics: Metrics::default(),
@@ -400,6 +414,7 @@ fn new_shared(
         stopping: AtomicBool::new(false),
         leader_hint: Mutex::new(None),
         auth,
+        loader,
     })
 }
 
@@ -412,6 +427,9 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
         tracing::warn!("DURABLE_FSYNC=plain: on macOS a power loss can lose the last commits");
     }
     let mut store: Box<dyn Store> = Box::new(Wal::new(disk, cfg.wal));
+    if cfg.engine.evict_idle_ms.is_some() {
+        return Err("evict_idle_ms needs a store that checkpoints by entity (Postgres)".into());
+    }
     let engine = cfg.engine;
     let (core, store, recovered_records, truncated_bytes) =
         tokio::task::spawn_blocking(move || {
@@ -424,7 +442,7 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
         })
         .await
         .map_err(|e| e.to_string())??;
-    let shared = new_shared(core, cfg.on_down, cfg.auth);
+    let shared = new_shared(core, cfg.on_down, cfg.auth, None);
     let flusher = spawn_flusher(&shared, store)?;
     let mut running = serve(shared, cfg.addr, vec![flusher]).await?;
     running.recovered_records = recovered_records;
@@ -437,14 +455,28 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
 pub async fn start_cluster(cfg: ClusterConfig) -> Result<Running, String> {
     let mut ctl = PgStore::new(cfg.pg.clone()).map_err(|e| e.to_string())?;
     let engine = cfg.engine.clone();
+    let on_demand = engine.evict_idle_ms.is_some();
+    if on_demand && !cfg.pg.checkpoint_by_entity {
+        return Err("evict_idle_ms needs checkpoint_by_entity".into());
+    }
     let (core, ctl) = tokio::task::spawn_blocking(move || {
+        if on_demand {
+            // A follower keeps nothing: it recovers when it takes the lead.
+            return Ok::<_, String>((Core::recover(Recovered::default(), engine), ctl));
+        }
         let rec = ctl.recover().map_err(|e| format!("recovery: {e}"))?;
         Ok::<_, String>((Core::recover(rec, engine), ctl))
     })
     .await
     .map_err(|e| e.to_string())??;
     let recovered = core.applied() as usize;
-    let shared = new_shared(core, None, cfg.auth.clone());
+    let loader = if on_demand {
+        let store = PgStore::new(cfg.pg.clone()).map_err(|e| e.to_string())?;
+        Some(Mutex::new(Box::new(store) as Box<dyn Store>))
+    } else {
+        None
+    };
+    let shared = new_shared(core, None, cfg.auth.clone(), loader);
     let addr = cfg.addr;
     let roles = {
         let shared = shared.clone();
@@ -578,8 +610,10 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
                 None => Ok(()),
             };
             let Some(mut t) = ours() else { return };
-            if let Err(e) = &result {
-                t.core.fail(e);
+            match &result {
+                Ok(()) if image.is_some() => t.core.engine.checkpoint_written(),
+                Ok(()) => {}
+                Err(e) => t.core.fail(e),
             }
             if let Some(why) = publish(&t) {
                 drop(t);
@@ -666,6 +700,25 @@ fn role_loop(shared: &Arc<Shared>, mut ctl: PgStore, cfg: &ClusterConfig) {
             continue;
         }
         match role {
+            Role::Follower if cfg.engine.evict_idle_ms.is_some() => {
+                // Entities on demand: a follower keeps nothing in memory and
+                // recovers from the store when it takes the lead.
+                let asked = Instant::now();
+                let leader = match ctl.acquire(&cfg.node_id, &cfg.advertise, cfg.lease_ms) {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                set_hint(&leader);
+                if leader.node != cfg.node_id {
+                    continue;
+                }
+                if rebuild(&mut ctl) && take_over(shared, &mut ctl, cfg) {
+                    lease_until = Some(margin(asked));
+                    tracing::info!("{}: leading", cfg.node_id);
+                } else {
+                    let _ = ctl.release(&cfg.node_id);
+                }
+            }
             Role::Follower => {
                 match ctl.read_after(applied, 10_000) {
                     Ok(Tail::Records(r)) if !r.is_empty() => {
@@ -780,7 +833,18 @@ async fn tick_loop(shared: Arc<Shared>) {
                 && t.core.engine.next_due().is_some_and(|at| at <= now_ms())
         };
         if due {
+            let keys = {
+                let t = shared.term.lock().unwrap();
+                t.core.engine.due_evicted(now_ms())
+            };
+            if ensure(&shared, keys).await.is_err() {
+                continue;
+            }
             let _ = exec(&shared, |c, now| c.tick(now)).await;
+        }
+        if shared.loader.is_some() {
+            let mut t = shared.term.lock().unwrap();
+            t.core.evict(now_ms());
         }
     }
 }
@@ -801,6 +865,11 @@ impl IntoResponse for ApiError {
             NodeError::NotLeader { leader } => (
                 StatusCode::MISDIRECTED_REQUEST,
                 json!({ "code": "not_leader", "message": self.0.to_string(), "leader": leader }),
+            ),
+            // The server loads what a command needs first; a retry loads again.
+            NodeError::NotLoaded(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "code": "not_loaded", "message": self.0.to_string() }),
             ),
             NodeError::Rejected(e) => {
                 let status = match e {
@@ -835,6 +904,41 @@ fn error_code(e: &EngineError) -> &'static str {
 }
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
+
+/// Entities on demand: load the evicted entities among `keys` back into
+/// memory. The rows are read without the term's lock; they go in only if no
+/// entity left memory meanwhile (a row read before an eviction may be older
+/// than the one that eviction followed), else the load runs again.
+async fn ensure(shared: &Arc<Shared>, keys: Vec<EntityKey>) -> Result<(), ApiError> {
+    if shared.loader.is_none() {
+        return Ok(());
+    }
+    for _ in 0..16 {
+        let (missing, generation, term) = {
+            let t = shared.term.lock().unwrap();
+            (t.core.to_load(&keys), t.core.engine.evict_gen(), t.id)
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let s = shared.clone();
+        let started = Instant::now();
+        let rows = tokio::task::spawn_blocking(move || {
+            let loader = s.loader.as_ref().expect("checked above");
+            loader.lock().unwrap().load_entities(&missing)
+        })
+        .await
+        .map_err(|e| ApiError(NodeError::Down(e.to_string())))?
+        .map_err(|e| ApiError(NodeError::Down(format!("load: {e}"))))?;
+        shared.metrics.loaded(rows.len(), started.elapsed());
+        let mut t = shared.term.lock().unwrap();
+        if t.id == term && t.core.engine.evict_gen() == generation {
+            t.core.engine.install(rows);
+            return Ok(());
+        }
+    }
+    Err(ApiError(NodeError::Down("entities kept leaving memory while loading".into())))
+}
 
 /// Run `f` on the core, then hold its reply until the store has every
 /// record the reply may depend on (the output gate), in the same term.
@@ -995,6 +1099,7 @@ pub struct SendBody {
 }
 
 async fn send(State(s): State<Arc<Shared>>, Json(b): Json<SendBody>) -> ApiResult<SendReply> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |c, now| {
         c.send(now, &b.entity, b.action, b.idempotency_key)
     })
@@ -1014,6 +1119,7 @@ pub struct UpdateBody {
 async fn update(State(s): State<Arc<Shared>>, Json(b): Json<UpdateBody>) -> ApiResult<UpdateReply> {
     let id = b.update_id.clone();
     let entity = b.entity.clone();
+    ensure(&s, vec![b.entity.clone()]).await?;
     let first = exec(&s, move |c, now| {
         c.update(now, &b.entity, b.action, b.update_id)
     })
@@ -1040,6 +1146,7 @@ async fn wait_update(
         }
     }
     let _waiting = Waiting(&s.metrics.update_waiters);
+    ensure(s, vec![entity.clone()]).await?;
     let last = Arc::new(Mutex::new(None));
     let seen = last.clone();
     let done = long_poll(s, wait_ms, move |c, _| {
@@ -1121,6 +1228,7 @@ async fn rehydrate(
     State(s): State<Arc<Shared>>,
     Json(b): Json<EntityBody>,
 ) -> ApiResult<Rehydration> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |c, _| c.rehydrate(&b.entity)).await.map(Json)
 }
 
@@ -1128,6 +1236,9 @@ async fn commit(
     State(s): State<Arc<Shared>>,
     Json(b): Json<CommitRequest>,
 ) -> ApiResult<CommitReply> {
+    let mut keys = vec![b.entity.clone()];
+    keys.extend(b.outcome.sends.iter().map(|m| m.to.clone()));
+    ensure(&s, keys).await?;
     exec(&s, move |c, now| c.commit(now, b)).await.map(Json)
 }
 
@@ -1144,6 +1255,7 @@ async fn snapshot(State(s): State<Arc<Shared>>, Json(b): Json<SnapshotBody>) -> 
         schema: b.schema,
         state: b.state,
     };
+    ensure(&s, vec![b.entity.clone()]).await?;
     let stored = exec(&s, move |c, now| {
         c.snapshot(now, &b.entity, b.version, blob)
     })
@@ -1158,11 +1270,13 @@ pub struct BlockBody {
 }
 
 async fn block(State(s): State<Arc<Shared>>, Json(b): Json<BlockBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |c, now| c.block(now, &b.entity, b.reason)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn unblock(State(s): State<Arc<Shared>>, Json(b): Json<EntityBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |c, now| c.unblock(now, &b.entity)).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1222,6 +1336,7 @@ async fn entity(
     State(s): State<Arc<Shared>>,
     Json(b): Json<EntityBody>,
 ) -> ApiResult<Option<EntityView>> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |c, _| c.entity_view(&b.entity))
         .await
         .map(Json)
@@ -1231,6 +1346,7 @@ async fn journal(
     State(s): State<Arc<Shared>>,
     Json(b): Json<EntityBody>,
 ) -> ApiResult<Vec<JournalEntry>> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |c, _| c.journal(&b.entity)).await.map(Json)
 }
 
@@ -1271,6 +1387,7 @@ async fn poll_inbox(
         tokio::pin!(notified);
         notified.as_mut().enable();
         let p = poll.clone();
+        ensure(&s, vec![p.entity.clone()]).await?;
         let batch = exec(&s, move |n, now| n.poll_inbox(now, &p)).await?;
         let now = tokio::time::Instant::now();
         if !batch.items.is_empty() || now >= deadline {
@@ -1287,6 +1404,7 @@ pub struct LeaseBody {
 }
 
 async fn release(State(s): State<Arc<Shared>>, Json(b): Json<LeaseBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     let released = exec(&s, move |n, _| n.release(&b.entity, b.token)).await?;
     Ok(Json(json!({ "released": released })))
 }
@@ -1302,6 +1420,7 @@ async fn publish_ephemeral(
     State(s): State<Arc<Shared>>,
     Json(b): Json<EphemeralBody>,
 ) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     let cursor = exec(&s, move |n, now| {
         n.publish_ephemeral(now, &b.entity, b.token, b.data)
     })
@@ -1320,6 +1439,7 @@ pub struct TerminateBody {
 }
 
 async fn terminate(State(s): State<Arc<Shared>>, Json(b): Json<TerminateBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |n, now| n.terminate(now, &b.entity, b.reason)).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1328,6 +1448,7 @@ async fn status(
     State(s): State<Arc<Shared>>,
     Json(b): Json<EntityBody>,
 ) -> ApiResult<Option<EntityStatus>> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |n, _| n.status(&b.entity)).await.map(Json)
 }
 
@@ -1359,6 +1480,7 @@ async fn read_events(
         b.include_ephemeral,
         b.limit.clamp(1, 10_000),
     );
+    ensure(&s, vec![entity.clone()]).await?;
     let read = {
         let entity = entity.clone();
         move |c: &mut Core, _now: Millis| {
@@ -1386,6 +1508,7 @@ pub struct TrimBody {
 }
 
 async fn trim_events(State(s): State<Arc<Shared>>, Json(b): Json<TrimBody>) -> ApiResult<Value> {
+    ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |n, _| n.trim_events(&b.entity, b.upto)).await?;
     Ok(Json(json!({ "ok": true })))
 }
