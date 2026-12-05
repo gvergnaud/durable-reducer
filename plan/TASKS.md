@@ -206,7 +206,7 @@ Split 4 Dec (too big for one task; py-spy is not installed here). Diagnostics sk
 - touches: DR `crates/engine/tests/checker/mod.rs`, `simulation.rs`, `engine.rs` (mutants).
 
 ### L08b · the checker on the server's failover tests
-- status: todo
+- status: done · DR 94b1294: crash, failover and standby check every update answer against the durable history (the balance answered = the adds before it in the final order); server feature `mutants`, `DURABLE_MUTANT_UNGATED_REPLIES=1` (replies before durable) caught by the kill -9 test in its first run (acknowledged input lost, 10 s). Event reads with cursors stay in the simulation's checker (L08): the server tests' classic workers cannot publish events (hosted commits only)
 - goal: `failover.rs` and `standby.rs` record what their clients saw (acked sends, update answers, event reads with cursors) and run the same checks after the kill: acked inputs applied once, reads in log order and durable, monotonic across the failover.
 - touches: DR `crates/server/tests/` (the checker shared through a test support module).
 - done when: both tests pass with the checker; a mutant (reads served from a follower's applied but not yet durable state) is caught.
