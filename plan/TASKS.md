@@ -356,7 +356,9 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 ## Phase D: shards (chunk 2, R1)
 
 ### T18 · shards: a lease and a log per hash range
-- status: todo
+- status: doing
+- design (5 Dec): no shard id in records. A shard is one whole Core + PgStore + leader lease + role loop, as today; a server process runs S of them (`--shards S`, default 1 keeps today's tables: prefix `<p>`; S > 1: `<p>_s<k>`). The HTTP layer picks the shard by a stable hash of the entity key (FNV-1a of `type/id`, mod S; S is fixed per cluster, stored in a `<p>_shards` row and refused if it differs). Calls with no entity (activation, hosted and effect polls) poll the shards this node leads in turn. A call for a shard this node does not lead is forwarded to that shard's leader (its lease row), so clients keep one URL until T20 routes them. Leaders spread: node i takes shard k's lease at once when k % N == i, else only after the lease stayed free for one more lease period. Metrics and `/v1/health` per shard. Simulation: S engines, each with its own SimStore and faults, same invariants per shard.
+- steps: (1) sim with 1 and 8 shards; (2) server: S shards in one process, routing, forwarding, per-shard role loops; (3) failover test: 3 nodes, 8 shards, kill the leader of some shards, the others keep acknowledging (latency gap measured per shard); (4) CLI/views per shard prefix.
 - goal: entities hash to S shards; each shard has its own log, checkpoint rows and leader lease. One node can lead several shards.
 - touches: DR engine (shard id in records), postgres (tables keyed by shard), server (routing, leadership per shard).
 - done when: simulations green with 1 and 8 shards; a failover test kills one shard's leader and the other shards keep acknowledging writes (no gap in their latency).
