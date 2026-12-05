@@ -418,7 +418,7 @@ Design: `plan/handoff/durable-turns.md`.
 - depends on: T23.
 
 ### T25 · R3: the turn journal
-- status: todo
+- status: doing
 - goal: mid-turn, commit only Core observations {action_id, command, determinism} (outputs only); the full state is folded at turn end. Restore = last folded state + replay of the entries through the Core (`HarnessSession.restore` + `apply`). Server: `Entity.journal: Vec<Json>`, `journal_append` on commit, cleared by a commit that sets state, returned by the hosted poll.
 - trap first: every Python-side change per step (pending_actions, event_outbox, genai ops, receipts) must be rebuildable from the replay; read `_commit_command_locked` (runtime.py ~2754) before relying on it.
 - touches: DR model/engine/server/client/Python; DASH harness `turn_journal.py` (new), `transaction.py` `_save`, `runtime.py` restore, `sessions.py`.
