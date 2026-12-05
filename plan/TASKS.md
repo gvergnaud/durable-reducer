@@ -400,7 +400,7 @@ Design: `plan/handoff/durable-pinning.md`.
 - depends on: T21.
 
 ### T23 · SDK: build id, idle move, rollback
-- status: todo
+- status: done · DR ce1fc19 (`move_to` also for a pinned entity; Host `commit(pin=)`, `ctx.move_to`), DASH 5f6fec40fb33 (`DurableSessionWorker(build=)`, `_move_when_idle` requests a continuation, the continue-as-new commit sends `pin=False`): `test_durable_build_move.py` A→B, rollback to A mid-turn + server kill -9/restart + B worker kill -9: the turn stays on B, then moves to A (10.8 s); replaces Temporal's versioning test; 9 durable suites + 3000 seeds green; #93480 G6 versioning closed. vibe_bot `workflow.py` not touched (no durable vibebot worker yet).
 - goal: `Host` sends its build id; the continue-as-new commit sends `pin=False`; when `InboxBatch.move_to` says the build is not the target and nothing runs, the session continues and releases so the new build takes it (watch the same-build move loop, VIB2-460).
 - touches: DASH `sessions.py`, vibe_bot `workflow.py` (`_should_upgrade`, `_may_move`).
 - done when: a server test upgrades A → B, rolls back B → A, across a server restart and a worker `kill -9`, with no turn moved mid-way; the skipped worker-versioning test runs (or is replaced) and passes; G6 updated.
