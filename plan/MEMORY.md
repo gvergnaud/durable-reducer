@@ -143,6 +143,11 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - The cluster sim's `idle` must check the lease holder: "any node that thinks it leads is quiescent" let a deposed idle leader end the drain while the real leader still had work.
 - Build routing: the first poll of an unknown build makes it current (newest wins). A test or a rollout that wants an old build to stay current must call `/v1/builds` after the new build first polls.
 
+- Restate yardstick (T27): `VIBE_SESSION_BACKEND=restate` needs `RESTATE_SERVER_BIN=~/projects/restate-bin/restate-server-aarch64-apple-darwin/restate-server` and `RESTATE_GATEWAY_DIR=~/projects/durable-reducer-hosted/tools/restate-gateway` (its own uv venv, py3.12, restate-sdk 1.5.5). Each test starts a restate-server (4 partitions, ~1-2 s) and the gateway; suites run ~2-3x slower than durable for that.
+- restate-gateway: leases, ready set, ephemeral events, builds and worker liveness live in gateway memory (hints); the gateway's caches are fed by the handler itself (same process), and rebuilt at start from the admin SQL `/query` on `state`. That query fails until partitions have leaders: retry it. No effects, no dev clock (the 3-day timer test is skipped on restate), builds not durable.
+- Restate K/V has no patch primitive: a state patch is applied in the gateway and the whole `snap` is written again; bytes per turn on Restate will reflect that (T28).
+- Use `enable_lazy_state=True` on the Virtual Object: eager state loading ships every key (all `ev/<n>` events) on each invocation.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).

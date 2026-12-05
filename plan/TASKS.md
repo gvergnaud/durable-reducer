@@ -437,7 +437,8 @@ Design: `plan/handoff/durable-turns.md`.
 Design: `plan/handoff/restate-bench.md`. A yardstick: where Restate beats durable-reducer and why. Not an option to buy.
 
 ### T27 · restate-gateway
-- status: doing
+- status: done
+- result: DR f1c5f6e `tools/restate-gateway/gateway.py` (Virtual Object `Entity`, meta/snap/ev keys, timers as delayed self-sends) + DASH 7ca9b95c2eb6 `VIBE_SESSION_BACKEND=restate` (`RestateProcess`); on restate: messaging 12, recovery 4 (+1 skip), results 9, durable_faults 3 passed; new real-clock timer test (8 s wait, worker + server kill -9) passes on restate and durable.
 - goal: a process serving the durable-server HTTP subset the hosted path uses, backed by a self-hosted Restate (one Virtual Object per entity; exclusive handlers for enqueue/commit/acquire/release; shared ones for reads; Restate idempotency keys for sends and Updates; timers as delayed self-sends). Leases, long-poll wakeups, the ready queue and ephemeral deltas stay in gateway memory as hints.
 - touches: RB (new `restate_gateway/`), `durable_session_backend.py` (`VIBE_SESSION_BACKEND=restate`).
 - done when: messaging, recovery, results and durable_faults pass with the backend set to restate (the 3-day simulated-clock timer test is a known gap: a short real-clock version instead).
