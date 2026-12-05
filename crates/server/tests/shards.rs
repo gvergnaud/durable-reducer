@@ -12,7 +12,7 @@ mod common;
 
 use common::free_port;
 use durable_client::Client;
-use durable_engine::{shard_of, Action, CommitRequest, EntityKey, Outcome, SendSpec, Source};
+use durable_engine::{shard_of, Action, Activation, CommitRequest, EntityKey, Outcome, SendSpec, Source};
 use durable_postgres::{PgConfig, PgStore};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -274,7 +274,7 @@ async fn scenario() {
     };
     client.commit(&req).await.expect("commit");
     // That commit consumed the activation's items: they leave the inbox.
-    let consumed: Vec<String> =
+    let mut consumed: Vec<String> =
         act.items.iter().map(|i| i.action.payload["id"].as_str().unwrap().to_string()).collect();
     let started = Instant::now();
     loop {
@@ -289,6 +289,34 @@ async fn scenario() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     eprintln!("cross-shard send landed in {:?}", started.elapsed());
+
+    // One commit batch through node 0 holds entities of two shards: each commits on its own shard.
+    let mut acts: Vec<Activation> = Vec::new();
+    while acts.len() < 2 {
+        let a = client.poll_activation("w-batch", &["acct".to_string()], 5_000).await.unwrap().expect("an entity with work");
+        if acts.iter().all(|b| shard_of(&b.entity, SHARDS) != shard_of(&a.entity, SHARDS)) {
+            acts.push(a);
+        }
+    }
+    let reqs: Vec<CommitRequest> = acts
+        .iter()
+        .map(|a| CommitRequest {
+            entity: a.entity.clone(),
+            token: a.token,
+            base_version: a.version,
+            through_seq: a.through_seq,
+            outcome: Outcome::default(),
+            outcome_hash: String::new(),
+            state: None,
+            state_patch: None,
+            hosted: false,
+            eager: None,
+        })
+        .collect();
+    for (a, r) in acts.iter().zip(client.commit_batch(&reqs).await.expect("commit batch")) {
+        r.unwrap_or_else(|e| panic!("{}: its commit in a batch of two shards: {e}", a.entity));
+        consumed.extend(a.items.iter().map(|i| i.action.payload["id"].as_str().unwrap().to_string()));
+    }
 
     // Every acknowledged send is in its entity's inbox, once (nothing ran them).
     let mut want: BTreeMap<EntityKey, Vec<String>> = BTreeMap::new();

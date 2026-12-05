@@ -27,6 +27,8 @@ tracing-subscriber.workspace = true
 # Shards: a call for a shard another node leads is forwarded there.
 reqwest.workspace = true
 tower = { version = "0.5", features = ["util"] }
+# Shards: a commit batch fans out to its entities' shards at once.
+futures-util = "0.3"
 
 [dev-dependencies]
 durable-client = { path = "../client" }

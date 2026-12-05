@@ -185,6 +185,9 @@ async fn dispatch(State(s): State<Arc<Sharded>>, req: Request) -> Response {
     if parts.uri.path() == "/v1/workers/liveness" {
         return liveness_of_all(&s, &parts, body).await;
     }
+    if parts.uri.path() == "/v1/commits" && s.shards.len() > 1 {
+        return commits_by_shard(&s, &parts, body).await;
+    }
     let key = entity_of(&parts, &body).or_else(|| effect_entity(&body));
     let k = key.map_or(0, |key| shard_of(&key, s.shards.len()));
     s.at_shard(k, &parts, body).await
@@ -213,6 +216,48 @@ async fn liveness_of_all(s: &Sharded, parts: &Parts, body: Bytes) -> Response {
         Some(l) => Json(l).into_response(),
         None => Json(Liveness { state: LivenessState::Unknown, last_seen_ms: None }).into_response(),
     }
+}
+
+/// A commit batch holds entities of many shards: each shard commits its own, at once, and the results come
+/// back in the batch's order. A shard that fails as a whole (no leader, down) fails its commits only, each
+/// with that shard's error.
+async fn commits_by_shard(s: &Sharded, parts: &Parts, body: Bytes) -> Response {
+    let n = s.shards.len();
+    let Ok(CommitsBody { commits }) = serde_json::from_slice::<CommitsBody>(&body) else {
+        // Let a shard's handler describe the bad body.
+        return s.local(0, parts, body).await;
+    };
+    let total = commits.len();
+    let mut groups: Vec<(Vec<usize>, Vec<CommitRequest>)> = (0..n).map(|_| (Vec::new(), Vec::new())).collect();
+    for (i, c) in commits.into_iter().enumerate() {
+        let k = shard_of(&c.entity, n);
+        groups[k].0.push(i);
+        groups[k].1.push(c);
+    }
+    let calls = groups.into_iter().enumerate().filter(|(_, (at, _))| !at.is_empty()).map(|(k, (at, commits))| async move {
+        let body = Bytes::from(serde_json::to_vec(&CommitsBody { commits }).expect("json"));
+        let r = s.at_shard(k, parts, body).await;
+        let status = r.status();
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap_or_default();
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let results: Vec<Value> = match v["results"].as_array() {
+            Some(rs) if status == StatusCode::OK && rs.len() == at.len() => rs.clone(),
+            _ => {
+                let err = json!({ "err": {
+                    "status": status.as_u16(),
+                    "code": v["error"]["code"].as_str().unwrap_or("unavailable"),
+                    "message": v["error"]["message"].as_str().map_or_else(|| format!("shard {k}: {status}"), str::to_string),
+                }});
+                vec![err; at.len()]
+            }
+        };
+        at.into_iter().zip(results).collect::<Vec<_>>()
+    });
+    let mut out = vec![Value::Null; total];
+    for (i, r) in futures_util::future::join_all(calls).await.into_iter().flatten() {
+        out[i] = r;
+    }
+    Json(json!({ "results": out })).into_response()
 }
 
 /// A poll's answer: something (or an error) to return, or nothing yet.

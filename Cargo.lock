@@ -343,6 +343,7 @@ dependencies = [
  "durable-client",
  "durable-engine",
  "durable-postgres",
+ "futures-util",
  "rand 0.8.8",
  "rand_chacha",
  "reqwest",
