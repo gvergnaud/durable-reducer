@@ -285,6 +285,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-host"
+version = "0.1.0"
+dependencies = [
+ "durable-client",
+ "durable-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "durable-node"
 version = "0.1.0"
 dependencies = [
@@ -314,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "durable-client",
  "durable-engine",
+ "durable-host",
  "durable-server",
  "pyo3",
  "pyo3-build-config",

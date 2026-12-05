@@ -450,6 +450,30 @@ impl Client {
         self.call("/v1/commit", req, 0).await
     }
 
+    /// Commits of many entities in one request (`/v1/commits`), each accepted or refused on its own, in
+    /// order; a reply as a whole is durable when it returns.
+    pub async fn commit_batch(
+        &self,
+        reqs: &[CommitRequest],
+    ) -> Result<Vec<Result<CommitReply, ClientError>>, ClientError> {
+        let v: Value = self.call("/v1/commits", &json!({ "commits": reqs }), 0).await?;
+        let results = v["results"]
+            .as_array()
+            .ok_or_else(|| ClientError::Protocol("commits: no results".into()))?;
+        Ok(results
+            .iter()
+            .map(|r| match (r.get("ok"), r.get("err")) {
+                (Some(ok), _) => serde_json::from_value(ok.clone()).map_err(|e| ClientError::Protocol(e.to_string())),
+                (_, Some(err)) => Err(ClientError::Rejected {
+                    status: err["status"].as_u64().unwrap_or(409) as u16,
+                    code: err["code"].as_str().unwrap_or("http").to_string(),
+                    message: err["message"].as_str().unwrap_or_default().to_string(),
+                }),
+                _ => Err(ClientError::Protocol("commits: a result with neither ok nor err".into())),
+            })
+            .collect())
+    }
+
     pub async fn snapshot(
         &self,
         entity: &EntityKey,

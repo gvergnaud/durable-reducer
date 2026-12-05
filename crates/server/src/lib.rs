@@ -1251,6 +1251,7 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route("/v1/activations/poll", post(poll_activation))
         .route("/v1/rehydrate", post(rehydrate))
         .route("/v1/commit", post(commit))
+        .route("/v1/commits", post(commit_many))
         .route("/v1/snapshot", post(snapshot))
         .route("/v1/block", post(block))
         .route("/v1/unblock", post(unblock))
@@ -1479,6 +1480,42 @@ async fn commit(
     keys.extend(b.outcome.sends.iter().map(|m| m.to.clone()));
     ensure(&s, keys).await?;
     exec(&s, move |c, now| c.commit(now, b)).await.map(Json)
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CommitsBody {
+    pub commits: Vec<CommitRequest>,
+}
+
+/// Commits of many entities in one request (a host's sessions committing at once): each is accepted or
+/// refused on its own, in order, in one pass over the engine, and the reply waits for the last one's flush.
+/// A node error (not the leader, down) fails the whole request: the client retries it, and the commits
+/// that landed answer `duplicate`.
+async fn commit_many(State(s): State<Arc<Shared>>, Json(b): Json<CommitsBody>) -> ApiResult<Value> {
+    let keys: Vec<EntityKey> = b
+        .commits
+        .iter()
+        .flat_map(|c| std::iter::once(c.entity.clone()).chain(c.outcome.sends.iter().map(|m| m.to.clone())))
+        .collect();
+    ensure(&s, keys).await?;
+    let results = exec(&s, move |c, now| {
+        let mut lsn = 0;
+        let mut results = Vec::with_capacity(b.commits.len());
+        for req in b.commits {
+            let gated = c.commit(now, req);
+            lsn = lsn.max(gated.lsn);
+            match gated.result {
+                Ok(reply) => results.push(json!({ "ok": reply })),
+                Err(NodeError::Rejected(e)) => {
+                    results.push(json!({ "err": { "code": error_code(&e), "message": e.to_string() } }))
+                }
+                Err(e) => return Gated { lsn, result: Err(e) },
+            }
+        }
+        Gated { lsn, result: Ok(results) }
+    })
+    .await?;
+    Ok(Json(json!({ "results": results })))
 }
 
 #[derive(Deserialize, Serialize)]

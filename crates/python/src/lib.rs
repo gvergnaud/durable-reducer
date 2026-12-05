@@ -497,10 +497,137 @@ impl NativeDevServer {
     }
 }
 
+/// One event of a [`NativeHost`], as a tuple: `(kind, key, id_or_now_ms, text_a, text_b, number)`.
+type HostEvent = (&'static str, Option<String>, Option<u64>, Option<String>, Option<String>, Option<u64>);
+
+/// A hosted worker's plumbing in Rust (`durable-host`): polls, lease renewals, commit queues, state
+/// patches and commit batching run on the Rust runtime; Python only queues commits and reads events. It
+/// writes a byte to `wake_fd` when events wait: Python's event loop watches that pipe.
+#[pyclass(module = "durable_reducer._native")]
+struct NativeHost {
+    inner: std::sync::Arc<durable_host::Host>,
+}
+
+#[pymethods]
+impl NativeHost {
+    #[new]
+    #[pyo3(signature = (url, types, name, wake_fd, deployment = None, build = None, poll_wait_ms = 2_000, renew_wait_ms = 3_000, retry_for_ms = 30_000, max_entities = 1_000, batch_commits = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        url: String,
+        types: Vec<String>,
+        name: String,
+        wake_fd: i32,
+        deployment: Option<String>,
+        build: Option<String>,
+        poll_wait_ms: u64,
+        renew_wait_ms: u64,
+        retry_for_ms: u64,
+        max_entities: usize,
+        batch_commits: bool,
+    ) -> Self {
+        let cfg = durable_host::HostConfig {
+            url,
+            types,
+            name,
+            deployment,
+            build,
+            poll_wait_ms,
+            renew_wait_ms,
+            retry_for_ms,
+            max_entities,
+            batch_commits,
+        };
+        let wake = Box::new(move || {
+            use std::io::Write;
+            use std::os::unix::io::FromRawFd;
+            // Borrowed, never closed here: Python owns the pipe. A full pipe already wakes the loop.
+            let mut pipe = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(wake_fd) });
+            let _ = pipe.write(&[1]);
+        });
+        Self { inner: durable_host::Host::new(cfg, runtime().handle().clone(), wake) }
+    }
+
+    fn start(&self) {
+        self.inner.start();
+    }
+
+    fn stop(&self, release: bool) {
+        self.inner.stop(release);
+    }
+
+    fn owned(&self) -> Vec<String> {
+        self.inner.owned()
+    }
+
+    /// Commits sent, and the requests that carried them.
+    fn counters(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (self.inner.commits_sent.load(Ordering::Relaxed), self.inner.commit_requests.load(Ordering::Relaxed))
+    }
+
+    /// Queue a commit (a JSON `Change`); a `landed` or `failed` event with `id` follows.
+    fn commit(&self, py: Python<'_>, key: &str, id: u64, change: &str) -> PyResult<()> {
+        let change: durable_host::Change =
+            py.detach(|| serde_json::from_str(change)).map_err(|e| PyValueError::new_err(format!("change: {e}")))?;
+        self.inner.commit(key, id, change);
+        Ok(())
+    }
+
+    fn publish(&self, py: Python<'_>, key: &str, id: u64, data: &str) -> PyResult<()> {
+        let data: serde_json::Value =
+            py.detach(|| serde_json::from_str(data)).map_err(|e| PyValueError::new_err(format!("data: {e}")))?;
+        self.inner.publish(key, id, data);
+        Ok(())
+    }
+
+    /// Queue, in order, what one entity's code committed (`kind` "c", a JSON `Change`) and published
+    /// ("e", JSON data) in one turn of its event loop: they group as one flush.
+    fn queue_many(&self, py: Python<'_>, key: &str, items: Vec<(String, u64, String)>) -> PyResult<()> {
+        let pending = py
+            .detach(|| {
+                items
+                    .into_iter()
+                    .map(|(kind, id, json)| match kind.as_str() {
+                        "c" => serde_json::from_str(&json).map(|c| durable_host::Pending::Commit(id, c)),
+                        _ => serde_json::from_str(&json).map(|d| durable_host::Pending::Ephemeral(id, d)),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|e| PyValueError::new_err(format!("queued item: {e}")))?;
+        self.inner.queue_many(key, pending);
+        Ok(())
+    }
+
+    #[pyo3(signature = (key, failure = None, release = true))]
+    fn finish(&self, key: &str, failure: Option<String>, release: bool) {
+        self.inner.finish(key, failure, release);
+    }
+
+    fn take_events(&self) -> Vec<HostEvent> {
+        use durable_host::Event;
+        self.inner
+            .take_events()
+            .into_iter()
+            .map(|e| match e {
+                Event::Owned { key, activation, state, schema } => {
+                    ("owned", Some(key), None, Some(activation), state, schema.map(u64::from))
+                }
+                Event::Items { key, items, move_to, now_ms } => ("items", Some(key), Some(now_ms), Some(items), move_to, None),
+                Event::Lost { key } => ("lost", Some(key), None, None, None, None),
+                Event::Landed { id, value } => ("landed", None, Some(id), None, None, Some(value)),
+                Event::Failed { id, code, message, lost } => ("failed", None, Some(id), Some(code), Some(message), Some(u64::from(lost))),
+                Event::Log { event, detail } => ("log", None, None, Some(event), Some(detail), None),
+            })
+            .collect()
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeClient>()?;
     m.add_class::<NativeDevServer>()?;
+    m.add_class::<NativeHost>()?;
     m.add_function(wrap_pyfunction!(hash, m)?)?;
     m.add("DurableError", m.py().get_type::<DurableError>())?;
     Ok(())

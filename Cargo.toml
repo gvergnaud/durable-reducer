@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/engine", "crates/postgres", "crates/server", "crates/client", "crates/node", "crates/python", "crates/cli"]
+members = ["crates/engine", "crates/postgres", "crates/server", "crates/client", "crates/node", "crates/python", "crates/cli", "crates/host"]
 
 [workspace.package]
 edition = "2021"
