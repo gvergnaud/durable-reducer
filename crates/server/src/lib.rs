@@ -854,7 +854,7 @@ where
     if changed {
         shared.changed.notify_waiters();
     }
-    if rx.borrow().lsn < gated.lsn {
+    if rx.borrow().lsn < gated.lsn && !mutants::ungated_replies() {
         let _ = kick.send(());
         let state = rx
             .wait_for(|s| s.lsn >= gated.lsn || s.down.is_some())
@@ -874,6 +874,22 @@ where
             Err(ApiError(NodeError::NotLeader { leader }))
         }
         r => r.map_err(ApiError),
+    }
+}
+
+/// Mutation testing only (feature `mutants`): guarantees broken on purpose,
+/// switched on by environment variables, for the tests to catch.
+pub mod mutants {
+    /// `DURABLE_MUTANT_UNGATED_REPLIES=1`: replies (acks, update answers,
+    /// reads) leave before their records are durable.
+    pub fn ungated_replies() -> bool {
+        #[cfg(feature = "mutants")]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("DURABLE_MUTANT_UNGATED_REPLIES").is_ok_and(|v| v == "1"))
+        }
+        #[cfg(not(feature = "mutants"))]
+        false
     }
 }
 

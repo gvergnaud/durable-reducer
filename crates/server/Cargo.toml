@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "durable-server"
 path = "src/main.rs"
 
+[features]
+# Guarantees broken on purpose for mutation tests (see `mutants` in lib.rs).
+mutants = []
+
 [dependencies]
 durable-engine = { path = "../engine" }
 durable-postgres = { path = "../postgres" }
