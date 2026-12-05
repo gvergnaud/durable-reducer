@@ -351,6 +351,8 @@ struct Oracle {
 #[derive(Default, Debug)]
 struct Stats {
     steps: u64,
+    /// Sharded: outbox sends a courier delivered (retries included).
+    outbox_deliveries: u64,
     crashes: u64,
     fsync_crashes: u64,
     commits: u64,
@@ -392,6 +394,7 @@ struct Stats {
 impl Stats {
     fn add(&mut self, s: &Stats) {
         self.steps += s.steps;
+        self.outbox_deliveries += s.outbox_deliveries;
         self.crashes += s.crashes;
         self.fsync_crashes += s.fsync_crashes;
         self.commits += s.commits;
@@ -969,9 +972,15 @@ impl Backend for ClusterBackend {
         }
     }
 
+    /// The node holding the lease leads, with nothing left to do. Not any
+    /// node that believes it leads: a deposed one that has not noticed yet
+    /// may be idle while the real leader still has work.
     fn idle(&self) -> bool {
+        let Some(holder) = self.db.leader() else {
+            return false;
+        };
         self.nodes.iter().any(|n| match &n.role {
-            Seat::Leader { core, .. } => {
+            Seat::Leader { core, .. } if n.name == holder => {
                 core.is_down().is_none() && !core.has_pending() && core.engine.is_quiescent()
             }
             _ => false,
@@ -1077,6 +1086,15 @@ fn sim_config(rng: &mut ChaCha8Rng) -> Config {
     }
 }
 
+/// Shard `k`'s engine config: its sends to other shards go to its outbox.
+fn shard_config(cfg: &Config, shards: usize, k: usize) -> Config {
+    Config {
+        shards,
+        shard: k,
+        ..cfg.clone()
+    }
+}
+
 impl Sim<WalBackend> {
     fn single(seed: u64) -> Self {
         Self::single_sharded(seed, 1)
@@ -1088,7 +1106,7 @@ impl Sim<WalBackend> {
         let faults = faulty();
         let cfg = sim_config(&mut rng);
         let backends = (0..shards)
-            .map(|_| WalBackend::new(&mut rng, &cfg, &faults))
+            .map(|k| WalBackend::new(&mut rng, &shard_config(&cfg, shards, k), &faults))
             .collect();
         Sim::with(rng, backends, cfg, faults)
     }
@@ -1117,7 +1135,7 @@ impl Sim<ClusterBackend> {
         };
         let cfg = sim_config(&mut rng);
         let backends: Vec<ClusterBackend> = (0..shards)
-            .map(|_| ClusterBackend::new(&mut rng, &cfg))
+            .map(|k| ClusterBackend::new(&mut rng, &shard_config(&cfg, shards, k)))
             .collect();
         for backend in &backends {
             backend.db.set_faults(SimDbFaults {
@@ -1253,15 +1271,7 @@ impl<B: Backend> Sim<B> {
         }
         let ei = self.rng.gen_range(0..self.entities);
         let entity = key(ei);
-        let mut roll = self.rng.gen_range(0..100);
-        // A send to another shard needs an outbox (T19): until then, only
-        // transfers between entities of one shard.
-        let peers: Vec<usize> = (0..self.entities)
-            .filter(|&j| j != ei && self.at(&key(j)) == self.at(&entity))
-            .collect();
-        if peers.is_empty() && (45..=64).contains(&roll) {
-            roll = 0;
-        }
+        let roll = self.rng.gen_range(0..100);
         let (ty, payload, update) = match roll {
             0..=44 => {
                 let n = self.rng.gen_range(1..100);
@@ -1284,8 +1294,8 @@ impl<B: Backend> Sim<B> {
                 )
             }
             45..=64 => {
+                // Often in another shard: through its outbox and a courier.
                 let to = (ei + self.rng.gen_range(1..self.entities)) % self.entities;
-                let to = if peers.contains(&to) { to } else { peers[to % peers.len()] };
                 let n = self.rng.gen_range(1..50);
                 self.oracle.deltas.insert(id.clone(), (entity.clone(), -n));
                 self.oracle.deltas.insert(format!("{id}>rx"), (key(to), n));
@@ -1582,6 +1592,33 @@ impl<B: Backend> Sim<B> {
         let _ = self.call(self.at(&entity), move |n, now| n.snapshot(now, &entity, version, blob));
     }
 
+    // --- the courier of the outboxes (shards) ---------------------------
+
+    /// Take a few sends from one shard's outbox, deliver each to its entity's
+    /// shard (its id dedups a retry there), then tell the outbox which landed.
+    /// Any of these calls may be lost: a send not acknowledged stays and is
+    /// delivered again.
+    fn step_courier(&mut self) {
+        let from = self.any();
+        let limit = self.rng.gen_range(1..5);
+        let Net::Ok(sends) = self.call(from, move |n, _| n.poll_outbox(limit)) else {
+            return;
+        };
+        let mut landed = Vec::new();
+        for send in sends {
+            self.stats.outbox_deliveries += 1;
+            let (id, to) = (send.id.clone(), self.at(&send.to));
+            match self.call(to, move |n, now| n.deliver(now, send)) {
+                Net::Ok(_) => landed.push(id),
+                Net::Rejected(e) => panic!("delivery of {id} rejected: {e}"),
+                Net::Lost => {}
+            }
+        }
+        if !landed.is_empty() {
+            let _ = self.call(from, move |n, _| n.outbox_delivered(landed));
+        }
+    }
+
     // --- effect runners -------------------------------------------------
 
     fn step_runner(&mut self, r: usize) {
@@ -1682,7 +1719,10 @@ impl<B: Backend> Sim<B> {
     fn step(&mut self) {
         self.stats.steps += 1;
         self.now += self.rng.gen_range(0..25);
+        // Sharded: one more actor, the courier of the outboxes.
+        let courier = usize::from(self.shards.len() > 1);
         let actors = 2
+            + courier
             + self.clients.len()
             + self.workers.len()
             + self.hosted.len()
@@ -1709,6 +1749,10 @@ impl<B: Backend> Sim<B> {
         pick -= self.hosted.len();
         if pick < self.runners.len() {
             return self.step_runner(pick);
+        }
+        pick -= self.runners.len();
+        if pick < courier {
+            return self.step_courier();
         }
         self.step_reader();
     }
@@ -2303,6 +2347,9 @@ fn mutant_failures(
     for (name, run) in [
         ("file WAL", run_seed as fn(u64, u64) -> Stats),
         ("cluster", run_cluster_seed),
+        // Cross-shard sends land through their id's dedup: the send mutant
+        // must show there too.
+        ("8 shards", run_sharded_cluster_seed),
     ] {
         let seeds = env("SIM_MUTANT_SEEDS").unwrap_or(20);
         let found = (0..seeds).find_map(|seed| Some((seed, failure(run, seed)?)));

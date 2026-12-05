@@ -12,7 +12,7 @@ mod common;
 
 use common::free_port;
 use durable_client::Client;
-use durable_engine::{shard_of, Action, EntityKey};
+use durable_engine::{shard_of, Action, CommitRequest, EntityKey, Outcome, SendSpec, Source};
 use durable_postgres::{PgConfig, PgStore};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -245,9 +245,54 @@ async fn scenario() {
     }
     assert!(shown.expect("durable show").contains("\"version\""));
 
+    // A send to another shard: a worker's commit sends to an entity of
+    // another shard; it lands in that inbox once, from its sender.
+    let act = client
+        .poll_activation("w-cross", &["acct".to_string()], 5_000)
+        .await
+        .unwrap()
+        .expect("an entity with work");
+    let from_shard = shard_of(&act.entity, SHARDS);
+    let target = entities[(from_shard + 1) % SHARDS][0].clone();
+    let req = CommitRequest {
+        entity: act.entity.clone(),
+        token: act.token,
+        base_version: act.version,
+        through_seq: act.through_seq,
+        outcome: Outcome {
+            sends: vec![SendSpec {
+                to: target.clone(),
+                action: Action { ty: "add".into(), payload: json!({ "id": "cross" }) },
+            }],
+            ..Default::default()
+        },
+        outcome_hash: String::new(),
+        state: None,
+        state_patch: None,
+        hosted: false,
+        eager: None,
+    };
+    client.commit(&req).await.expect("commit");
+    // That commit consumed the activation's items: they leave the inbox.
+    let consumed: Vec<String> =
+        act.items.iter().map(|i| i.action.payload["id"].as_str().unwrap().to_string()).collect();
+    let started = Instant::now();
+    loop {
+        let view = client.entity(&target).await.unwrap().expect("target");
+        let cross: Vec<_> = view.inbox.iter().filter(|i| i.action.payload["id"] == "cross").collect();
+        if let Some(item) = cross.first() {
+            assert_eq!(cross.len(), 1, "the cross-shard send landed once");
+            assert_eq!(item.source, Source::Entity { from: act.entity.clone() });
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "the cross-shard send never landed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("cross-shard send landed in {:?}", started.elapsed());
+
     // Every acknowledged send is in its entity's inbox, once (nothing ran them).
     let mut want: BTreeMap<EntityKey, Vec<String>> = BTreeMap::new();
-    for a in &acks {
+    for a in acks.iter().filter(|a| !consumed.contains(&a.id)) {
         want.entry(a.entity.clone()).or_default().push(a.id.clone());
     }
     for (entity, ids) in want {

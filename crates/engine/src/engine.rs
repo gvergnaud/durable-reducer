@@ -128,6 +128,17 @@ pub struct Config {
     pub max_activation_failures: u32,
     #[serde(default = "default_retry_base")]
     pub retry_base_ms: Millis,
+    /// Shards: how many the cluster runs, and which one this engine is. A
+    /// send to an entity of another shard goes to the outbox
+    /// (`Durable::outbox`) instead of an inbox here.
+    #[serde(default = "default_shards")]
+    pub shards: usize,
+    #[serde(default)]
+    pub shard: usize,
+}
+
+fn default_shards() -> usize {
+    1
 }
 
 fn default_max_failures() -> u32 {
@@ -168,6 +179,8 @@ impl Default for Config {
             idempotency_retention_ms: default_idempotency(),
             max_activation_failures: default_max_failures(),
             retry_base_ms: default_retry_base(),
+            shards: 1,
+            shard: 0,
         }
     }
 }
@@ -1767,6 +1780,7 @@ impl Engine {
             timers_beyond: self.d.timers_beyond.clone(),
             updates: self.d.updates.clone(),
             done_updates: self.d.done_updates.clone(),
+            outbox: self.d.outbox.clone(),
         };
         let deleted = std::mem::take(&mut self.deleted).into_iter().collect();
         CheckpointImage::ByEntity {
@@ -1918,7 +1932,7 @@ impl Engine {
     /// applying it (an effect's entity is gone after).
     pub fn touched(&self, record: &Record) -> Vec<EntityKey> {
         match record {
-            Record::Epoch { .. } | Record::TimersPaged { .. } => vec![],
+            Record::Epoch { .. } | Record::TimersPaged { .. } | Record::OutboxDelivered { .. } => vec![],
             Record::Enqueued { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
@@ -1933,7 +1947,7 @@ impl Engine {
             Record::Committed {
                 entity, outcome, ..
             } => std::iter::once(entity.clone())
-                .chain(outcome.sends.iter().map(|s| s.to.clone()))
+                .chain(outcome.sends.iter().map(|s| s.to.clone()).filter(|to| self.is_local(to)))
                 .collect(),
             Record::EffectCompleted { effect_id, .. } | Record::EffectFailed { effect_id, .. } => {
                 self.d.effects.get(effect_id).map(|fx| fx.entity.clone()).into_iter().collect()
@@ -2265,6 +2279,11 @@ impl Engine {
                 self.d.entities.get_mut(&entity).unwrap().blocked = Some(reason.clone());
                 self.journal(&entity, at, "blocked", json!({ "reason": reason }));
             }
+            Record::OutboxDelivered { ids } => {
+                for id in ids {
+                    self.d.outbox.remove(&id);
+                }
+            }
             Record::Unblocked { entity, at } => {
                 self.d.entities.get_mut(&entity).unwrap().blocked = None;
                 self.journal(&entity, at, "unblocked", Json::Null);
@@ -2474,7 +2493,18 @@ impl Engine {
                 action: t.action,
             });
         }
-        for s in outcome.sends {
+        for (i, s) in outcome.sends.into_iter().enumerate() {
+            if !self.is_local(&s.to) {
+                let id = format!("{entity}/{version}/s{i}");
+                let send = OutboxSend {
+                    id: id.clone(),
+                    from: entity.clone(),
+                    to: s.to,
+                    action: s.action,
+                };
+                self.d.outbox.insert(id, send);
+                continue;
+            }
             self.push_item(
                 &s.to,
                 s.action,
@@ -2527,7 +2557,8 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Nothing left to do: every inbox empty, no effect, no timer.
+    /// Nothing left to do: every inbox empty, no effect, no timer, no send
+    /// waiting for another shard.
     pub fn is_quiescent(&self) -> bool {
         self.d
             .entities
@@ -2536,6 +2567,43 @@ impl Engine {
             && self.d.effects.is_empty()
             && self.d.timers.is_empty()
             && self.d.timers_beyond.is_none()
+            && self.d.outbox.is_empty()
+    }
+
+    /// Whether `key` lives in this engine's shard.
+    pub fn is_local(&self, key: &EntityKey) -> bool {
+        shard_of(key, self.cfg.shards) == self.cfg.shard
+    }
+
+    /// Up to `limit` sends waiting for another shard, oldest commit first
+    /// (ids order by entity, then version).
+    pub fn outbox(&self, limit: usize) -> Vec<OutboxSend> {
+        self.d.outbox.values().take(limit).cloned().collect()
+    }
+
+    /// Their shard acknowledged these sends: drop them from the outbox.
+    pub fn decide_outbox_delivered(&self, ids: Vec<String>) -> Plan<usize> {
+        let ids: Vec<String> = ids.into_iter().filter(|id| self.d.outbox.contains_key(id)).collect();
+        let n = ids.len();
+        if ids.is_empty() {
+            return Plan::reply(0);
+        }
+        Plan::with(vec![Record::OutboxDelivered { ids }], n)
+    }
+
+    /// A send from another shard's outbox: enqueued once (its id is the
+    /// idempotency key), from its entity.
+    pub fn decide_deliver(&self, now: Millis, send: OutboxSend) -> Result<Plan<SendReply>, EngineError> {
+        if !self.is_local(&send.to) {
+            return Err(EngineError::Invalid(format!("{} is not in shard {}", send.to, self.cfg.shard)));
+        }
+        let mut plan = self.decide_send(now, &send.to, send.action, Some(send.id))?;
+        for r in &mut plan.records {
+            if let Record::Enqueued { item, .. } = r {
+                item.source = Source::Entity { from: send.from.clone() };
+            }
+        }
+        Ok(plan)
     }
 }
 

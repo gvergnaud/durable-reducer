@@ -442,6 +442,21 @@ impl Core {
         flatten(self.read_on(&req.entity, |e| e.poll_inbox(now, req)))
     }
 
+    /// Shards: up to `limit` sends waiting in the outbox for another shard.
+    pub fn poll_outbox(&mut self, limit: usize) -> Gated<Vec<OutboxSend>> {
+        self.read(|e| e.outbox(limit))
+    }
+
+    /// Shards: these outbox sends reached their shard.
+    pub fn outbox_delivered(&mut self, ids: Vec<String>) -> Gated<usize> {
+        self.run(|e| Ok(e.decide_outbox_delivered(ids)))
+    }
+
+    /// Shards: a send from another shard's outbox, enqueued once.
+    pub fn deliver(&mut self, now: Millis, send: OutboxSend) -> Gated<SendReply> {
+        self.run(|e| e.decide_deliver(now, send))
+    }
+
     pub fn release(&mut self, entity: &EntityKey, token: u64) -> Gated<bool> {
         self.read_on(entity, |e| e.release(entity, token))
     }

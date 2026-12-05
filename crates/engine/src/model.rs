@@ -588,6 +588,22 @@ pub struct Durable {
     pub updates: BTreeMap<String, UpdateRecord>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub done_updates: VecDeque<String>,
+    /// Shards: sends committed here to entities of other shards, by id, until
+    /// their shard acknowledged them (`Record::OutboxDelivered`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outbox: BTreeMap<String, OutboxSend>,
+}
+
+/// A send to an entity of another shard, waiting in its sender's outbox.
+/// Delivered with its id as the idempotency key: a retry after a lost ack is
+/// a duplicate there, so it lands once.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutboxSend {
+    /// `<from>/<version>/s<i>`: the commit and the send's place in it.
+    pub id: String,
+    pub from: EntityKey,
+    pub to: EntityKey,
+    pub action: Action,
 }
 
 /// A durable change. The engine's state is a fold of these records over the
@@ -712,6 +728,10 @@ pub enum Record {
         entity: EntityKey,
         at: Millis,
     },
+    /// Shards: these outbox sends reached their shard.
+    OutboxDelivered {
+        ids: Vec<String>,
+    },
 }
 
 impl Record {
@@ -721,6 +741,7 @@ impl Record {
         match self {
             Record::Epoch { .. }
             | Record::TimersPaged { .. }
+            | Record::OutboxDelivered { .. }
             | Record::EffectCompleted { .. }
             | Record::EffectFailed { .. } => vec![],
             Record::Enqueued { entity, .. }

@@ -139,6 +139,12 @@ impl Auth {
         Ok(Self { tokens })
     }
 
+    /// A token for calls one node makes to another (shards: outbox
+    /// deliveries): the first with at least the worker role.
+    fn internal_token(&self) -> Option<&str> {
+        self.tokens.iter().find(|(_, r)| *r >= AuthRole::Worker).map(|(t, _)| t.as_str())
+    }
+
     fn role_of(&self, token: &str) -> Option<AuthRole> {
         // Compare with every token, in constant time per token.
         let mut found = None;
@@ -554,14 +560,17 @@ async fn start_shard(
     wake: Option<Arc<Notify>>,
 ) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>, usize), String> {
     let mut pg = cluster.pg.clone();
+    let mut engine = cluster.engine.clone();
     if cluster.shards > 1 {
         pg.prefix = format!("{}_s{k}", pg.prefix);
+        engine.shards = cluster.shards;
+        engine.shard = k;
     }
     let cfg = ShardConfig {
         pg,
         node_id: cluster.node_id.clone(),
         advertise: cluster.advertise.clone(),
-        engine: cluster.engine.clone(),
+        engine,
         lease_ms: cluster.lease_ms,
         prefer,
         name: if cluster.shards > 1 {
@@ -1260,6 +1269,7 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route("/v1/status", post(status))
         .route("/v1/events/read", post(read_events))
         .route("/v1/events/trim", post(trim_events))
+        .route("/v1/outbox/deliver", post(deliver_outbox))
         // The engine bounds what it keeps (state, events); a request may carry
         // up to that much, not axum's 2 MB default.
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -1798,6 +1808,19 @@ async fn read_events(
             .await
             .map(Json),
     }
+}
+
+/// Shards: a send from another shard's outbox. `entity` is the send's `to`,
+/// so the call reaches that entity's shard like any other.
+#[derive(Deserialize, Serialize)]
+pub struct DeliverBody {
+    pub entity: EntityKey,
+    pub send: OutboxSend,
+}
+
+async fn deliver_outbox(State(s): State<Arc<Shared>>, Json(b): Json<DeliverBody>) -> ApiResult<SendReply> {
+    ensure(&s, vec![b.entity.clone()]).await?;
+    exec(&s, move |c, now| c.deliver(now, b.send)).await.map(Json)
 }
 
 #[derive(Deserialize, Serialize)]

@@ -11,6 +11,10 @@
 //! Polls (activations, effects, hosted activations) name no entity: they try
 //! the shards this node leads, in turn, then the other shards' leaders once
 //! (without waiting there), and wait for a change here or the re-check period.
+//!
+//! A send to an entity of another shard waits in its sender's outbox; the
+//! courier delivers it to its shard (`/v1/outbox/deliver`, deduplicated by the
+//! send's id there), then drops it from the outbox.
 
 use super::*;
 use axum::body::{Body, Bytes};
@@ -46,6 +50,7 @@ pub(crate) fn router(shards: Vec<Arc<Shared>>, me: String, wake: Arc<Notify>) ->
         next: AtomicUsize::new(0),
         wake,
     });
+    tokio::spawn(courier(sharded.clone()));
     Router::new()
         .route("/v1/health", get(health))
         .route("/metrics", get(metrics))
@@ -228,6 +233,56 @@ async fn poll(State(s): State<Arc<Sharded>>, req: Request) -> Response {
             return Json(Value::Null).into_response();
         }
         let _ = tokio::time::timeout((deadline - now).min(RECHECK), notified).await;
+    }
+}
+
+/// Delivers the outboxes of the shards this node leads, until it stops.
+async fn courier(s: Arc<Sharded>) {
+    let n = s.shards.len();
+    let token = s.shards[0].auth.as_ref().and_then(|a| a.internal_token()).map(str::to_string);
+    let mut req = Request::new(());
+    *req.method_mut() = axum::http::Method::POST;
+    *req.uri_mut() = "/v1/outbox/deliver".parse().expect("uri");
+    req.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(t) = token.and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok()) {
+        req.headers_mut().insert(header::AUTHORIZATION, t);
+    }
+    let (parts, ()) = req.into_parts();
+    loop {
+        if s.shards[0].stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = s.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut moved = 0;
+        for (k, shard) in s.shards.iter().enumerate() {
+            if !leads(shard) {
+                continue;
+            }
+            let Ok(sends) = exec(shard, |c, _| c.poll_outbox(64)).await else {
+                continue;
+            };
+            let mut landed = Vec::new();
+            for send in sends {
+                let to = shard_of(&send.to, n);
+                let body = serde_json::to_vec(&json!({ "entity": send.to, "send": send })).expect("json");
+                let r = s.at_shard(to, &parts, Bytes::from(body)).await;
+                if r.status() == StatusCode::OK {
+                    landed.push(send.id);
+                } else {
+                    tracing::debug!("shard {k}: outbox send {} not delivered yet: {}", send.id, r.status());
+                }
+            }
+            moved += landed.len();
+            if !landed.is_empty() {
+                let _ = exec(shard, move |c, _| c.outbox_delivered(landed)).await;
+            }
+        }
+        if moved == 0 {
+            let _ = tokio::time::timeout(RECHECK, notified).await;
+        }
     }
 }
 
