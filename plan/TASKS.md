@@ -49,6 +49,14 @@ Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest 
 - done when: sleepers 300/300 on durable on the VM, stored KB per sleeping session at or below Temporal's (or the gap explained); the rows in #93480 updated.
 - depends on: none.
 
+### R06 · fan-out workloads: durable fails triggers, slower on burst and routines
+- status: todo
+- found: VM `loop full` (PoC 872b80e, one bench process): triggers durable 682 failures vs Temporal 0, worker CPU 5.7 vs 1.2 s/turn, send p50 8.4 vs 2.6 s; burst turn p50 9.7 vs 6.0 s (CPU 2.6 vs 2.0 s/turn); routines 219 vs 133 s. Diagnostic (`20261205-0123-872b80ecdf0c-full-diagnostic-triggers-durable.json`): 117 commit_sent and 11 awaited commits per turn, controller.update p50 347 ms, controller.status p50 60 ms; state patches event_outbox 125 KB, pending_command 119 KB, core_checkpoint 70 KB per turn.
+- goal: find what costs durable 4× the worker CPU when many sessions get a message at once (likely per-message work that scales with live sessions: polls, status reads, Update answers), fix it.
+- touches: DASH (session binding, durable backend), maybe DR (inbox, Update).
+- done when: triggers durable 0 failures and turn p50 within 10 % of Temporal on the VM (3 runs, or with BENCH_WORKER_PROCESSES so the bench does not decide it); burst and routines within 10 %; the rows in #93480 updated.
+- depends on: none.
+
 ## Phase A: close the durability gaps (G1 to G9)
 
 ### T01 · G2 part 1: timer deadlines survive a rerun
@@ -153,7 +161,7 @@ L03 was too big for one task (split 4 Dec): sleepers first, then routines and tr
 - depends on: T23.
 
 ### L04 · the matrix command and stored results
-- status: doing · DASH 5ec936091539, 8525329c3805: `tests/workloads/loop.py quick|full [--runs N] [--save-baseline]`, results in `tests/workloads/results/<date>-<commit>-<matrix>.json`, baseline `baseline-<matrix>.json`, a markdown table with REGRESSION flags. `loop quick` on the Mac: 268 s (5 workloads × 2 backends). Two quick runs of the same code differ by up to 35 % on a Mac, so the default threshold is 40 % for one run, 15 % for a median of 3. Left: `loop full` on the VM (lent to durable-synthesis until ~00:30); Temporal on Postgres is not in the bench (needs a Postgres dev server setup)
+- status: done · DASH 5ec936091539, 8525329c3805: `tests/workloads/loop.py quick|full [--runs N] [--save-baseline]`, results in `tests/workloads/results/<date>-<commit>-<matrix>.json`, baseline `baseline-<matrix>.json`, a markdown table with REGRESSION flags. `loop quick` on the Mac: 268 s (5 workloads × 2 backends). Two quick runs of the same code differ by up to 35 % on a Mac, so the default threshold is 40 % for one run, 15 % for a median of 3. `loop full` on the VM (PoC 872b80e, 13 workloads × 2, one bench process, 1 run, `/work/r05/loop-full.out`): durable ahead on big_outputs (turn p50 313 vs 491 ms), huge_outputs (310 vs 474, Temporal 7 failures), interrupt (1 770 vs 2 091), steer_mid_turn (2 548 vs 2 941), tool_storm (3 586 vs 4 131, stored 641 vs 2 974 KB/turn), vibebot_day (850 vs 1 031); even on many_sessions, multi_agent; behind on burst (9.7 vs 6.0 s), routines (219 vs 133 s), long_session (1 332 vs 802 ms, but Temporal 224 failures), triggers (682 failures vs 0, worker CPU 5.7 vs 1.2 s/turn) → R06. sleepers fails on both (786 / 914: the full matrix's size saturates one bench process, see R05). Left: Temporal on Postgres is not in the bench (needs a Postgres dev server setup)
 - goal: one command runs workload × backend (Temporal SQLite, Temporal Postgres, durable; Restate and Kairos when T27/T28a land) at equal work and equal durability; writes JSON results into the repo (`bench/results/<date>-<commit>.json`), compares them with a baseline file, and flags regressions over a noise threshold (3 runs when a number decides).
 - touches: DASH `tests/workloads/`, `bench/` (results + baseline).
 - done when: `loop quick` (a small matrix) runs in under 5 min on the Mac and prints a regression table; `loop full` runs every workload on the VM.
@@ -331,7 +339,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T12.
 
 ### T16 · R6: pause instead of fail
-- status: todo
+- status: done · DR 3e0f162: a failed activation records `ActivationFailed` and retries on a `__retry` timer (1 s doubling, capped 60 s; a commit resets the count); after `max_activation_failures` (10) the entity is `paused` (out of the schedule, `EntityStatus.paused`), `/v1/resume` (admin) clears it. Worker reports through `/v1/hosted/fail`; Python `Host` calls it when the run raises. `tests/pause.rs` + auth role checks; DR all green, 9 DASH suites green with the wheel. Left: the DASH controller does not map `paused` to a session status yet; cancel and restart-from-commit are not separate calls (cancel = an Update, restart = resume)
 - goal: after the last retry, a session goes `paused` (not blocked, not failed). Admin calls: resume, cancel, restart from its last commit.
 - touches: DR engine, server routes (admin role), Python client; DASH controller status mapping.
 - done when: a test exhausts retries, sees `paused`, resumes, and the turn ends once; auth test: only `admin` can resume.

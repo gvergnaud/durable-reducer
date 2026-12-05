@@ -128,6 +128,8 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 
 - A dropped inbox poll releases ALL hosted leases of that worker name: worker names must be unique per process (two hosts sharing a name would fence each other on one blip).
 - The Python client's polls run in executor threads: cancelling the asyncio task does not drop the HTTP request; only `abort_polls` (or process death) does.
+- Docker here is OrbStack (context `orbstack`), not Docker Desktop. If the pg tests hang in `PgStore::reset` (connect) and `docker ps` hangs too, the engine is wedged: `orb stop && orb start`, then `docker start durable-pg durable-pg-standby`. Not a code bug.
+- `__retry` is a reserved timer key like `__expire`. A paused entity is out of the schedule until `/v1/resume`; commits reset its failure count, so a flaky activation that sometimes commits never pauses.
 
 ## Where things are reported
 
