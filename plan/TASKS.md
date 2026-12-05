@@ -483,14 +483,14 @@ Kairos is Paul Cacheux's Temporal server in Rust, wire-compatible with Temporal,
 - depends on: T28.
 
 ### T30 · Rust worker host: plumbing
-- status: todo
+- status: done · DR 6bd91df, DASH 762dc733bfe3. `crates/host` (leases, inbox polls, renew, commit groups, state patch, `POST /v1/commits`), `NativeHost` + `_rhost.RustHost` behind `DURABLE_RUST_HOST=1`. 9 suites green with it; DR python 43 passed. Mac, plain fsync, worker CPU/turn (median), Python host → Rust host: many_sessions (24 sessions, 1 process, 3 runs each) 205 → 191 ms (−7 %), p50 988 → 733 ms; vibebot_day (3 runs) 418 → 434 (+4 %); S3 (2 runs) 256 → 268 (+5 %), bytes/turn 111 → 155 KB. Why: each commit crosses as `json.dumps` of the whole state (0.91 s vs 0.18 s per 100 S3 turns) and the faster Rust flusher makes smaller groups (9.2 vs 7.0 commit requests/turn on S3). Cross-session batching merges little: 6 672 commits in 4 440 requests, 4 236-4 317 with one `yield_now` before a batch leaves. N = 4 worker processes not run. The state crossing is T31's job
 - goal: leases, inbox long-poll, timers, event outbox and commit batching across a worker's sessions run in Rust (tokio) inside the PyO3 module; Python handlers are called from it. One core for the Python and TS SDKs.
 - touches: DR `crates/python`, `crates/node`, a new `crates/host`; DASH `sessions.py` (thinner).
 - done when: suites green; commits per turn batched across sessions (metrics from T10); worker CPU per turn on many_sessions lower than T09's at N = 1 and 4.
 - depends on: T29.
 
 ### T31 · harness state handed Rust to Rust
-- status: todo
+- status: todo (next, after the #93480 conflicts with main)
 - goal: the harness core's checkpoint goes to the host without a Python round trip; diffs are computed in Rust; no `model_dump` on the commit path.
 - touches: DASH `agents/harness/harness/core` (binding), DR `crates/host`.
 - done when: the profile shows ~0 durable-specific Python CPU; bytes/turn unchanged or lower; suites green.
