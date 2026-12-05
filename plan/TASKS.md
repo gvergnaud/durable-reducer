@@ -317,7 +317,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T12.
 
 ### T14 · R8: idempotency kept by time
-- status: todo
+- status: done · DR (see git log, after 1023abb). `Config::idempotency_retention_ms` 24 h; `Dedup {seq, at}` (old images: a bare seq, at 0), `UpdateRecord::done_at`; pruned in apply by the record's time; `dedup_cap` / `update_retention` raised to 100 000 as memory bounds only. `idempotency.rs`: after 5 000 other requests in the hour and a restart, a retry gets the first answer; at 25 h it is a new request. Sim 3000 seeds + Pg/server green
 - goal: idempotency keys and Update results are kept for a retention time (default 24 h, the controller's retry horizon), not by count (4 096 keys per entity, 10 000 results per entity). Store `at` with each key and result; prune in apply with the record's `at`, never the wall clock, so replays agree.
 - touches: DR engine `model.rs`, `engine.rs`.
 - done when: a retry 1 h later gets the first answer; one older than the retention is a new request; simulations green.
