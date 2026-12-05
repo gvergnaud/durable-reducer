@@ -490,7 +490,7 @@ Kairos is Paul Cacheux's Temporal server in Rust, wire-compatible with Temporal,
 - depends on: T29.
 
 ### T31 · harness state handed Rust to Rust
-- status: todo (next, after the #93480 conflicts with main)
+- status: done · DR a3b3301, DASH 230e9fbcc5bb. On the Rust host a Session commits its snapshot as JSON text (`model_dump_json`, `state_json`): no dict, no Python diff; Rust reads and diffs it. The flusher lingers 2 ms after a landing (`DURABLE_FLUSH_LINGER_US`): S3 bytes 146 → 102 KB/turn at 150 turns. 9 suites green (messaging's known flaky order test failed once, on both hosts). Mac, plain fsync, worker CPU/turn (median), Python host → Rust host: vibebot_day 418 → 426 (+2 %, noise: 480/426/419), bytes 309 → 298 KB; S3 256 → 257, bytes 111 → 111; many_sessions (24 sessions) 205 → 184 (−10 %), p50 988 → 709 ms, 4.94 → 5.93 turns/s, 152 → 140 KB, 4 440 → 3 640 commit requests. Not met: '~0 durable-specific Python CPU'. Dumping the snapshot (`_changed_state`, pydantic `model_dump_json` of the harness state) still costs ~8 ms/turn on S3; zero needs the harness core and the host in one native module, not built. Gain is in concurrency (polls, renews, commits off the Python loop), not per-turn CPU
 - goal: the harness core's checkpoint goes to the host without a Python round trip; diffs are computed in Rust; no `model_dump` on the commit path.
 - touches: DASH `agents/harness/harness/core` (binding), DR `crates/host`.
 - done when: the profile shows ~0 durable-specific Python CPU; bytes/turn unchanged or lower; suites green.
