@@ -262,6 +262,11 @@ pub struct Entity {
     /// own, so a busy entity never drops another's.
     #[serde(default)]
     pub done_updates: VecDeque<String>,
+    /// This entity's Updates by id: pending, and its last `update_retention`
+    /// finished ones with their results. Kept with the entity, so a
+    /// checkpoint writes them with it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub updates: BTreeMap<String, UpdateRecord>,
 }
 
 fn first_seq() -> u64 {
@@ -288,6 +293,7 @@ impl Entity {
             events: VecDeque::new(),
             next_event_seq: 1,
             done_updates: VecDeque::new(),
+            updates: BTreeMap::new(),
         }
     }
 }
@@ -446,8 +452,11 @@ pub struct Durable {
     /// this position, in the store only. `None`: `timers` holds them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timers_beyond: Option<TimerPos>,
+    /// Images written before Updates moved into their entity: read, then
+    /// moved there on start. Always empty after.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updates: BTreeMap<String, UpdateRecord>,
-    /// Finished updates, oldest first, to bound their retention.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub done_updates: VecDeque<String>,
 }
 

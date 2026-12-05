@@ -1013,6 +1013,7 @@ pub struct UpdateBody {
 
 async fn update(State(s): State<Arc<Shared>>, Json(b): Json<UpdateBody>) -> ApiResult<UpdateReply> {
     let id = b.update_id.clone();
+    let entity = b.entity.clone();
     let first = exec(&s, move |c, now| {
         c.update(now, &b.entity, b.action, b.update_id)
     })
@@ -1020,13 +1021,14 @@ async fn update(State(s): State<Arc<Shared>>, Json(b): Json<UpdateBody>) -> ApiR
     if matches!(first, UpdateReply::Done { .. }) || b.wait_ms == 0 {
         return Ok(Json(first));
     }
-    wait_update(&s, id, b.wait_ms)
+    wait_update(&s, entity, id, b.wait_ms)
         .await
         .map(|r| Json(r.unwrap_or(first)))
 }
 
 async fn wait_update(
     s: &Arc<Shared>,
+    entity: EntityKey,
     id: String,
     wait_ms: u64,
 ) -> Result<Option<UpdateReply>, ApiError> {
@@ -1041,7 +1043,7 @@ async fn wait_update(
     let last = Arc::new(Mutex::new(None));
     let seen = last.clone();
     let done = long_poll(s, wait_ms, move |c, _| {
-        let gated = c.update_status(&id);
+        let gated = c.update_status(&entity, &id);
         let result = gated.result.map(|status| {
             let finished = matches!(status, Some(UpdateReply::Done { .. }));
             *seen.lock().unwrap() = status.clone();
@@ -1061,7 +1063,10 @@ async fn wait_update(
 }
 
 #[derive(Deserialize)]
-struct WaitQuery {
+struct UpdateQuery {
+    /// The Update's entity: ids are per entity.
+    entity_type: String,
+    entity_id: String,
     #[serde(default)]
     wait_ms: u64,
 }
@@ -1069,9 +1074,13 @@ struct WaitQuery {
 async fn update_status(
     State(s): State<Arc<Shared>>,
     Path(id): Path<String>,
-    Query(q): Query<WaitQuery>,
+    Query(q): Query<UpdateQuery>,
 ) -> Response {
-    match wait_update(&s, id, q.wait_ms).await {
+    let entity = EntityKey {
+        ty: q.entity_type,
+        id: q.entity_id,
+    };
+    match wait_update(&s, entity, id, q.wait_ms).await {
         Ok(Some(r)) => Json(r).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,

@@ -267,6 +267,13 @@ impl Engine {
             ephemeral: BTreeMap::new(),
             dirty: None,
         };
+        // An image written before Updates moved into their entity.
+        for (id, u) in std::mem::take(&mut engine.d.updates) {
+            if let Some(e) = engine.d.entities.get_mut(&u.entity) {
+                e.updates.insert(id, u);
+            }
+        }
+        engine.d.done_updates.clear();
         let keys: Vec<EntityKey> = engine.d.entities.keys().cloned().collect();
         for key in keys {
             engine.mark_ready(&key);
@@ -346,13 +353,12 @@ impl Engine {
         if update_id.is_empty() {
             return Err(EngineError::Invalid("empty update id".into()));
         }
-        if let Some(u) = self.d.updates.get(&update_id) {
-            if &u.entity != entity {
-                return Err(EngineError::Invalid(format!(
-                    "update {update_id} belongs to {}",
-                    u.entity
-                )));
-            }
+        if let Some(u) = self
+            .d
+            .entities
+            .get(entity)
+            .and_then(|e| e.updates.get(&update_id))
+        {
             return Ok(Plan::reply(update_reply(u)));
         }
         self.refuse_ended(entity)?;
@@ -383,8 +389,13 @@ impl Engine {
         }
     }
 
-    pub fn update_status(&self, update_id: &str) -> Option<UpdateReply> {
-        self.d.updates.get(update_id).map(update_reply)
+    /// An Update's state, by its entity and id (ids are per entity).
+    pub fn update_status(&self, entity: &EntityKey, update_id: &str) -> Option<UpdateReply> {
+        self.d
+            .entities
+            .get(entity)
+            .and_then(|e| e.updates.get(update_id))
+            .map(update_reply)
     }
 
     // ------------------------------------------------------------------
@@ -692,9 +703,8 @@ impl Engine {
         }
         let mut answered = BTreeSet::new();
         for r in &req.outcome.update_results {
-            let pending = self.d.updates.get(&r.update_id).is_some_and(|u| {
-                u.entity == req.entity
-                    && u.seq <= lease.through_seq
+            let pending = e.updates.get(&r.update_id).is_some_and(|u| {
+                u.seq <= lease.through_seq
                     && matches!(u.status, UpdateStatus::Pending)
             });
             if !pending || !answered.insert(r.update_id.as_str()) {
@@ -1311,8 +1321,9 @@ impl Engine {
             effects_queued: self.effect_queue.len(),
             pending_updates: self
                 .d
-                .updates
+                .entities
                 .values()
+                .flat_map(|e| e.updates.values())
                 .filter(|u| matches!(u.status, UpdateStatus::Pending))
                 .count(),
             epoch: self.d.epoch,
@@ -1373,18 +1384,24 @@ impl Engine {
 
     /// Keep the result with its entity: each entity holds its own last
     /// `update_retention`, so another entity's Updates never push it out.
-    fn finish_update(&mut self, update_id: &str, outcome: UpdateOutcome, version: u64) {
-        let Some(u) = self.d.updates.get_mut(update_id) else {
+    fn finish_update(
+        &mut self,
+        entity: &EntityKey,
+        update_id: &str,
+        outcome: UpdateOutcome,
+        version: u64,
+    ) {
+        let Some(e) = self.d.entities.get_mut(entity) else {
+            return;
+        };
+        let Some(u) = e.updates.get_mut(update_id) else {
             return;
         };
         u.status = UpdateStatus::Done { outcome, version };
-        let Some(e) = self.d.entities.get_mut(&u.entity) else {
-            return;
-        };
         e.done_updates.push_back(update_id.to_string());
         while e.done_updates.len() > self.cfg.update_retention {
             if let Some(old) = e.done_updates.pop_front() {
-                self.d.updates.remove(&old);
+                e.updates.remove(&old);
             }
         }
     }
@@ -1547,7 +1564,7 @@ impl Engine {
                     }
                 }
                 if let Some(id) = &item.update_id {
-                    self.d.updates.insert(
+                    e.updates.insert(
                         id.clone(),
                         UpdateRecord {
                             entity: entity.clone(),
@@ -1765,11 +1782,13 @@ impl Engine {
         let version = ended.version;
         e.ended = Some(ended);
         for id in pending {
-            if matches!(
-                self.d.updates.get(&id).map(|u| &u.status),
-                Some(UpdateStatus::Pending)
-            ) {
+            let pending = self.d.entities[entity]
+                .updates
+                .get(&id)
+                .is_some_and(|u| matches!(u.status, UpdateStatus::Pending));
+            if pending {
                 self.finish_update(
+                    entity,
                     &id,
                     UpdateOutcome::Err {
                         error: error.clone(),
@@ -1956,7 +1975,7 @@ impl Engine {
             );
         }
         for r in outcome.update_results {
-            self.finish_update(&r.update_id, r.outcome, version);
+            self.finish_update(&entity, &r.update_id, r.outcome, version);
         }
     }
 

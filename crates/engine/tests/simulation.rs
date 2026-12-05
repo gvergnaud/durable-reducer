@@ -1740,8 +1740,16 @@ impl<B: Backend> Sim<B> {
         // Guarantee 6: every observation of an update, across retries and
         // crashes, is the result its transition recorded durably; and when a
         // worker knows it committed that transition, it is the one it computed.
+        let entity_of = |id: &str| {
+            self.oracle
+                .deltas
+                .get(id)
+                .map(|d| d.0.clone())
+                .or_else(|| self.oracle.acked.get(id).cloned())
+                .unwrap_or_else(|| panic!("update {id} has a known entity"))
+        };
         for (id, seen) in &self.oracle.observed {
-            let Some(UpdateReply::Done { outcome: truth, .. }) = node.update_status(id) else {
+            let Some(UpdateReply::Done { outcome: truth, .. }) = node.update_status(&entity_of(id), id) else {
                 panic!("update {id} was observed done but is not done after recovery");
             };
             if let Some(computed) = self.oracle.committed_results.get(id) {
@@ -1762,7 +1770,7 @@ impl<B: Backend> Sim<B> {
         {
             if !id.contains('>') {
                 assert!(
-                    matches!(node.update_status(id), Some(UpdateReply::Done { .. })),
+                    matches!(node.update_status(&entity_of(id), id), Some(UpdateReply::Done { .. })),
                     "acknowledged update {id} is answered"
                 );
             }

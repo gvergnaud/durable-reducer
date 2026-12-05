@@ -355,10 +355,12 @@ fn each_entity_keeps_its_own_update_results_whatever_the_others_answer() {
     answer_updates(&mut core, &mut now, &quiet, &["q1"]);
     // Another entity answers many more Updates than the retention.
     answer_updates(&mut core, &mut now, &busy, &["b1", "b2", "b3", "b4", "b5"]);
-    let done = |core: &Core, id: &str| matches!(core.engine.update_status(id), Some(UpdateReply::Done { .. }));
-    assert!(done(&core, "q1"), "a retry of q1 still gets its result");
-    assert!(!done(&core, "b1") && !done(&core, "b3"));
-    assert!(done(&core, "b4") && done(&core, "b5"));
+    let done = |core: &Core, entity: &EntityKey, id: &str| {
+        matches!(core.engine.update_status(entity, id), Some(UpdateReply::Done { .. }))
+    };
+    assert!(done(&core, &quiet, "q1"), "a retry of q1 still gets its result");
+    assert!(!done(&core, &busy, "b1") && !done(&core, &busy, "b3"));
+    assert!(done(&core, &busy, "b4") && done(&core, &busy, "b5"));
 }
 
 #[test]
@@ -392,7 +394,7 @@ fn new_items_reach_the_owner_and_updates_are_answered_later() {
         .decide_commit(4, commit(&a, 1, seq, Outcome::default(), None));
     core.run(plan).unwrap();
     assert!(matches!(
-        core.engine.update_status("u1"),
+        core.engine.update_status(&session(), "u1"),
         Some(UpdateReply::Pending { .. })
     ));
     let answer = Outcome {
@@ -409,7 +411,7 @@ fn new_items_reach_the_owner_and_updates_are_answered_later() {
         .decide_commit(5, commit(&a, 2, seq, answer.clone(), None));
     core.run(plan).unwrap();
     assert!(matches!(
-        core.engine.update_status("u1"),
+        core.engine.update_status(&session(), "u1"),
         Some(UpdateReply::Done { .. })
     ));
     // An update answered twice is refused.
@@ -621,7 +623,7 @@ fn ending_fails_pending_updates_and_refuses_new_inputs() {
         .engine
         .decide_commit(2, commit(&a, 0, a.through_seq, end, Some(json!({}))));
     core.run(plan).unwrap();
-    match core.engine.update_status("u1") {
+    match core.engine.update_status(&session(), "u1") {
         Some(UpdateReply::Done {
             outcome: UpdateOutcome::Err { error },
             ..

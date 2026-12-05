@@ -238,8 +238,12 @@ impl Core {
         self.run(|e| e.decide_update(now, entity, action, update_id))
     }
 
-    pub fn update_status(&mut self, update_id: &str) -> Gated<Option<UpdateReply>> {
-        self.read(|e| e.update_status(update_id))
+    pub fn update_status(
+        &mut self,
+        entity: &EntityKey,
+        update_id: &str,
+    ) -> Gated<Option<UpdateReply>> {
+        self.read(|e| e.update_status(entity, update_id))
     }
 
     pub fn poll_activation(
@@ -552,8 +556,12 @@ impl<S: Store> Node<S> {
     ) -> Result<UpdateReply, NodeError> {
         self.exec(|c| c.update(now, entity, action, update_id))
     }
-    pub fn update_status(&mut self, update_id: &str) -> Result<Option<UpdateReply>, NodeError> {
-        self.exec(|c| c.update_status(update_id))
+    pub fn update_status(
+        &mut self,
+        entity: &EntityKey,
+        update_id: &str,
+    ) -> Result<Option<UpdateReply>, NodeError> {
+        self.exec(|c| c.update_status(entity, update_id))
     }
     pub fn poll_activation(
         &mut self,
