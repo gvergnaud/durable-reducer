@@ -167,7 +167,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 fn required_role(path: &str) -> Option<AuthRole> {
     Some(match path {
         "/v1/health" => return None,
-        "/v1/send" | "/v1/update" | "/v1/entity" => AuthRole::Client,
+        "/v1/send" | "/v1/update" | "/v1/entity" | "/v1/promises/resolve" => AuthRole::Client,
         p if p.starts_with("/v1/update/") => AuthRole::Client,
         "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" | "/v1/pause" | "/v1/builds" => {
             AuthRole::Admin
@@ -1266,6 +1266,7 @@ fn routes(shared: Arc<Shared>) -> Router {
         .route("/v1/terminate", post(terminate))
         .route("/v1/delete", post(delete))
         .route("/v1/resume", post(resume))
+        .route("/v1/promises/resolve", post(resolve_promise))
         .route("/v1/pause", post(pause))
         .route("/v1/hosted/fail", post(fail_activation))
         .route("/v1/status", post(status))
@@ -1757,6 +1758,21 @@ async fn fail_activation(State(s): State<Arc<Shared>>, Json(b): Json<FailBody>) 
 }
 
 /// Admin: a paused entity runs again from its last commit.
+/// Resolve a hosted entity's open promise (an approval answered, a webhook
+/// or an OAuth callback arrived): its value enters the inbox once.
+#[derive(Deserialize, Serialize)]
+pub struct ResolvePromiseBody {
+    pub entity: EntityKey,
+    pub promise: String,
+    #[serde(default)]
+    pub value: Value,
+}
+
+async fn resolve_promise(State(s): State<Arc<Shared>>, Json(b): Json<ResolvePromiseBody>) -> ApiResult<SendReply> {
+    ensure(&s, vec![b.entity.clone()]).await?;
+    exec(&s, move |n, now| n.resolve_promise(now, &b.entity, &b.promise, b.value)).await.map(Json)
+}
+
 async fn resume(State(s): State<Arc<Shared>>, Json(b): Json<EntityBody>) -> ApiResult<Value> {
     ensure(&s, vec![b.entity.clone()]).await?;
     exec(&s, move |n, now| n.resume(now, &b.entity)).await?;

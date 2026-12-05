@@ -173,6 +173,7 @@ class HostedContext:
         sends: Sequence[Mapping[str, Any]] = (),
         timers: Sequence[Mapping[str, Any]] = (),
         cancel_timers: Sequence[str] = (),
+        promises: Sequence[str] = (),
     ) -> int:
         """Commit one transition; durable when it returns. ``consume``: the
         last inbox seq this commit consumes (default: none more). Returns the
@@ -202,6 +203,7 @@ class HostedContext:
                 sends=sends,
                 timers=timers,
                 cancel_timers=cancel_timers,
+                promises=promises,
             )
         )
 
@@ -221,6 +223,7 @@ class HostedContext:
         sends: Sequence[Mapping[str, Any]] = (),
         timers: Sequence[Mapping[str, Any]] = (),
         cancel_timers: Sequence[str] = (),
+        promises: Sequence[str] = (),
     ) -> "asyncio.Future[int]":
         """Queue a commit now, in call order, without waiting for it: the
         future resolves with its version once it is durable (or fails as
@@ -243,6 +246,7 @@ class HostedContext:
             "sends": list(sends),
             "timers": list(timers),
             "cancel_timers": list(cancel_timers),
+            "promises": list(promises),
         }
         landed: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
         self._pending.append((change, landed))
@@ -327,6 +331,7 @@ class HostedContext:
         results: List[Dict[str, Any]] = []
         events: List[Any] = []
         sends: List[Any] = []
+        promises: List[str] = []
         state: Any = _UNCHANGED
         schema = 1
         for change in changes:
@@ -338,6 +343,7 @@ class HostedContext:
             results += [{"update_id": uid, "status": "err", "error": e} for uid, e in change["update_errors"].items()]
             events += change["events"]
             sends += change["sends"]
+            promises += change["promises"]
             if change["state"] is not _UNCHANGED:
                 state, schema = change["state"], change["schema"]
         # A group of one carries its own flags; a group of many has none (they leave alone).
@@ -353,6 +359,8 @@ class HostedContext:
             outcome["active"] = last["active"]
         if last["pin"] is not None:
             outcome["pin"] = last["pin"]
+        if promises:
+            outcome["promises"] = promises
         if last["end"] is not None:
             outcome["end"] = {"status": last["end"], "output": last["output"]}
         request: Dict[str, Any] = {

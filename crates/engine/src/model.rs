@@ -188,6 +188,12 @@ pub struct Outcome {
     /// unpin (`false`). `None`: follow `active` (active pins, idle unpins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<bool>,
+    /// Hosted entities: promises this transition opens, by name. Someone
+    /// outside (an approval, a webhook, an OAuth callback) resolves one once
+    /// with `POST /v1/promises/resolve`; its value comes back as a
+    /// `__promise__` inbox item, even while the entity is out of memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promises: Vec<String>,
 }
 
 /// Which worker builds take which hosted entities. `current`: the build new
@@ -328,7 +334,29 @@ pub struct Entity {
     /// flight stays on the build that started it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_build: Option<String>,
+    /// Promises by name: open, or resolved (with the inbox seq that carried
+    /// the value, which a second resolve answers again).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub promises: BTreeMap<String, Promise>,
 }
+
+/// A promise of a hosted entity (`Outcome::promises`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Promise {
+    pub opened_at: Millis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<PromiseResolution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromiseResolution {
+    pub at: Millis,
+    pub seq: u64,
+}
+
+/// The inbox action type that carries a resolved promise: payload
+/// `{"promise": <name>, "value": <value>}`.
+pub const PROMISE_ACTION: &str = "__promise__";
 
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
@@ -384,6 +412,7 @@ impl Entity {
             retry_wait: false,
             paused: None,
             pinned_build: None,
+            promises: BTreeMap::new(),
         }
     }
 }
@@ -689,6 +718,14 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedup_key: Option<String>,
     },
+    /// A promise of `entity` resolved: its value enters the inbox as a
+    /// `__promise__` item, in the same record.
+    PromiseResolved {
+        entity: EntityKey,
+        at: Millis,
+        name: String,
+        item: Item,
+    },
     Committed {
         entity: EntityKey,
         at: Millis,
@@ -829,6 +866,7 @@ impl Record {
             | Record::EffectCompleted { .. }
             | Record::EffectFailed { .. } => vec![],
             Record::Enqueued { entity, .. }
+            | Record::PromiseResolved { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
             | Record::ActivationFailed { entity, .. }

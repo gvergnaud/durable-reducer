@@ -21,6 +21,7 @@
 use crate::engine::{Config, Engine, EngineError, Plan, UpdateReply};
 use crate::model::*;
 use crate::store::{Lsn, Recovered, Store, StoreError};
+use serde_json::Value as Json;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum NodeError {
@@ -526,6 +527,11 @@ impl Core {
         self.run(|e| e.decide_resume(now, entity))
     }
 
+    /// Resolve an open promise: once; again, the first resolution's seq.
+    pub fn resolve_promise(&mut self, now: Millis, entity: &EntityKey, name: &str, value: Json) -> Gated<SendReply> {
+        self.run(|e| e.decide_resolve_promise(now, entity, name, value))
+    }
+
     /// Admin: stop activating an entity until it is resumed.
     pub fn pause(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Gated<()> {
         self.run(|e| e.decide_pause(now, entity, reason))
@@ -908,6 +914,17 @@ impl<S: Store> Node<S> {
     pub fn resume(&mut self, now: Millis, entity: &EntityKey) -> Result<(), NodeError> {
         self.ensure([entity])?;
         self.exec(|c| c.resume(now, entity))
+    }
+
+    pub fn resolve_promise(
+        &mut self,
+        now: Millis,
+        entity: &EntityKey,
+        name: &str,
+        value: Json,
+    ) -> Result<SendReply, NodeError> {
+        self.ensure([entity])?;
+        self.exec(|c| c.resolve_promise(now, entity, name, value))
     }
 
     pub fn pause(&mut self, now: Millis, entity: &EntityKey, reason: String) -> Result<(), NodeError> {

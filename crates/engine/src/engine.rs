@@ -488,6 +488,38 @@ impl Engine {
         ))
     }
 
+    /// Resolve an open promise of a hosted entity: its value enters the inbox
+    /// as a `__promise__` item, in the same record. Once only: resolving it
+    /// again answers the first resolution's seq, `duplicate`, and enqueues
+    /// nothing (an approval clicked twice, a webhook delivered twice).
+    pub fn decide_resolve_promise(
+        &self,
+        now: Millis,
+        entity: &EntityKey,
+        name: &str,
+        value: Json,
+    ) -> Result<Plan<SendReply>, EngineError> {
+        validate_key(entity)?;
+        let promise = self
+            .d
+            .entities
+            .get(entity)
+            .and_then(|e| e.promises.get(name))
+            .ok_or_else(|| EngineError::NotFound(format!("promise {name} of {entity}")))?;
+        if let Some(r) = &promise.resolved {
+            return Ok(Plan::reply(SendReply { seq: r.seq, duplicate: true }));
+        }
+        self.refuse_ended(entity)?;
+        let action = Action { ty: PROMISE_ACTION.into(), payload: json!({ "promise": name, "value": value }) };
+        validate_action(&action)?;
+        let seq = self.next_seq(entity);
+        let item = Item { seq, action, update_id: None, source: Source::Client };
+        Ok(Plan::with(
+            vec![Record::PromiseResolved { entity: entity.clone(), at: now, name: name.to_string(), item }],
+            SendReply { seq, duplicate: false },
+        ))
+    }
+
     fn refuse_ended(&self, entity: &EntityKey) -> Result<(), EngineError> {
         match self.d.entities.get(entity).and_then(|e| e.ended.as_ref()) {
             Some(ended) => Err(EngineError::Ended(
@@ -2116,6 +2148,7 @@ impl Engine {
             | Record::Builds { .. }
             | Record::WorkersSeen { .. } => vec![],
             Record::Enqueued { entity, .. }
+            | Record::PromiseResolved { entity, .. }
             | Record::Terminated { entity, .. }
             | Record::Expired { entity, .. }
             | Record::ActivationFailed { entity, .. }
@@ -2211,6 +2244,18 @@ impl Engine {
                     .inbox
                     .push_back(item);
                 self.journal(&entity, at, "enqueued", detail);
+                self.mark_ready(&entity);
+            }
+            Record::PromiseResolved { entity, at, name, item } => {
+                let e = self.d.entities.get_mut(&entity).expect("known entity");
+                assert_eq!(item.seq, e.next_seq, "enqueued seq must be the next one");
+                e.next_seq += 1;
+                if let Some(p) = e.promises.get_mut(&name) {
+                    p.resolved = Some(PromiseResolution { at, seq: item.seq });
+                }
+                let detail = json!({ "seq": item.seq, "promise": name });
+                e.inbox.push_back(item);
+                self.journal(&entity, at, "promise_resolved", detail);
                 self.mark_ready(&entity);
             }
             Record::Committed {
@@ -2597,6 +2642,9 @@ impl Engine {
             Some(true) => e.pinned_build = build,
             Some(false) => e.pinned_build = None,
             None => {}
+        }
+        for name in &outcome.promises {
+            e.promises.entry(name.clone()).or_insert(Promise { opened_at: at, resolved: None });
         }
         if !outcome.events.is_empty() {
             // Ephemeral events before the new durable ones are superseded.

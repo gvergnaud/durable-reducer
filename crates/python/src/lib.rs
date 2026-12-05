@@ -337,6 +337,16 @@ impl NativeClient {
     }
 
     /// Admin: run a paused entity again from its last commit.
+    /// `value` is JSON. Returns `SendReply` JSON.
+    fn resolve_promise(&self, py: Python<'_>, ty: String, id: String, promise: String, value: &str) -> PyResult<String> {
+        let value: serde_json::Value = parse("value", value)?;
+        let key = EntityKey::new(ty, id);
+        let r = py
+            .detach(|| runtime().block_on(self.inner.resolve_promise(&key, &promise, &value)))
+            .map_err(err)?;
+        Ok(to_json(&r))
+    }
+
     fn resume(&self, py: Python<'_>, ty: String, id: String) -> PyResult<()> {
         let key = EntityKey::new(ty, id);
         py.detach(|| runtime().block_on(self.inner.resume(&key)))

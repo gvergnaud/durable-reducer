@@ -166,6 +166,13 @@ class EntityHandle:
         """End the entity from outside: its pending updates fail, its owner is fenced off."""
         self._native.terminate(self.type, self.id, reason)
 
+    def resolve_promise(self, promise: str, value: Any = None) -> SendResult:
+        """Resolve the entity's open promise ``promise`` (opened by a commit's ``promises``): ``value`` enters
+        its inbox once, as a ``__promise__`` item, even while it is out of memory. Resolving it again enqueues
+        nothing and answers the first seq with ``duplicate`` True."""
+        raw = self._native.resolve_promise(self.type, self.id, promise, json.dumps(value))
+        return cast(SendResult, json.loads(raw))
+
     def read_events(
         self, after: int = 0, *, include_ephemeral: bool = False, limit: int = 1000, wait_ms: int = 0
     ) -> Dict[str, Any]:
@@ -241,6 +248,9 @@ class AsyncEntityHandle:
 
     async def terminate(self, reason: str = "") -> None:
         await self._call(self._h.terminate, reason)
+
+    async def resolve_promise(self, promise: str, value: Any = None) -> SendResult:
+        return cast(SendResult, await self._call(self._h.resolve_promise, promise, value))
 
     async def read_events(
         self, after: int = 0, *, include_ephemeral: bool = False, limit: int = 1000, wait_ms: int = 0

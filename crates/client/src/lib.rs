@@ -616,6 +616,18 @@ impl Client {
         Ok(())
     }
 
+    /// Resolve a hosted entity's open promise with `value`: it enters the
+    /// entity's inbox once (`duplicate` on a second resolve).
+    pub async fn resolve_promise(
+        &self,
+        entity: &EntityKey,
+        promise: &str,
+        value: &Value,
+    ) -> Result<SendReply, ClientError> {
+        let body = json!({ "entity": entity, "promise": promise, "value": value });
+        self.call("/v1/promises/resolve", &body, 0).await
+    }
+
     /// Admin: run a paused entity again from its last commit.
     pub async fn resume(&self, entity: &EntityKey) -> Result<(), ClientError> {
         let _: Value = self.call("/v1/resume", &json!({ "entity": entity }), 0).await?;
