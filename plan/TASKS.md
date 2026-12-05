@@ -374,7 +374,7 @@ Design: `plan/handoff/durable-v2.md`. Base on `hosted-entities`, never on `main`
 - depends on: T18.
 
 ### T20 · client shard routing + scale bench
-- status: todo
+- status: blocked · routing done (DR 9fe908e): the client reads each shard's leader from `/v1/health`, sends keyed calls straight there, re-reads the map 250 ms after a miss; polls and misses go through the endpoint, which forwards. Tests: shards and failover green. Bench (`scripts/bench-shards.sh`, 3 nodes + one Postgres + the bench on one 12-core Mac): 256 callers 1 shard 49 033 (later 45 356) acked/s, 3 shards 43 156, 8 shards 38 250; 1 024 callers 64 935 vs 59 211. Postgres sat at 25 % CPU; the servers and the bench client (3.5 cores) share the CPU, so more shards only add per-shard overhead (smaller group commits, 24 role loops). Blocked: beating 1 shard needs the nodes on separate machines (load-test-durable waits for Gabriel's go). VM many_sessions not rerun (unsharded clusters only add one health GET per 30 s per client).
 - goal: the Rust client (and through it Python and TS) sends each call to its shard's leader.
 - touches: DR `crates/client`, `crates/python`, `examples/bench.rs`.
 - done when: `examples/bench.rs` on 3 nodes and 8 shards beats 1 shard on acked sends/s at 256 callers; VM many_sessions unchanged or better.
