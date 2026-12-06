@@ -27,7 +27,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - done when: what nothing uses is deleted (TS SDK, vibebot example, classic Python workers if no test needs them), and what the simulations' classic entity still needs is kept apart from the hosted commit path; engine.rs smaller; sims 3 000 seeds green.
 
 ### K3 · a commit's patch no longer copies the whole state on the leader (moyenne)
-- status: todo
+- status: done (6 Dec) · DR fd30042. Measured on a 1.87 MB state: check_patch 1.5 ms per commit (clone 0.55 + apply + serialize 0.7) → 0.2 µs. `StatePatch::size_change` reads the size change from the stored state (commas counted per container: a sibling removed and another added caught by the property test), `Engine::state_bytes` keeps each state's length by snapshot version (volatile, filled by apply, dropped on evict/expire); a patch whose op reaches what an earlier one changed falls back to the copy. Tests: exact size over 20 000 random diffs (crates/host), the state limit holds for patches incl. the fallback (hosted.rs). Green: cargo, sims 3 000 (11/11), 9 DASH suites, DR Python 30
 - why: `check_patch` clones the state, applies the patch and serializes it to measure its size, then apply does it again: O(state) per commit, ~7 per turn, on 0.5-2 MB states.
 - done when: the patch is applied once (checked on the copy that is kept) and the state size is kept up to date instead of serialized again; a test for a patch that would pass the size limit; `cargo test --workspace` and sims green.
 
