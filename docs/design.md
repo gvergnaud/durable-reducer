@@ -293,6 +293,41 @@ lose acknowledged commits; no protocol on top can get them back.
 commits, snapshots, effects, block. `admin`: + unblock, journal. Health is
 open. TLS is terminated in front of the servers (the clients speak https).
 
+## 5c. Settings
+
+Every knob in one place, with its default. Server flags are `durable-server --flag value`; the others are
+`Config` fields set by an embedder (tests, the dev server), or the worker host's arguments.
+
+| setting | default | where | what it does |
+|---|---|---|---|
+| entity lease | 10 s | `--lease-ttl-ms`, `Config::lease_ttl_ms` | a dead owner's entities move to another worker once it expires (about a Temporal workflow task timeout) |
+| owner renewal | 3 s (Agents SDK: 1 s) | `Host(renew_wait_ms=)` | each inbox long poll renews the lease; well under the lease |
+| activation poll | 2 s (Agents SDK: 0.5 s) | `Host(poll_wait_ms=)` | how long a worker's poll for a new entity waits |
+| client retries | 30 s | `retry_for_ms` (client, host) | how long a call keeps retrying while the server is down or moving |
+| entities per worker | 1 000 | `Host(max_entities=)` | a worker stops taking entities past it |
+| commit group wait | 2 ms | `DURABLE_FLUSH_LINGER_US` (worker) | after a commit lands, the next ones queued meanwhile join one request |
+| commit batching across entities | on | `DURABLE_BATCH_COMMITS` (worker) | ready commits of many entities go in one `/v1/commits` |
+| Session unload | 60 s idle | Agents SDK `unload_idle_seconds` | an idle Session leaves the worker's memory (Continue-As-New), back from its snapshot on its next input |
+| entities on demand (eviction) | off | `Config::evict_idle_ms` (Postgres only) | an idle entity whose row is written leaves the server's memory, loaded back on its next command |
+| node leadership lease | 5 s | `--lease-ms` (cluster) | a dead leader's shards move once it expires (~1.6 s to write again after a kill -9) |
+| shards | 1 | `--shards`, `--node-index`, `--nodes` | fixed at start: no resharding |
+| checkpoint | every 50 000 records or 64 MB | `--checkpoint-every` | the WAL or Postgres log is folded into an image; a start replays from it |
+| state limit | 64 MB | `Config::max_state_bytes` | a commit whose state (or patched state) passes it is refused |
+| reducer snapshot | every 64 transitions or 1 MB of log | `--snapshot-every`, `Config::snapshot_max_log_bytes` | reducer mode: a worker hands in a snapshot instead of a longer log |
+| reducer batch | 64 items | `--max-batch` | reducer mode: inbox items per activation |
+| effects per commit | 1 024 | `Config::max_effects_per_commit` | reducer mode |
+| idempotency | 24 h | `Config::idempotency_retention_ms` | a send's idempotency key and an Update's result answer retries within it |
+| dedup / Update results kept | 100 000 per entity | `Config::dedup_cap`, `Config::update_retention` | memory bounds under the 24 h |
+| ended entity retention | 30 d | `Config::ended_retention_ms` | an ended entity's result, events and Update results, then an `Expired` record deletes it |
+| durable events kept | 100 000 per entity | `Config::event_retention` | the oldest go first, read or not (readers trim before) |
+| ephemeral events kept | 10 000 per entity | `Config::ephemeral_retention` | in memory only, lost on restart by design |
+| timers in memory | all | `--timer-window` (Postgres) | keep only the earliest N pending timers in memory, page the rest from the store |
+| failed activations before pause | 10, from 1 s doubling to 1 min | `Config::max_activation_failures`, `Config::retry_base_ms` | then an admin resumes or cancels the entity |
+| journal | 256 entries per entity | `Config::journal_cap` | debugging history (`journal`) |
+| worker registry write | every 60 s | `SEEN_RECORD_EVERY_MS` | a deployment's last poll is recorded at most this often |
+| fsync | on | `DURABLE_FSYNC` | off only for benchmarks |
+| auth | none | `--auth-file`, `DURABLE_AUTH_TOKENS`; clients `DURABLE_TOKEN` | client, worker and admin roles |
+
 ## 6. Guarantees
 
 1. An acknowledged `send`/`update` is never lost, even on power loss.
@@ -370,6 +405,13 @@ guarantee is checked by the simulations' invariants (section 7).
   failover costs up to one lease plus the catch-up.
 - An entity runs one transition at a time; throughput per entity is bounded by
   the round trip worker ↔ server (batching helps).
+- A hosted entity's code is not replayed: what it awaits in memory stays in
+  memory. In the Agents SDK, `agents.sleep()` in the agent loop is a server
+  timer (the Session leaves memory, its timer brings it back on any worker);
+  but a sleep inside a tool, a hook or user code in the sandbox is a plain wait
+  in the worker: the Session stays loaded until it ends, and a crash runs that
+  step again. Taking it out of memory would need replaying the step; accepted
+  for now, as long waits belong in the agent loop.
 
 ## 10. Status: production ready, and what that means here
 
