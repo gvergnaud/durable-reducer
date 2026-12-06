@@ -12,6 +12,45 @@ Repos (paths in MEMORY.md): **DR** = durable-reducer, branch `hosted-entities`. 
 
 Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from Restate" rows R1 to R10), #93480's gap list (G1 to G9), and the handoffs in `plan/handoff/`.
 
+## Phase K: technical debt (6 Dec, Gabriel: "fixons les elements les plus prioritaire de la dette technique pour que le code soit clean")
+
+From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No new feature: delete dead code rather than stack on it. Each step ends with the 9 DASH suites, the simulations on 3 000 seeds, `cargo test --workspace` and the DR Python tests green. Ordered by gravity, then by what unblocks the rest (durable-arch: consolidate first: Rust host by default, pure reducer out of the hot path, hosted-entities merged into main). Tests 1-3 of the page (failover at 5-10 k Sessions, slow Postgres, snapshots across builds) are not asked for now.
+
+### K1 · one worker host: Rust by default, the Python host deleted (moyenne)
+- status: todo
+- why: the same protocol written twice (Python `_hosted.py` + `_patch.py`, Rust `crates/host` + `patch.rs`), two state diffs; 1 messaging test red on Rust. Rust wins with several Sessions per process, the prod case (24 Sessions: −10 % worker CPU, −28 % p50).
+- done when: the messaging test green on Rust; `Host` is the Rust host with no switch (`DURABLE_RUST_HOST` gone); the Python host loop and its Python diff deleted; DASH `sessions.py` keeps one path; 9 suites + DR Python tests green.
+
+### K2 · the pure reducer model out of the hot path (moyenne)
+- status: todo
+- why: the Agents SDK uses only hosted entities; reducer mode (effects, rehydrate + replay, outcome hashes, TS SDK, vibebot example) weighs on `engine.rs` (2 914 lines), the simulation and the tests.
+- done when: what nothing uses is deleted (TS SDK, vibebot example, classic Python workers if no test needs them), and what the simulations' classic entity still needs is kept apart from the hosted commit path; engine.rs smaller; sims 3 000 seeds green.
+
+### K3 · a commit's patch no longer copies the whole state on the leader (moyenne)
+- status: todo
+- why: `check_patch` clones the state, applies the patch and serializes it to measure its size, then apply does it again: O(state) per commit, ~7 per turn, on 0.5-2 MB states.
+- done when: the patch is applied once (checked on the copy that is kept) and the state size is kept up to date instead of serialized again; a test for a patch that would pass the size limit; `cargo test --workspace` and sims green.
+
+### K4 · snapshots read across builds (moyenne à haute)
+- status: todo, waits on a decision: the page's fix is test 3, not asked for now. The hosted mode has no schema number or migration (reducer mode has).
+
+### K5 · shard count fixed at start (moyenne)
+- status: todo, waits on test 7 (cost of a shard at S = 1, 16, 64), not asked for now: no code change, choose S before prod.
+
+### K6 · hosted-entities merged into main (basse)
+- status: todo, after K1-K3 so main gets the cleaned code
+- done when: DR `main` = `hosted-entities` (fast-forward or merge), CI/tests green on main, MEMORY.md says main.
+
+### K7 · one table of the settings in docs/design.md (basse)
+- status: todo
+- done when: lease 10 s, renew 3 s, group wait 2 ms, unload 60 s, eviction, checkpoints, retention 30 d, idempotency 24 h... each with its flag/env and default, in one table.
+
+### K8 · `agents.sleep` in sandbox user code stays in memory (basse)
+- status: todo · accept and document (docs/design.md, the Agents SDK durable doc).
+
+### K9 · bench code (Restate and Kairos gateways) in #93480's branch (basse)
+- status: todo · not to merge: say it in #93480 and keep it out of any product PR.
+
 ## Already done (for the record)
 
 | what | commit | result |
