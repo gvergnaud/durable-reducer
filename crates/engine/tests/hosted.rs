@@ -224,6 +224,46 @@ fn a_state_patch_that_does_not_apply_is_refused_and_records_nothing() {
     assert_eq!(core.engine.status(&session()).unwrap().version, 1);
 }
 
+/// The state limit holds for a patched commit, read from its size change, as for a whole state: after
+/// commits that leave the state just under the limit, the one that would pass it is refused and records
+/// nothing; a patch whose operations reach what an earlier one changed is checked on a copy.
+#[test]
+fn a_patch_that_would_pass_the_state_limit_is_refused() {
+    let limit = 200;
+    let mut core = Core {
+        engine: Engine::new(Durable::default(), Config { max_state_bytes: limit, ..Config::default() }),
+        records: vec![],
+    };
+    let plan = core.engine.decide_send(0, &session(), act("start"), Some("start".into()));
+    core.run(plan).unwrap();
+    let a = core.engine.poll_hosted_activation(0, "w1", &["session".into()]).expect("activation");
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"log": []}))));
+    core.run(plan).unwrap();
+    let stored = |core: &Core| serde_json::to_vec(&core.engine.entity_view(&session()).unwrap().snapshot.unwrap().state).unwrap().len();
+    let mut version = 1;
+    let item = json!("x".repeat(40));
+    while stored(&core) + 43 <= limit {
+        let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "append", "path": ["log"], "values": [item]}])));
+        version = core.run(plan).unwrap().version;
+    }
+    let records = core.records.len();
+    let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "append", "path": ["log"], "values": [item]}])));
+    assert!(matches!(core.run(plan), Err(EngineError::TooLarge(_))), "one more item passes the limit");
+    // Set a key, then append to it: the second reaches what the first changed.
+    let plan = core.engine.decide_commit(
+        version + 1,
+        patched(&a, version, json!([{"op": "set", "path": ["log"], "value": []}, {"op": "append", "path": ["log"], "values": ["y".repeat(300)]}])),
+    );
+    assert!(matches!(core.run(plan), Err(EngineError::TooLarge(_))), "checked on a copy");
+    assert_eq!(core.records.len(), records);
+    let plan = core.engine.decide_commit(
+        version + 1,
+        patched(&a, version, json!([{"op": "set", "path": ["log"], "value": []}, {"op": "append", "path": ["log"], "values": [1]}])),
+    );
+    core.run(plan).unwrap();
+    assert_eq!(core.engine.entity_view(&session()).unwrap().snapshot.unwrap().state, json!({"log": [1]}));
+}
+
 fn start_core() -> (Core, Activation) {
     let mut core = Core::new();
     let plan = core

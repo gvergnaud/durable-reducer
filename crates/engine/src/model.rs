@@ -1037,6 +1037,182 @@ impl StatePatch {
     }
 }
 
+impl StatePatch {
+    /// How many bytes the operations add to `state`'s compact JSON (negative: remove), read from `state`
+    /// without changing it; `state_bytes` is its current length. Fails as `apply` fails. `None` when an
+    /// operation reaches what an earlier one changed: only applying them in order tells then.
+    pub fn size_change(&self, state: &Json, state_bytes: usize) -> Result<Option<i64>, String> {
+        if !self.reads_only_untouched() {
+            return Ok(None);
+        }
+        // Bytes of the members themselves, then the commas between them: the members an object or a list
+        // gains or loses, counted per container, so ops on siblings add up (a key removed, another added).
+        let mut change: i64 = 0;
+        let mut members: BTreeMap<String, (usize, i64)> = BTreeMap::new();
+        let mut count = |path: &[Json], now: usize, delta: i64| {
+            let key = serde_json::to_string(path).expect("a path serializes");
+            members.entry(key).or_insert((now, 0)).1 += delta;
+        };
+        for op in &self.ops {
+            change += match op {
+                PatchOp::Set { path, value } => match path.split_last() {
+                    None => len(value) - state_bytes as i64,
+                    Some((last, parent)) => match (walk_ref(state, parent)?, last) {
+                        (Json::Object(map), Json::String(key)) => match map.get(key) {
+                            Some(old) => len(value) - len(old),
+                            None => {
+                                count(parent, map.len(), 1);
+                                entry_len(key, value)
+                            }
+                        },
+                        (Json::Array(items), Json::Number(n)) => {
+                            let old = n
+                                .as_u64()
+                                .and_then(|i| items.get(i as usize))
+                                .ok_or_else(|| format!("no item {n} to set"))?;
+                            len(value) - len(old)
+                        }
+                        _ => return Err(format!("cannot set {last} here")),
+                    },
+                },
+                PatchOp::Append { path, values } => match walk_ref(state, path)? {
+                    Json::Array(items) => {
+                        count(path, items.len(), values.len() as i64);
+                        values.iter().map(len).sum::<i64>()
+                    }
+                    _ => return Err("append needs an array".into()),
+                },
+                PatchOp::Remove { path } => match path.split_last() {
+                    Some((Json::String(key), parent)) => match walk_ref(state, parent)? {
+                        Json::Object(map) => match map.get(key) {
+                            Some(old) => {
+                                count(parent, map.len(), -1);
+                                -entry_len(key, old)
+                            }
+                            None => 0,
+                        },
+                        _ => return Err("remove needs an object".into()),
+                    },
+                    _ => return Err("remove needs an object key".into()),
+                },
+                PatchOp::Splice { path, at, delete, insert } => match (walk_ref(state, path)?, insert) {
+                    (Json::Array(items), Json::Array(values)) => {
+                        let end = at
+                            .checked_add(*delete)
+                            .filter(|end| *end <= items.len())
+                            .ok_or("splice deletes past the end")?;
+                        count(path, items.len(), values.len() as i64 - *delete as i64);
+                        values.iter().map(len).sum::<i64>() - items[*at..end].iter().map(len).sum::<i64>()
+                    }
+                    (Json::String(text), Json::String(insert)) => {
+                        let byte = |chars: usize| {
+                            text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).nth(chars)
+                        };
+                        let start = byte(*at).ok_or("splice starts past the end")?;
+                        let end = at.checked_add(*delete).and_then(byte).ok_or("splice deletes past the end")?;
+                        text_len(insert) - text_len(&text[start..end])
+                    }
+                    _ => return Err("splice needs a string and text, or an array and items".into()),
+                },
+            };
+        }
+        for (now, delta) in members.into_values() {
+            let after = usize::try_from(now as i64 + delta).map_err(|_| "a container loses more members than it has")?;
+            change += commas(after) - commas(now);
+        }
+        Ok(Some(change))
+    }
+
+    /// Whether each operation reads only what the earlier ones left as it was: none of them changed the
+    /// operation's place or a place above it, and an operation on a list or an object does not cover what an
+    /// earlier one changed inside it, but for items appended, or spliced after the items changed. The state
+    /// diff writes its patches so.
+    fn reads_only_untouched(&self) -> bool {
+        const MAX_OPS: usize = 256;
+        if self.ops.len() > MAX_OPS {
+            return false;
+        }
+        self.ops.iter().enumerate().all(|(k, later)| {
+            self.ops[..k].iter().all(|earlier| {
+                let (before, after) = (earlier.path(), later.path());
+                if after.starts_with(before) {
+                    return false;
+                }
+                if !before.starts_with(after) {
+                    return true;
+                }
+                match later {
+                    PatchOp::Append { .. } => true,
+                    PatchOp::Splice { at, .. } => {
+                        before[after.len()].as_u64().is_some_and(|index| (index as usize) < *at)
+                    }
+                    _ => false,
+                }
+            })
+        })
+    }
+}
+
+impl PatchOp {
+    fn path(&self) -> &[Json] {
+        match self {
+            PatchOp::Set { path, .. }
+            | PatchOp::Append { path, .. }
+            | PatchOp::Remove { path }
+            | PatchOp::Splice { path, .. } => path,
+        }
+    }
+}
+
+/// The length of `value` as compact JSON, as `serde_json::to_vec` writes it, without the buffer.
+pub fn json_len(value: &Json) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("a JSON value serializes");
+    count.0
+}
+
+fn len(value: &Json) -> i64 {
+    json_len(value) as i64
+}
+
+/// A string's characters as JSON writes them (escaped), without the quotes.
+fn text_len(text: &str) -> i64 {
+    len(&Json::String(text.to_owned())) - 2
+}
+
+/// `"key":value` in an object.
+fn entry_len(key: &str, value: &Json) -> i64 {
+    text_len(key) + 3 + len(value)
+}
+
+fn commas(items: usize) -> i64 {
+    items.saturating_sub(1) as i64
+}
+
+fn walk_ref<'a>(mut at: &'a Json, path: &[Json]) -> Result<&'a Json, String> {
+    for key in path {
+        at = match (at, key) {
+            (Json::Object(map), Json::String(k)) => map.get(k).ok_or_else(|| format!("no key {k}"))?,
+            (Json::Array(items), Json::Number(n)) => n
+                .as_u64()
+                .and_then(|i| items.get(i as usize))
+                .ok_or_else(|| format!("no item {n}"))?,
+            (_, k) => return Err(format!("cannot step into {k}")),
+        };
+    }
+    Ok(at)
+}
+
 fn walk<'a>(mut at: &'a mut Json, path: &[Json]) -> Result<&'a mut Json, String> {
     for key in path {
         at = match (at, key) {

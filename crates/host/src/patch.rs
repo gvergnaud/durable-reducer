@@ -157,6 +157,88 @@ mod tests {
         roundtrip(json!(1), json!("now a string"));
     }
 
+    /// Over random states and random changes to them: the server reads each patch's size change from the old
+    /// state alone (no copy, no serialization of the whole state), and it is the exact change of the compact
+    /// JSON length.
+    #[test]
+    fn the_server_reads_every_patch_size_change_exactly_from_the_old_state() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n.max(1)
+        };
+        fn value(next: &mut impl FnMut(u64) -> u64, depth: u32) -> Value {
+            match next(if depth > 2 { 4 } else { 6 }) {
+                0 => Value::Null,
+                1 => json!(next(1000)),
+                2 => json!(format!("é\"\n{}", "t".repeat(next(80) as usize))),
+                3 => json!(next(2) == 0),
+                4 => Value::Array((0..next(5)).map(|_| value(next, depth + 1)).collect()),
+                _ => Value::Object((0..next(5)).map(|i| (format!("k{i}"), value(next, depth + 1))).collect()),
+            }
+        }
+        fn mutate(next: &mut impl FnMut(u64) -> u64, v: &Value, depth: u32) -> Value {
+            match v {
+                Value::Object(map) if next(4) != 0 => {
+                    let mut map = map.clone();
+                    for key in map.keys().cloned().collect::<Vec<_>>() {
+                        match next(5) {
+                            0 => {
+                                map.remove(&key);
+                            }
+                            1 => {
+                                let changed = mutate(next, &map[&key], depth + 1);
+                                map.insert(key, changed);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if next(3) == 0 {
+                        map.insert(format!("new{}", next(9)), value(next, depth + 1));
+                    }
+                    Value::Object(map)
+                }
+                Value::Array(items) if next(4) != 0 => {
+                    let mut items: Vec<Value> = items.iter().map(|i| if next(4) == 0 { mutate(next, i, depth + 1) } else { i.clone() }).collect();
+                    match next(4) {
+                        0 => items.push(value(next, depth + 1)),
+                        1 if !items.is_empty() => {
+                            let at = next(items.len() as u64) as usize;
+                            items.remove(at);
+                        }
+                        2 => {
+                            let at = next(items.len() as u64 + 1) as usize;
+                            items.insert(at, value(next, depth + 1));
+                        }
+                        _ => {}
+                    }
+                    Value::Array(items)
+                }
+                Value::String(text) if next(2) == 0 => {
+                    let chars: Vec<char> = text.chars().collect();
+                    let at = next(chars.len() as u64 + 1) as usize;
+                    let mut changed: String = chars[..at].iter().collect();
+                    changed.push_str(&"ü\\".repeat(next(4) as usize));
+                    changed.extend(chars[(at + next(3) as usize).min(chars.len())..].iter());
+                    json!(changed + &"s".repeat(SPLICE_MIN_CHARS))
+                }
+                _ => value(next, depth),
+            }
+        }
+        let len = |v: &Value| serde_json::to_vec(v).unwrap().len() as i64;
+        for _ in 0..20_000 {
+            let old = value(&mut next, 0);
+            let new = mutate(&mut next, &old, 0);
+            let ops = roundtrip(old.clone(), new.clone());
+            let change = StatePatch { schema: 1, ops: ops.clone() }
+                .size_change(&old, len(&old) as usize)
+                .expect("applies");
+            assert_eq!(change, Some(len(&new) - len(&old)), "{old} -> {new}: {ops:?}");
+        }
+    }
+
     #[test]
     fn a_long_string_sends_its_changed_part_in_characters() {
         let old = "é".repeat(1500) + "end";

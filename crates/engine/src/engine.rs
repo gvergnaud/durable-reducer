@@ -299,6 +299,9 @@ pub struct Engine {
     evict_wants_checkpoint: bool,
     /// Entities expired since the last checkpoint: their rows go.
     deleted: BTreeSet<EntityKey>,
+    /// Each hosted entity's state length as compact JSON, as of a snapshot version: a patched commit is
+    /// checked against the state limit by its size change, not by serializing the whole state again.
+    state_bytes: BTreeMap<EntityKey, (u64, usize)>,
 }
 
 /// What a checkpoint writes: the whole image, or (stores that keep one row
@@ -370,6 +373,7 @@ impl Engine {
             evict_gen: 0,
             evict_wants_checkpoint: false,
             deleted: BTreeSet::new(),
+            state_bytes: BTreeMap::new(),
         };
         // An image written before Updates moved into their entity.
         for (id, u) in std::mem::take(&mut engine.d.updates) {
@@ -937,9 +941,7 @@ impl Engine {
         let version = e.version + 1;
         let snapshot = match req.state {
             Some(blob) => {
-                let size = serde_json::to_vec(&blob.state)
-                    .map(|v| v.len())
-                    .unwrap_or(usize::MAX);
+                let size = json_len(&blob.state);
                 if size > self.cfg.max_state_bytes {
                     return Err(EngineError::TooLarge(format!("state is {size} bytes")));
                 }
@@ -1036,7 +1038,7 @@ impl Engine {
             ));
         }
         if let Some(patch) = &req.state_patch {
-            self.check_patch(e, patch)?;
+            self.check_patch(&req.entity, e, patch)?;
         }
         let snapshot = self.snapshot_of(version, req.state)?;
         let expire_at = self.expire_at(now, req.outcome.end.is_some());
@@ -1098,16 +1100,27 @@ impl Engine {
     }
 
     /// Refuse a patch that does not apply to the stored state, or whose result
-    /// is over the state limit: its record must apply on every replay.
-    fn check_patch(&self, e: &Entity, patch: &StatePatch) -> Result<(), EngineError> {
+    /// is over the state limit: its record must apply on every replay. Read
+    /// from the stored state, with its length kept up to date (`state_bytes`):
+    /// a large state is neither copied nor serialized again per commit.
+    fn check_patch(&self, key: &EntityKey, e: &Entity, patch: &StatePatch) -> Result<(), EngineError> {
         let base = e.snapshot.as_ref().ok_or_else(|| {
             EngineError::Invalid("a state patch needs a stored state to apply to".into())
         })?;
-        let mut state = base.state.clone();
-        patch
-            .apply(&mut state)
-            .map_err(|why| EngineError::Invalid(format!("state patch does not apply: {why}")))?;
-        let size = serde_json::to_vec(&state).map_or(usize::MAX, |v| v.len());
+        let invalid = |why: String| EngineError::Invalid(format!("state patch does not apply: {why}"));
+        let base_bytes = match self.state_bytes.get(key) {
+            Some((version, bytes)) if *version == base.version => *bytes,
+            _ => json_len(&base.state),
+        };
+        let size = match patch.size_change(&base.state, base_bytes).map_err(invalid)? {
+            Some(change) => usize::try_from(base_bytes as i64 + change).unwrap_or(usize::MAX),
+            None => {
+                // An operation reaches what an earlier one changed: apply them to a copy.
+                let mut state = base.state.clone();
+                patch.apply(&mut state).map_err(invalid)?;
+                json_len(&state)
+            }
+        };
         if size > self.cfg.max_state_bytes {
             return Err(EngineError::TooLarge(format!("state is {size} bytes")));
         }
@@ -1121,9 +1134,7 @@ impl Engine {
     ) -> Result<Option<Snapshot>, EngineError> {
         match state {
             Some(blob) => {
-                let size = serde_json::to_vec(&blob.state)
-                    .map(|v| v.len())
-                    .unwrap_or(usize::MAX);
+                let size = json_len(&blob.state);
                 if size > self.cfg.max_state_bytes {
                     return Err(EngineError::TooLarge(format!("state is {size} bytes")));
                 }
@@ -1233,6 +1244,7 @@ impl Engine {
         self.d.entities.remove(entity);
         self.leases.remove(entity);
         self.ephemeral.remove(entity);
+        self.state_bytes.remove(entity);
         self.evicted.remove(entity);
         self.recent.remove(entity);
         if self.in_ready.remove(entity) {
@@ -1448,9 +1460,7 @@ impl Engine {
         if e.snapshot.as_ref().is_some_and(|s| s.version >= version) || version == 0 {
             return Ok(Plan::reply(false));
         }
-        let size = serde_json::to_vec(&blob.state)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
+        let size = json_len(&blob.state);
         if size > self.cfg.max_state_bytes {
             return Err(EngineError::TooLarge(format!("state is {size} bytes")));
         }
@@ -2129,6 +2139,7 @@ impl Engine {
         for k in &idle_keys {
             self.d.entities.remove(k);
             self.ephemeral.remove(k);
+            self.state_bytes.remove(k);
             self.evicted.insert(k.clone());
         }
         if !idle_keys.is_empty() {
@@ -2611,19 +2622,35 @@ impl Engine {
         e.version = version;
         e.last_commit_token = Some(token);
         e.failures = 0;
+        let full_state = snapshot.is_some();
         if let Some(s) = snapshot {
             e.snapshot = Some(s);
             e.log.clear();
             e.log_bytes = 0;
         }
+        let mut bytes = None;
         if let Some(patch) = patch {
             // Checked when decided: a recorded patch always applies.
             let s = e.snapshot.as_mut().expect("a patch applies to a stored state");
+            let known = match self.state_bytes.get(&entity) {
+                Some((at, len)) if *at == s.version => Some(*len),
+                _ => None,
+            };
+            let change = known.and_then(|len| {
+                let change = patch.size_change(&s.state, len).ok().flatten()?;
+                usize::try_from(len as i64 + change).ok()
+            });
             patch
                 .apply(&mut s.state)
                 .expect("a recorded state patch applies");
             s.version = version;
             s.schema = patch.schema;
+            bytes = Some(change.unwrap_or_else(|| json_len(&s.state)));
+        } else if full_state {
+            bytes = e.snapshot.as_ref().map(|s| json_len(&s.state));
+        }
+        if let Some(len) = bytes {
+            self.state_bytes.insert(entity.clone(), (version, len));
         }
         for data in outcome.events.iter().cloned() {
             let seq = e.next_event_seq;
