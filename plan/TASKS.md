@@ -30,7 +30,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - done when: the patch is applied once (checked on the copy that is kept) and the state size is kept up to date instead of serialized again; a test for a patch that would pass the size limit; `cargo test --workspace` and sims green.
 
 ### K10 · a crashed listen-mailbox owner's successor times out (found in K1, pre-existing)
-- status: todo
+- status: done (6 Dec) · DASH 2122dec218c8. Cause: a worker stop (or hand-off, lost lease) cancelled the Session's run, which the listen mailbox took for a workflow cancel: it ended and awaited the close of its in-process session on a lease it no longer held, so `stop` hung and the next owner got LeaseLost. Fix as Temporal's eviction: `AsyncioSessionExecution.evict()` + `RunEvicted(BaseException)`, raised by every wait/persist of an evicted run; `_HostedSession.serve` evicts a run still running when it lets go. File 7/7 ×3 (19 s, was 90 s timeout), 9 DASH suites green, harness test_durable_waits 7/7.
 - found: `agents_sdk/tests/worker/test_listen_mailbox_durable.py::test_a_crashed_owner_hands_the_handled_events_and_the_state_to_the_next_one` fails on bfc0b19 with both hosts (Python 30 s, Rust 90 s) and after K1: a TimeoutError in the test, then `LeaseLost: stale_lease` when the new worker closes its local session. 6/7 of the file pass.
 - done when: cause named and fixed at the root; the file 7/7 three times.
 
