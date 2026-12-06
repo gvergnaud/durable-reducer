@@ -5,6 +5,12 @@
 //! restarting) are retried with backoff until `retry_for` passes:
 //! sends carry an idempotency key (generated if absent), updates an update id,
 //! commits a fencing token, effect completions an effect id.
+//!
+//! Shards: a cluster that runs several (`/v1/health` lists them) gets each
+//! call that names an entity sent to that entity's shard leader directly,
+//! from a map read once and refreshed when a leader stops answering. Calls
+//! with no entity (polls), and any call while the map is stale, go to the
+//! current endpoint, which forwards them.
 
 use durable_engine::*;
 use rand::Rng;
@@ -12,8 +18,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ClientError {
@@ -51,6 +57,37 @@ pub struct Client {
     current: Arc<AtomicUsize>,
     token: Option<String>,
     pub retry_for: Duration,
+    /// Shards: who leads each, shared by clones.
+    shards: Arc<Mutex<ShardMap>>,
+    /// Build pinning: this worker's build, sent with its hosted polls.
+    build: Option<String>,
+    /// Worker registry: this worker's deployment, sent with every poll.
+    deployment: Option<String>,
+}
+
+/// The cluster's shards as last read from `/v1/health`.
+#[derive(Default)]
+struct ShardMap {
+    /// When it was read; `None`: never, or invalidated.
+    read_at: Option<Instant>,
+    /// Each shard's leader URL (empty: one shard, no routing).
+    leaders: Vec<Option<String>>,
+}
+
+/// Re-read the map at most this often: a failover takes about a lease.
+const SHARD_MAP_TTL: Duration = Duration::from_secs(30);
+const SHARD_MAP_RETRY: Duration = Duration::from_millis(250);
+
+/// The entity a call names (`entity`, or an effect id `type/id/version/i`).
+fn entity_of(body: &Value) -> Option<EntityKey> {
+    if let Some(e) = body.get("entity") {
+        return serde_json::from_value(e.clone()).ok();
+    }
+    let id = body.get("effect_id")?.as_str()?;
+    let mut parts = id.rsplitn(3, '/');
+    let (_, _, key) = (parts.next()?, parts.next()?, parts.next()?);
+    let (ty, id) = key.split_once('/')?;
+    Some(EntityKey::new(ty, id))
 }
 
 pub fn random_id() -> String {
@@ -99,7 +136,37 @@ impl Client {
                 .ok()
                 .filter(|t| !t.is_empty()),
             retry_for: Duration::from_secs(30),
+            shards: Arc::default(),
+            build: None,
+            deployment: None,
         }
+    }
+
+    /// Announce `deployment` with every poll, for the worker registry: the
+    /// server then answers `deployment_liveness` for it.
+    pub fn with_deployment(mut self, deployment: Option<String>) -> Self {
+        self.deployment = deployment.filter(|d| !d.is_empty());
+        self
+    }
+
+    fn poll_body(&self, worker: &str, types: &[String], wait_ms: u64) -> Value {
+        let mut body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        if let Some(d) = &self.deployment {
+            body["deployment"] = json!(d);
+        }
+        body
+    }
+
+    /// Whether workers of `deployment` poll the cluster (and when they last did).
+    pub async fn deployment_liveness(&self, deployment: &str) -> Result<Liveness, ClientError> {
+        self.call("/v1/workers/liveness", &json!({ "deployment": deployment }), 0).await
+    }
+
+    /// Announce `build` with every hosted poll: this worker then takes only
+    /// the hosted entities routed to that build (see `/v1/builds`).
+    pub fn with_build(mut self, build: Option<String>) -> Self {
+        self.build = build.filter(|b| !b.is_empty());
+        self
     }
 
     pub fn with_retry_for(mut self, d: Duration) -> Self {
@@ -129,6 +196,49 @@ impl Client {
             .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// The leader of `entity`'s shard, when the cluster is sharded and the
+    /// map knows it. Reads the map when it is missing or old.
+    async fn shard_leader(&self, entity: &EntityKey) -> Option<String> {
+        let fresh = |m: &ShardMap, ttl| m.read_at.is_some_and(|t| t.elapsed() < ttl);
+        {
+            let m = self.shards.lock().unwrap();
+            if fresh(&m, SHARD_MAP_TTL) {
+                return self.leader_in(&m, entity);
+            }
+        }
+        let leaders = match self.health().await {
+            Ok(h) => h["shards"]
+                .as_array()
+                .map(|shards| {
+                    shards
+                        .iter()
+                        .map(|s| s["leader"].as_str().map(normalize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let mut m = self.shards.lock().unwrap();
+        m.leaders = leaders;
+        m.read_at = Some(Instant::now());
+        self.leader_in(&m, entity)
+    }
+
+    fn leader_in(&self, m: &ShardMap, entity: &EntityKey) -> Option<String> {
+        if m.leaders.len() <= 1 {
+            return None;
+        }
+        m.leaders[shard_of(entity, m.leaders.len())].clone()
+    }
+
+    /// A shard leader did not answer as one: read the map again soon.
+    fn shard_map_stale(&self) {
+        let mut m = self.shards.lock().unwrap();
+        if m.leaders.len() > 1 {
+            m.read_at = Some(Instant::now() - SHARD_MAP_TTL + SHARD_MAP_RETRY);
+        }
+    }
+
     async fn call<B: Serialize, R: DeserializeOwned>(
         &self,
         path: &str,
@@ -137,7 +247,19 @@ impl Client {
     ) -> Result<R, ClientError> {
         let deadline = tokio::time::Instant::now() + self.retry_for;
         let mut backoff = Duration::from_millis(25);
+        let entity = serde_json::to_value(body).ok().as_ref().and_then(entity_of);
         loop {
+            // Sharded: straight to the entity's shard leader when known.
+            if let Some(leader) = match &entity {
+                Some(e) => self.shard_leader(e).await,
+                None => None,
+            } {
+                match self.post::<B, R>(&leader, path, body, wait_ms).await {
+                    Ok(Some(r)) => return r,
+                    // Not answering as the leader: back to the endpoints.
+                    Ok(None) | Err(_) => self.shard_map_stale(),
+                }
+            }
             let (i, base) = self.base();
             let mut req = self
                 .http
@@ -199,6 +321,46 @@ impl Client {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }
+    }
+
+    /// One try at `base`: `Some` when it answered for good (success or a
+    /// refusal), `None` when it is not the leader or is down.
+    async fn post<B: Serialize, R: DeserializeOwned>(
+        &self,
+        base: &str,
+        path: &str,
+        body: &B,
+        wait_ms: u64,
+    ) -> Result<Option<Result<R, ClientError>>, reqwest::Error> {
+        let mut req = self
+            .http
+            .post(format!("{base}{path}"))
+            .timeout(Duration::from_millis(wait_ms + 10_000))
+            .json(body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let r = req.send().await?;
+        let status = r.status().as_u16();
+        if r.status().is_success() {
+            return Ok(Some(r.json::<R>().await.map_err(|e| ClientError::Protocol(e.to_string()))));
+        }
+        if status == 503 || status == 421 {
+            return Ok(None);
+        }
+        let text = r.text().await.unwrap_or_default();
+        Ok(Some(Err(match serde_json::from_str::<ErrorBody>(&text) {
+            Ok(b) => ClientError::Rejected {
+                status,
+                code: b.error.code,
+                message: b.error.message,
+            },
+            Err(_) => ClientError::Rejected {
+                status,
+                code: "http".into(),
+                message: text,
+            },
+        })))
     }
 
     pub async fn health(&self) -> Result<Value, ClientError> {
@@ -275,7 +437,7 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<Activation>, ClientError> {
-        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let body = self.poll_body(worker, types, wait_ms);
         self.call("/v1/activations/poll", &body, wait_ms).await
     }
 
@@ -286,6 +448,30 @@ impl Client {
 
     pub async fn commit(&self, req: &CommitRequest) -> Result<CommitReply, ClientError> {
         self.call("/v1/commit", req, 0).await
+    }
+
+    /// Commits of many entities in one request (`/v1/commits`), each accepted or refused on its own, in
+    /// order; a reply as a whole is durable when it returns.
+    pub async fn commit_batch(
+        &self,
+        reqs: &[CommitRequest],
+    ) -> Result<Vec<Result<CommitReply, ClientError>>, ClientError> {
+        let v: Value = self.call("/v1/commits", &json!({ "commits": reqs }), 0).await?;
+        let results = v["results"]
+            .as_array()
+            .ok_or_else(|| ClientError::Protocol("commits: no results".into()))?;
+        Ok(results
+            .iter()
+            .map(|r| match (r.get("ok"), r.get("err")) {
+                (Some(ok), _) => serde_json::from_value(ok.clone()).map_err(|e| ClientError::Protocol(e.to_string())),
+                (_, Some(err)) => Err(ClientError::Rejected {
+                    status: err["status"].as_u64().unwrap_or(409) as u16,
+                    code: err["code"].as_str().unwrap_or("http").to_string(),
+                    message: err["message"].as_str().unwrap_or_default().to_string(),
+                }),
+                _ => Err(ClientError::Protocol("commits: a result with neither ok nor err".into())),
+            })
+            .collect())
     }
 
     pub async fn snapshot(
@@ -325,7 +511,7 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<EffectTask>, ClientError> {
-        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let body = self.poll_body(worker, types, wait_ms);
         self.call("/v1/effects/poll", &body, wait_ms).await
     }
 
@@ -385,8 +571,23 @@ impl Client {
         types: &[String],
         wait_ms: u64,
     ) -> Result<Option<Activation>, ClientError> {
-        let body = json!({ "worker": worker, "types": types, "wait_ms": wait_ms });
+        let mut body = self.poll_body(worker, types, wait_ms);
+        if let Some(b) = &self.build {
+            body["build"] = json!(b);
+        }
         self.call("/v1/hosted/poll", &body, wait_ms).await
+    }
+
+    /// Admin: route unpinned hosted entities to `current` (and `ramp`'s share
+    /// to its build), and unpin the entities pinned to `retire`d builds.
+    pub async fn set_builds(
+        &self,
+        current: Option<&str>,
+        ramp: Option<Ramp>,
+        retire: &[String],
+    ) -> Result<Builds, ClientError> {
+        let body = json!({ "current": current, "ramp": ramp, "retire": retire });
+        self.call("/v1/builds", &body, 0).await
     }
 
     pub async fn poll_inbox(
@@ -420,6 +621,57 @@ impl Client {
         let body = json!({ "entity": entity, "token": token, "data": data });
         let v: Value = self.call("/v1/hosted/ephemeral", &body, 0).await?;
         Ok(v["cursor"].as_u64().unwrap_or(0))
+    }
+
+    /// The owner of an activation reports it failed.
+    pub async fn fail_activation(
+        &self,
+        entity: &EntityKey,
+        token: u64,
+        error: &str,
+    ) -> Result<(), ClientError> {
+        let _: Value = self
+            .call(
+                "/v1/hosted/fail",
+                &json!({ "entity": entity, "token": token, "error": error }),
+                0,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Resolve a hosted entity's open promise with `value`: it enters the
+    /// entity's inbox once (`duplicate` on a second resolve).
+    pub async fn resolve_promise(
+        &self,
+        entity: &EntityKey,
+        promise: &str,
+        value: &Value,
+    ) -> Result<SendReply, ClientError> {
+        let body = json!({ "entity": entity, "promise": promise, "value": value });
+        self.call("/v1/promises/resolve", &body, 0).await
+    }
+
+    /// Admin: run a paused entity again from its last commit.
+    pub async fn resume(&self, entity: &EntityKey) -> Result<(), ClientError> {
+        let _: Value = self.call("/v1/resume", &json!({ "entity": entity }), 0).await?;
+        Ok(())
+    }
+
+    /// Admin: stop activating an entity until it is resumed.
+    pub async fn pause(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
+        let _: Value = self
+            .call("/v1/pause", &json!({ "entity": entity, "reason": reason }), 0)
+            .await?;
+        Ok(())
+    }
+
+    /// Admin: delete an entity now, ended or not.
+    pub async fn delete(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {
+        let _: Value = self
+            .call("/v1/delete", &json!({ "entity": entity, "reason": reason }), 0)
+            .await?;
+        Ok(())
     }
 
     pub async fn terminate(&self, entity: &EntityKey, reason: &str) -> Result<(), ClientError> {

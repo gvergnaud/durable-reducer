@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 durable-engine = { path = "../engine" }
 durable-client = { path = "../client" }
 durable-server = { path = "../server" }
+durable-host = { path = "../host" }
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 serde.workspace = true
 serde_json.workspace = true

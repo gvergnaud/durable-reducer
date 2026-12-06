@@ -174,7 +174,8 @@ fn the_lease_goes_to_one_node_until_it_expires_or_is_released() {
         b.acquire("b", "http://b", 300).unwrap(),
         Leader {
             node: "a".into(),
-            addr: "http://a".into()
+            addr: "http://a".into(),
+            term: 1
         }
     );
     assert_eq!(
@@ -194,4 +195,57 @@ fn the_lease_goes_to_one_node_until_it_expires_or_is_released() {
         "a",
         "released: a takes it at once"
     );
+}
+
+#[test]
+fn an_expired_entity_leaves_no_row_and_no_timer() {
+    let Some(s) = store("expiry", 1) else {
+        return;
+    };
+    let cfg = Config {
+        ended_retention_ms: Some(1_000),
+        ..Config::default()
+    };
+    let mut node = Node::open(s, cfg.clone()).unwrap();
+    let e = acct();
+    node.send(1, &e, add(1), None).unwrap();
+    let a = node.poll_activation(1, "w", &["acct".to_string()]).unwrap().unwrap();
+    let outcome = Outcome {
+        timers: vec![TimerSpec {
+            key: "later".into(),
+            after_ms: 3_600_000,
+            action: add(2),
+        }],
+        ..Outcome::default()
+    };
+    node.commit(
+        1,
+        CommitRequest {
+            entity: e.clone(),
+            token: a.token,
+            base_version: a.version,
+            through_seq: a.through_seq,
+            outcome,
+            outcome_hash: "h".into(),
+            state: None,
+            state_patch: None,
+            hosted: false,
+            eager: None,
+        },
+    )
+    .unwrap();
+    node.terminate(2, &e, "done".into()).unwrap();
+    node.flush().unwrap();
+    let mut probe = again("expiry", 1);
+    assert_eq!(probe.load_entities(&[e.clone()]).unwrap().len(), 1);
+    assert_eq!(probe.timers_of(&e).unwrap().len(), 2, "its timer and its expiry");
+
+    node.tick(1_002).unwrap();
+    node.flush().unwrap();
+    assert!(node.status(&e).unwrap().is_none());
+    assert!(probe.load_entities(&[e.clone()]).unwrap().is_empty(), "the row is gone");
+    assert!(probe.timers_of(&e).unwrap().is_empty(), "no timer is left");
+    drop(node);
+    let mut node = Node::open(again("expiry", 1), cfg).unwrap();
+    assert!(node.status(&e).unwrap().is_none(), "a replay agrees");
 }

@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "durable-server"
 path = "src/main.rs"
 
+[features]
+# Guarantees broken on purpose for mutation tests (see `mutants` in lib.rs).
+mutants = []
+
 [dependencies]
 durable-engine = { path = "../engine" }
 durable-postgres = { path = "../postgres" }
@@ -20,7 +24,15 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Shards: a call for a shard another node leads is forwarded there.
+reqwest.workspace = true
+tower = { version = "0.5", features = ["util"] }
+# Shards: a commit batch fans out to its entities' shards at once.
+futures-util = "0.3"
 
 [dev-dependencies]
 durable-client = { path = "../client" }
+durable-cli = { path = "../cli" }
 rand.workspace = true
+rand_chacha.workspace = true
+reqwest.workspace = true

@@ -121,6 +121,7 @@ pub async fn worker(client: Client, name: String, stop: Arc<AtomicBool>) {
                 schema: 1,
                 state: serde_json::to_value(&next).unwrap(),
             }),
+            state_patch: None,
             hosted: false,
             eager: None,
         };
@@ -346,6 +347,20 @@ impl Load {
                 .filter(|id| ledger.acked[*id].0 == key(i))
             {
                 assert!(st.notified.contains(id), "result of notify({id}) applied");
+            }
+            // Every update answer read the durable history: the balance it answered is the sum of the adds
+            // applied before it, in the order the final state kept them (an answer read from a state that a
+            // failover then lost would not match).
+            let mut sum = 0;
+            for id in &st.applied {
+                match ledger.update_results.get(id) {
+                    Some(answer) => assert_eq!(
+                        answer["balance"].as_i64(),
+                        Some(sum),
+                        "a{i}: update {id} answered a balance the durable history does not have before it"
+                    ),
+                    None => sum += ledger.acked.get(id).map_or(0, |a| a.1),
+                }
             }
             // No partial transition: the balance is the sum of what was applied.
             let expected: i64 = st

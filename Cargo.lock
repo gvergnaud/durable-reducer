@@ -248,6 +248,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-cli"
+version = "0.1.0"
+dependencies = [
+ "durable-client",
+ "durable-engine",
+ "postgres",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "durable-client"
 version = "0.1.0"
 dependencies = [
@@ -265,11 +276,23 @@ name = "durable-engine"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "durable-engine",
  "rand 0.8.8",
  "rand_chacha",
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "durable-host"
+version = "0.1.0"
+dependencies = [
+ "durable-client",
+ "durable-engine",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -302,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "durable-client",
  "durable-engine",
+ "durable-host",
  "durable-server",
  "pyo3",
  "pyo3-build-config",
@@ -315,13 +339,18 @@ name = "durable-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "durable-cli",
  "durable-client",
  "durable-engine",
  "durable-postgres",
+ "futures-util",
  "rand 0.8.8",
+ "rand_chacha",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

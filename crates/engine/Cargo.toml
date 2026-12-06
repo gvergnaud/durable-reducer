@@ -11,3 +11,11 @@ crc32fast.workspace = true
 thiserror.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+
+[features]
+# Mutation testing only: switches that break a guarantee on purpose, so a
+# test can prove the simulation catches it. Never on in a build that serves.
+mutants = []
+
+[dev-dependencies]
+durable-engine = { path = ".", features = ["mutants"] }

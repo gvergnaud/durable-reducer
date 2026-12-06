@@ -1,0 +1,224 @@
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "anyio"
+version = "4.16.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "idna" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15'" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026", size = 134521, upload-time = "2026-11-01T11:20:05.59Z" },
+]
+
+[[package]]
+name = "certifi"
+version = "2026.11.20"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz", hash = "sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e", size = 128901, upload-time = "2026-11-20T23:37:49.522Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl", hash = "sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f", size = 127913, upload-time = "2026-11-20T23:37:48.117Z" },
+]
+
+[[package]]
+name = "h11"
+version = "0.16.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/01/ee/02a2c011bdab74c6fb3c75474d40b3052059d95df7e73351460c8588d963/h11-0.16.0.tar.gz", hash = "sha256:4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1", size = 101250, upload-time = "2025-04-24T03:35:25.427Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl", hash = "sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86", size = 37515, upload-time = "2025-04-24T03:35:24.344Z" },
+]
+
+[[package]]
+name = "h2"
+version = "4.4.1"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "hpack" },
+    { name = "hyperframe" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/e7/85/7c366e69d84c17bb778fe41419e1fbcce3033d5b7ce29bbffff0a98b859f/h2-4.4.1.tar.gz", hash = "sha256:4e866ffb1a869ae14dd9b5e6beb5c24a13da0495ad72b65925ded182521c1516", size = 2157281, upload-time = "2026-08-03T11:45:09.509Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/7e/22/e85faf23bd72a92d1921e37d674ca56eb298a3c8be31fdecef0ff2b3aaac/h2-4.4.1-py3-none-any.whl", hash = "sha256:0e25f1462b23c9cb82d9eb02e28bc706dac2a68cb457c6a0d74d63c8a2a5d0e6", size = 62636, upload-time = "2026-08-03T11:44:59.164Z" },
+]
+
+[[package]]
+name = "hpack"
+version = "4.2.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/26/5b/fcabf6028144a8723726318b07a32c2f3314acdff6265743cf08a344b18e/hpack-4.2.0.tar.gz", hash = "sha256:0895cfa3b5531fc65fe439c05eb65144f123bf7a394fcaa56aa423548d8e45c0", size = 51300, upload-time = "2026-06-23T18:34:46.667Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/71/b4/4a9fcfb2aef6ba44d9073ecd301443aa00b3dac95de5619f2a7de7ec8a91/hpack-4.2.0-py3-none-any.whl", hash = "sha256:858ac0b02280fa582b5080d68db0899c62a80375e0e5413a74970c5e518b6986", size = 34246, upload-time = "2026-06-23T18:34:45.472Z" },
+]
+
+[[package]]
+name = "httpcore"
+version = "1.0.9"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "certifi" },
+    { name = "h11" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/06/94/82699a10bca87a5556c9c59b5963f2d039dbd239f25bc2a63907a05a14cb/httpcore-1.0.9.tar.gz", hash = "sha256:6e34463af53fd2ab5d807f399a9b45ea31c3dfa2276f15a2c3f00afff6e176e8", size = 85484, upload-time = "2025-04-24T22:06:22.219Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl", hash = "sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55", size = 78784, upload-time = "2025-04-24T22:06:20.566Z" },
+]
+
+[[package]]
+name = "httpx"
+version = "0.29.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "anyio" },
+    { name = "certifi" },
+    { name = "httpcore" },
+    { name = "idna" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/9a/d5/b4d2c4d397b7c0222635cd069098f232fb5cba31f6749e77b339e263b52c/httpx-0.29.0.tar.gz", hash = "sha256:700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593", size = 141642, upload-time = "2026-11-26T15:58:37.028Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/82/c6/dddba524648da23345e446e6413530474e19e44122dba752d34ae7c4ae57/httpx-0.29.0-py3-none-any.whl", hash = "sha256:6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1", size = 73532, upload-time = "2026-11-26T15:58:35.703Z" },
+]
+
+[[package]]
+name = "hypercorn"
+version = "0.18.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "h11" },
+    { name = "h2" },
+    { name = "priority" },
+    { name = "wsproto" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/44/01/39f41a014b83dd5c795217362f2ca9071cf243e6a75bdcd6cd5b944658cc/hypercorn-0.18.0.tar.gz", hash = "sha256:d63267548939c46b0247dc8e5b45a9947590e35e64ee73a23c074aa3cf88e9da", size = 68420, upload-time = "2025-11-08T13:54:04.78Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/93/35/850277d1b17b206bd10874c8a9a3f52e059452fb49bb0d22cbb908f6038b/hypercorn-0.18.0-py3-none-any.whl", hash = "sha256:225e268f2c1c2f28f6d8f6db8f40cb8c992963610c5725e13ccfcddccb24b1cd", size = 61640, upload-time = "2025-11-08T13:54:03.202Z" },
+]
+
+[[package]]
+name = "hyperframe"
+version = "6.1.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/02/e7/94f8232d4a74cc99514c13a9f995811485a6903d48e5d952771ef6322e30/hyperframe-6.1.0.tar.gz", hash = "sha256:f630908a00854a7adeabd6382b43923a4c4cd4b821fcb527e6ab9e15382a3b08", size = 26566, upload-time = "2025-01-22T21:41:49.302Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/48/30/47d0bf6072f7252e6521f3447ccfa40b421b6824517f82854703d0f5a98b/hyperframe-6.1.0-py3-none-any.whl", hash = "sha256:b03380493a519fce58ea5af42e4a42317bf9bd425596f7a0835ffce80f1a42e5", size = 13007, upload-time = "2025-01-22T21:41:47.295Z" },
+]
+
+[[package]]
+name = "idna"
+version = "3.20"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/f5/08/8eea9d4b8302028f3abb2c0813953f7aec26d33b7a8960ed760e65ff29fa/idna-3.20.tar.gz", hash = "sha256:a7db850025b95ded1eae8a46181a1a6c56c92c96f0e2b005d9ff8dc0210cab44", size = 216463, upload-time = "2026-09-17T14:11:04.752Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/58/a2/bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8/idna-3.20-py3-none-any.whl", hash = "sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c", size = 69583, upload-time = "2026-09-17T14:11:03.168Z" },
+]
+
+[[package]]
+name = "priority"
+version = "2.0.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/f5/3c/eb7c35f4dcede96fca1842dac5f4f5d15511aa4b52f3a961219e68ae9204/priority-2.0.0.tar.gz", hash = "sha256:c965d54f1b8d0d0b19479db3924c7c36cf672dbf2aec92d43fbdaf4492ba18c0", size = 24792, upload-time = "2021-06-27T10:15:05.487Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/5e/5f/82c8074f7e84978129347c2c6ec8b6c59f3584ff1a20bc3c940a3e061790/priority-2.0.0-py3-none-any.whl", hash = "sha256:6f8eefce5f3ad59baf2c080a664037bb4725cd0a790d53d59ab4059288faf6aa", size = 8946, upload-time = "2021-06-27T10:15:03.856Z" },
+]
+
+[[package]]
+name = "restate-gateway"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "httpx" },
+    { name = "hypercorn" },
+    { name = "restate-sdk" },
+    { name = "starlette" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "hypercorn", specifier = ">=0.17" },
+    { name = "restate-sdk", specifier = "==1.5.5" },
+    { name = "starlette", specifier = ">=0.40" },
+]
+
+[[package]]
+name = "restate-sdk"
+version = "1.5.5"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/dd/d7/019c24cb06af959f767d29b98045129b21f77101a2b11fb92eeb40272190/restate_sdk-1.5.5.tar.gz", hash = "sha256:1a7e5050c31b0164b545feb0da7d25b75b24b546158a145abf811cab11c2fff0", size = 877194, upload-time = "2026-11-24T17:58:56.359Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/6c/28/d0d8cc6dcc124c28df21a573ba28f9e0dcd179b4077208d282bdff032443/restate_sdk-1.5.5-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:3b34bfa3fee92b6e48b507d607d5718c1159860763d61abec40bd5f454e938c9", size = 15966546, upload-time = "2026-11-24T17:57:56.864Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/68/47/0d1ff9924873c7c9337a21998819e5370e8fc147d0d617344d5d9c4dc216/restate_sdk-1.5.5-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:ffcc97b52cbf9f9e65ba8ac5ffec1af5d7af049ac078c88a854d3b285f4d105b", size = 14663078, upload-time = "2026-11-24T17:57:38.935Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/59/9e/4a38c0b7b9cfb23279708ec60ae251770c58b725c43995bbf83a4762c39f/restate_sdk-1.5.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:3f6bdf7671c15c67410bf9aea94a739c5bc0229a977f1608b2ff3065e70425ef", size = 16751764, upload-time = "2026-11-24T17:57:18.445Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/7f/2f/e4e9186effba62c198c10d6ddd3675b0c292dc097eafb23a8abae44be954/restate_sdk-1.5.5-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:a20f7f98960094fff604615ea55e2902131ed6851130f3cd8943a263a860127e", size = 16956344, upload-time = "2026-11-24T17:56:55.344Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/cc/65/626b29be5000bc31e583a382187a17cd9ed5978529decd1ae57a0d1e8084/restate_sdk-1.5.5-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:6149aa5797b96c5a5c3bf029a77606298c22a10e6a27406d0da7e6eb879124ed", size = 17156866, upload-time = "2026-11-24T17:58:12.309Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/84/37/18091deff2fc8c9945c76ee77ddb7bfe266a4499c2066b3de7bfb35366f7/restate_sdk-1.5.5-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:d167dbb41bcaa15c164f88d2e36b6c4009262cfb36476ba46d39600f79bfee0c", size = 17616223, upload-time = "2026-11-24T17:58:35.27Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/d8/21/003a486ceccc1fba43264c5e0d95edd4bfebefcb695bae5a3361d541bed4/restate_sdk-1.5.5-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:9ca0fc0af4f3e3fe83210a0fe2c70fc8070e744c88103461fde611e95988c8db", size = 15973959, upload-time = "2026-11-24T17:57:59.423Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/77/c5/3dcc683d39163fba243b92b895134f30cded0909a24f4ace0cf764c8aee6/restate_sdk-1.5.5-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:74abbd9653aaf4ceafc64fece1c6ca6fc6726833ddcf483eb91fa88f4535c23d", size = 14664260, upload-time = "2026-11-24T17:57:41.28Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/33/63/b5843daa179d115b880f09ad4628ad5a750aa97d443484f195f94f6b8d74/restate_sdk-1.5.5-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:01502d4abe66652dba8812b2508db37d659188e0c07fbc187560f95f841bd304", size = 16748323, upload-time = "2026-11-24T17:57:20.848Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/2c/f3/655b0eb0fba802aa5eed2c1a67c3a2d178a4f5a6d5f29bef0d0da8367fa2/restate_sdk-1.5.5-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:490c65eb12985753a77f13e684b4827f1a80f6a6be8f8dff6504b81f8230be21", size = 16957696, upload-time = "2026-11-24T17:56:57.858Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/8f/dd/2ab366d3632534a2b53e2a3087663f015ccf9c95686b3f573b132cc8d887/restate_sdk-1.5.5-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:0c49aa4f1f698f96b4bacff845db2286008dd14b642779b73126d67df3c98828", size = 17159229, upload-time = "2026-11-24T17:58:14.892Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/47/3e/5d1b9f61871ae9d8d0cca2fbdd7289f5b18a72d295f3f975e5537cc86e64/restate_sdk-1.5.5-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:9adb9f2ee17a1811810dfbdb532af146f815b14533c10ee2d219bf82adef595a", size = 17612124, upload-time = "2026-11-24T17:58:37.624Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/b9/6d/231d34cb9508d50f749675668c1c46122a0236b8f3b5e1f6281127f23ded/restate_sdk-1.5.5-cp314-cp314-macosx_10_12_x86_64.whl", hash = "sha256:f6dbf23cd16e6724ab9148e48c37ae7d5973a4320a8f6dbdb88950183012c59d", size = 15975419, upload-time = "2026-11-24T17:58:01.847Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/c2/d3/fefd312e337522c7285942bbd2a517fa874305c8920adca4279936574778/restate_sdk-1.5.5-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:213d22980f81ede6ec8c73e04b9ffcc536a67efade8c6927bf011fcab65e5bb1", size = 14659440, upload-time = "2026-11-24T17:57:43.522Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/db/09/ba88e407e16e6251c3e5558c611d7ddb6bd8088bdacf7c01f02c01871a1a/restate_sdk-1.5.5-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:5ace8e31cb58f70cb4382c155d70471bacec62ff4df152ab8db260b1a60c47ba", size = 16751547, upload-time = "2026-11-24T17:57:23.448Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/50/96/7e010ef7d4679546ec30b8ec00c56f0309c7c6f93127858f1af88e13e213/restate_sdk-1.5.5-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:d8b48ca6d6f4ff1715125c18fa79c3c7fd76a6f107fe0e8b3b9eb52837eaed42", size = 16956147, upload-time = "2026-11-24T17:57:00.44Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/f2/7d/f91191c240f89f96c076c5bd6d6b05ad2e18c0e40084b12925bc47a34dab/restate_sdk-1.5.5-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:c4eb5e0f853b9daffd6031279357444372685481ed43e54e6e283f92137b4ad1", size = 17159259, upload-time = "2026-11-24T17:58:17.386Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/07/f6/240c4d58ab5c49f4a0434f41a5f9bc8d872db77efb347593cbb084f11f2d/restate_sdk-1.5.5-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:916f1a7a27720fe0af78022c49bcfa0403e81e130c9f8826bfba4083ec971374", size = 17619241, upload-time = "2026-11-24T17:58:40.772Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/a8/00/531706917be39727a6b7714ada1b758b1d5d0f46ece578cb5f69922d423c/restate_sdk-1.5.5-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:c0c95aede27547a783fc39ad432a5d2b7c6f2a3fd2c692dc22fd8a92af2b7f7c", size = 16749309, upload-time = "2026-11-24T17:57:26.139Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/23/63/add9305f694c344c534d63493a1f09f990323e998c05748632f47e12be11/restate_sdk-1.5.5-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:7b4b38ff2327a281bf01ab7aa5d3be39db386f6cf15275d0c146e9427f932446", size = 16950123, upload-time = "2026-11-24T17:57:02.932Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/3a/8f/bc7254370f76885b860f12b129702a18a4b115ca9e6fbeb9805cf90f2edf/restate_sdk-1.5.5-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:93935af6208c9918ce0e695b3c0e1cf8925b4f5ad4168bed984e9f7ce9a9a9ca", size = 17152853, upload-time = "2026-11-24T17:58:20.003Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/23/36/c15683ca11b82075507354c142187f25998d03d34916b48809b0085fc371/restate_sdk-1.5.5-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:02cdf5efb6459d457e627f00cc60db96e1ecc15542e4aa9d45234debf8f9cfe5", size = 17606676, upload-time = "2026-11-24T17:58:44.259Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/1f/b2/2c39d994afd91013b0ce1ea8bf21551782d58dccce4c60c9a62879a2217c/restate_sdk-1.5.5-cp315-cp315-macosx_10_12_x86_64.whl", hash = "sha256:caa9c0b5f8e918922a76f93b995887dbd52608e8a015fb617526f663714686d5", size = 15976024, upload-time = "2026-11-24T17:58:04.475Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/ec/b3/65cfcbaaae97609d35acaebcdac072ebb38a9c6ff0f43dd3cc23fd193d82/restate_sdk-1.5.5-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:b755294c0d58c8da267b9853c00448ab3a618057d4341e262736125b60e4f6cb", size = 14659449, upload-time = "2026-11-24T17:57:46.428Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/f3/04/5a2eb63c956c4207955d1a53e39f0e68b930540d8fc4882362035ee1653e/restate_sdk-1.5.5-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d291d24bf91a7cc47d58d437583db412bb88c33d74bc34f40f8f8323a415c0d8", size = 16746773, upload-time = "2026-11-24T17:57:28.487Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/62/98/e9bd7bc957855b064d32b552ffad4dd32f25ba900a461e1d80c856cdd36e/restate_sdk-1.5.5-cp315-cp315-manylinux_2_28_aarch64.whl", hash = "sha256:21c5089956eee9342a8e3a52810f0eb66a3894a09264908ede7c46bbfb5b40fb", size = 16961515, upload-time = "2026-11-24T17:57:05.541Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/90/a7/f87aa3f5f49952abfbbd3584599f8796db5363dfbbd7dbfdd6927066d18e/restate_sdk-1.5.5-cp315-cp315-musllinux_1_2_aarch64.whl", hash = "sha256:a18469000d9ddb765c0452a42e06a017c2ace79a88d3cdd67aa085634c18dc27", size = 17164836, upload-time = "2026-11-24T17:58:22.605Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/04/46/837f2980f51f37fe48c83d34beefceec541603de8f5a73d2e2052b15ee2a/restate_sdk-1.5.5-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:cd79be4ab4dabea46085524c2fe8efb0860cb155dbf9904d772f69d362342cc2", size = 17610850, upload-time = "2026-11-24T17:58:46.577Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/9f/12/77fe0d3056b18a5102a1905d7981caa96cb6f298c4778edcf7aada77d10e/restate_sdk-1.5.5-cp315-cp315t-macosx_10_12_x86_64.whl", hash = "sha256:bc044ffd91ddf703b344ac691b5b2001ff8abf811e8d0f408a1232ff1a5c7f59", size = 15970136, upload-time = "2026-11-24T17:58:07.363Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/c1/86/b6b0248e3163c0ee25b3cc1a0dd31a9bf68ea4c41373100e9431be141c67/restate_sdk-1.5.5-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:2d6e2de1a8417c2bc9502a69a5e224b3dc7e0841e51b4be21ef3edd10d12502b", size = 14657710, upload-time = "2026-11-24T17:57:48.966Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/c7/e0/5ddd1d4319e54e77a3b583eb0ed7609cc2fe2efe87909089da83cbf0bc30/restate_sdk-1.5.5-cp315-cp315t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:a3043e8aaadd6792781ed6308696ced61208f4974d3bcfc4542206abb1ace36e", size = 16749350, upload-time = "2026-11-24T17:57:31.115Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/43/da/ba43ee3ed53deb185407479a3684e86191669e58be1408c9fb3ba0766a1e/restate_sdk-1.5.5-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:1be91dbd911d3c9622294f75519a87300762fadc91656d2dd37f012a2f8b8b5f", size = 16949724, upload-time = "2026-11-24T17:57:07.879Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/62/eb/284b6e744b034d8c181e7ed51a8ad9c2011d105f7fad80c3cd7ef097db58/restate_sdk-1.5.5-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:a9e68d3caf4c8c1fada1907f913c564186f97f869e560e55afc1fe9539e01bac", size = 17151430, upload-time = "2026-11-24T17:58:24.943Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/bb/f3/3480837c815e3264f5e6e584b5c54135295846b69f3afdf010c121486882/restate_sdk-1.5.5-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:cca56e7935f730d980e25daaddeeb6779e87e9be72c206e0535aa0f95dc512f0", size = 17605585, upload-time = "2026-11-24T17:58:49.215Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/67/7f/718aa6020c7d652ddb164a562e3476923bafab46540a7a93b63a6e4c335c/restate_sdk-1.5.5-pp312-pypy312_pp80-manylinux_2_28_aarch64.whl", hash = "sha256:56382373976903dd85184e1e65c37ecce8194c828ea9d4792fcec108c59a8f0e", size = 16965214, upload-time = "2026-11-24T17:57:13.062Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/1a/6d/1542d0aa53ed29dc7d1c2bd34f099ed68285b16a15e477d412f0e1c1b9b5/restate_sdk-1.5.5-pp312-pypy312_pp80-musllinux_1_2_aarch64.whl", hash = "sha256:6349632196d8e5e46f124ff8cec93bb1910422c6ec0ad4add19131153d023c05", size = 17163135, upload-time = "2026-11-24T17:58:30.213Z" },
+    { url = "https://packages.brightwind.net/pypi/packages/33/53/d8156ec6f7d1aaf103b86e1d5edd0eb87906cf90c58c3fb28dd69b3e390b/restate_sdk-1.5.5-pp312-pypy312_pp80-musllinux_1_2_x86_64.whl", hash = "sha256:8b5faa4782c58e9038b3d86798a8818004bc47e76ad663707ff3ffed6ce0cf5c", size = 17625893, upload-time = "2026-11-24T17:58:54.27Z" },
+]
+
+[[package]]
+name = "starlette"
+version = "1.10.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "anyio" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/48/bb/3d8757f21e9a53d9035c9eb039a777047139a16bfdbedfc7a58241c3d914/starlette-1.10.0.tar.gz", hash = "sha256:b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b", size = 2734356, upload-time = "2026-10-24T15:04:12.342Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl", hash = "sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4", size = 80571, upload-time = "2026-10-24T15:04:10.371Z" },
+]
+
+[[package]]
+name = "typing-extensions"
+version = "4.16.0"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+sdist = { url = "https://packages.brightwind.net/pypi/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5", size = 113555, upload-time = "2026-07-02T08:40:05.92Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
+]
+
+[[package]]
+name = "wsproto"
+version = "1.3.2"
+source = { registry = "https://packages.brightwind.net/pypi/simple/" }
+dependencies = [
+    { name = "h11" },
+]
+sdist = { url = "https://packages.brightwind.net/pypi/packages/c7/79/12135bdf8b9c9367b8701c2c19a14c913c120b882d50b014ca0d38083c2c/wsproto-1.3.2.tar.gz", hash = "sha256:b86885dcf294e15204919950f666e06ffc6c7c114ca900b060d6e16293528294", size = 50116, upload-time = "2025-11-20T18:18:01.871Z" }
+wheels = [
+    { url = "https://packages.brightwind.net/pypi/packages/a4/f5/10b68b7b1544245097b2a1b8238f66f2fc6dcaeb24ba5d917f52bd2eed4f/wsproto-1.3.2-py3-none-any.whl", hash = "sha256:61eea322cdf56e8cc904bd3ad7573359a242ba65688716b0710a5eb12beab584", size = 24405, upload-time = "2025-11-20T18:18:00.454Z" },
+]

@@ -68,9 +68,200 @@ fn commit(
         outcome,
         outcome_hash: String::new(),
         state: state.map(|state| StateBlob { schema: 1, state }),
+        state_patch: None,
         hosted: true,
         eager: None,
     }
+}
+
+fn patched(act: &Activation, base: u64, ops: serde_json::Value) -> CommitRequest {
+    CommitRequest {
+        state: None,
+        state_patch: Some(StatePatch {
+            schema: 1,
+            ops: serde_json::from_value(ops).unwrap(),
+        }),
+        ..commit(act, base, act.through_seq, Outcome::default(), None)
+    }
+}
+
+#[test]
+fn a_splice_changes_part_of_a_long_string_by_characters() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        commit(
+            &a,
+            0,
+            a.through_seq,
+            Outcome::default(),
+            Some(json!({"checkpoint": "{\"messages\":[\"héllo\"]}"})),
+        ),
+    );
+    core.run(plan).unwrap();
+    // Insert before the closing `]}`, after a two-byte character: counted in characters.
+    let plan = core.engine.decide_commit(
+        2,
+        patched(
+            &a,
+            1,
+            json!([{"op": "splice", "path": ["checkpoint"], "at": 20, "delete": 0, "insert": ",\"wörld\""}]),
+        ),
+    );
+    assert_eq!(core.run(plan).unwrap().version, 2);
+    let expected = json!({"checkpoint": "{\"messages\":[\"héllo\",\"wörld\"]}"});
+    let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
+    assert_eq!(stored(&core).state, expected);
+    assert_eq!(stored(&core.restart()).state, expected);
+    // A splice past the end is refused and records nothing.
+    let plan = core.engine.decide_commit(
+        3,
+        patched(
+            &a,
+            2,
+            json!([{"op": "splice", "path": ["checkpoint"], "at": 40, "delete": 1, "insert": ""}]),
+        ),
+    );
+    assert!(core.run(plan).is_err());
+    assert_eq!(stored(&core).state, expected);
+}
+
+#[test]
+fn a_splice_inserts_and_removes_items_anywhere_in_an_array() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"pending": ["a", "b", "c"]}))),
+    );
+    core.run(plan).unwrap();
+    // The first item leaves, one comes in after the second: only those travel.
+    let plan = core.engine.decide_commit(
+        2,
+        patched(
+            &a,
+            1,
+            json!([
+                {"op": "splice", "path": ["pending"], "at": 0, "delete": 1, "insert": []},
+                {"op": "splice", "path": ["pending"], "at": 1, "delete": 0, "insert": [{"x": 1}]},
+            ]),
+        ),
+    );
+    assert_eq!(core.run(plan).unwrap().version, 2);
+    let expected = json!({"pending": ["b", {"x": 1}, "c"]});
+    let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
+    assert_eq!(stored(&core).state, expected);
+    assert_eq!(stored(&core.restart()).state, expected);
+    // Past the end, or items into a string, is refused and records nothing.
+    for op in [
+        json!({"op": "splice", "path": ["pending"], "at": 2, "delete": 2, "insert": []}),
+        json!({"op": "splice", "path": ["pending"], "at": 0, "delete": 0, "insert": "text"}),
+    ] {
+        let plan = core.engine.decide_commit(3, patched(&a, 2, json!([op])));
+        assert!(core.run(plan).is_err());
+        assert_eq!(stored(&core).state, expected);
+    }
+}
+
+#[test]
+fn a_state_patch_changes_the_stored_state_and_survives_a_restart() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        commit(
+            &a,
+            0,
+            a.through_seq,
+            Outcome::default(),
+            Some(json!({"history": [1], "turn": "a", "gone": true})),
+        ),
+    );
+    core.run(plan).unwrap();
+    // Only the change is recorded: two more items, a new value, a removed key.
+    let plan = core.engine.decide_commit(
+        2,
+        patched(
+            &a,
+            1,
+            json!([
+                {"op": "append", "path": ["history"], "values": [2, 3]},
+                {"op": "set", "path": ["turn"], "value": "b"},
+                {"op": "remove", "path": ["gone"]},
+            ]),
+        ),
+    );
+    assert_eq!(core.run(plan).unwrap().version, 2);
+    let Record::Committed { snapshot, patch, .. } = core.records.last().unwrap() else {
+        panic!("a commit record");
+    };
+    assert!(snapshot.is_none() && patch.is_some(), "the record holds the change");
+    let expected = json!({"history": [1, 2, 3], "turn": "b"});
+    let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
+    assert_eq!((stored(&core).version, stored(&core).state), (2, expected.clone()));
+    let restarted = core.restart();
+    assert_eq!(stored(&restarted).state, expected);
+}
+
+#[test]
+fn a_state_patch_that_does_not_apply_is_refused_and_records_nothing() {
+    let (mut core, a) = start_core();
+    let plan = core.engine.decide_commit(
+        1,
+        patched(&a, 0, json!([{"op": "set", "path": ["n"], "value": 1}])),
+    );
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))), "no stored state yet");
+    let plan = core.engine.decide_commit(
+        1,
+        commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"n": 1}))),
+    );
+    core.run(plan).unwrap();
+    let records = core.records.len();
+    let plan = core.engine.decide_commit(
+        2,
+        patched(&a, 1, json!([{"op": "append", "path": ["n"], "values": [2]}])),
+    );
+    assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))), "n is no array");
+    assert_eq!(core.records.len(), records);
+    assert_eq!(core.engine.status(&session()).unwrap().version, 1);
+}
+
+/// The state limit holds for a patched commit, read from its size change, as for a whole state: after
+/// commits that leave the state just under the limit, the one that would pass it is refused and records
+/// nothing; a patch whose operations reach what an earlier one changed is checked on a copy.
+#[test]
+fn a_patch_that_would_pass_the_state_limit_is_refused() {
+    let limit = 200;
+    let mut core = Core {
+        engine: Engine::new(Durable::default(), Config { max_state_bytes: limit, ..Config::default() }),
+        records: vec![],
+    };
+    let plan = core.engine.decide_send(0, &session(), act("start"), Some("start".into()));
+    core.run(plan).unwrap();
+    let a = core.engine.poll_hosted_activation(0, "w1", &["session".into()]).expect("activation");
+    let plan = core.engine.decide_commit(1, commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"log": []}))));
+    core.run(plan).unwrap();
+    let stored = |core: &Core| serde_json::to_vec(&core.engine.entity_view(&session()).unwrap().snapshot.unwrap().state).unwrap().len();
+    let mut version = 1;
+    let item = json!("x".repeat(40));
+    while stored(&core) + 43 <= limit {
+        let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "append", "path": ["log"], "values": [item]}])));
+        version = core.run(plan).unwrap().version;
+    }
+    let records = core.records.len();
+    let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "append", "path": ["log"], "values": [item]}])));
+    assert!(matches!(core.run(plan), Err(EngineError::TooLarge(_))), "one more item passes the limit");
+    // Set a key, then append to it: the second reaches what the first changed.
+    let plan = core.engine.decide_commit(
+        version + 1,
+        patched(&a, version, json!([{"op": "set", "path": ["log"], "value": []}, {"op": "append", "path": ["log"], "values": ["y".repeat(300)]}])),
+    );
+    assert!(matches!(core.run(plan), Err(EngineError::TooLarge(_))), "checked on a copy");
+    assert_eq!(core.records.len(), records);
+    let plan = core.engine.decide_commit(
+        version + 1,
+        patched(&a, version, json!([{"op": "set", "path": ["log"], "value": []}, {"op": "append", "path": ["log"], "values": [1]}])),
+    );
+    core.run(plan).unwrap();
+    assert_eq!(core.engine.entity_view(&session()).unwrap().snapshot.unwrap().state, json!({"log": [1]}));
 }
 
 fn start_core() -> (Core, Activation) {
@@ -130,6 +321,88 @@ fn owner_commits_without_items_and_keeps_its_lease() {
     );
 }
 
+/// Start `entity`, take its lease, and answer each of `ids` as an Update of it.
+fn answer_updates(core: &mut Core, now: &mut u64, entity: &EntityKey, ids: &[&str]) {
+    let plan = core.engine.decide_send(*now, entity, act("start"), None);
+    core.run(plan).unwrap();
+    let a = core
+        .engine
+        .poll_hosted_activation(*now, "w1", &["session".into()])
+        .expect("activation");
+    assert_eq!(&a.entity, entity);
+    let mut base = a.version;
+    let mut after = a.through_seq;
+    let plan = core.engine.decide_commit(
+        *now,
+        commit(&a, base, a.through_seq, Outcome::default(), Some(json!({}))),
+    );
+    base = core.run(plan).unwrap().version;
+    for id in ids {
+        *now += 1;
+        let plan = core.engine.decide_update(*now, entity, act("ask"), (*id).into());
+        core.run(plan).unwrap();
+        let batch = core
+            .engine
+            .poll_inbox(
+                *now,
+                &InboxPoll {
+                    entity: entity.clone(),
+                    token: a.token,
+                    after_seq: after,
+                },
+            )
+            .unwrap();
+        let seq = batch.items[0].seq;
+        after = seq;
+        let answer = Outcome {
+            update_results: vec![UpdateResult {
+                update_id: (*id).into(),
+                outcome: UpdateOutcome::Ok { result: json!(id) },
+            }],
+            ..Default::default()
+        };
+        let plan = core.engine.decide_commit(*now, commit(&a, base, seq, answer, None));
+        base = core.run(plan).unwrap().version;
+    }
+    let plan = core.engine.decide_commit(
+        *now,
+        CommitRequest {
+            outcome: Outcome {
+                active: Some(false),
+                ..Default::default()
+            },
+            ..commit(&a, base, after, Outcome::default(), None)
+        },
+    );
+    core.run(plan).unwrap();
+    core.engine.release(entity, a.token);
+}
+
+#[test]
+fn each_entity_keeps_its_own_update_results_whatever_the_others_answer() {
+    let mut core = Core {
+        engine: Engine::new(
+            Durable::default(),
+            Config {
+                update_retention: 2,
+                ..Config::default()
+            },
+        ),
+        records: vec![],
+    };
+    let (quiet, busy) = (EntityKey::new("session", "quiet"), EntityKey::new("session", "busy"));
+    let mut now = 0;
+    answer_updates(&mut core, &mut now, &quiet, &["q1"]);
+    // Another entity answers many more Updates than the retention.
+    answer_updates(&mut core, &mut now, &busy, &["b1", "b2", "b3", "b4", "b5"]);
+    let done = |core: &Core, entity: &EntityKey, id: &str| {
+        matches!(core.engine.update_status(entity, id), Some(UpdateReply::Done { .. }))
+    };
+    assert!(done(&core, &quiet, "q1"), "a retry of q1 still gets its result");
+    assert!(!done(&core, &busy, "b1") && !done(&core, &busy, "b3"));
+    assert!(done(&core, &busy, "b4") && done(&core, &busy, "b5"));
+}
+
 #[test]
 fn new_items_reach_the_owner_and_updates_are_answered_later() {
     let (mut core, a) = start_core();
@@ -161,7 +434,7 @@ fn new_items_reach_the_owner_and_updates_are_answered_later() {
         .decide_commit(4, commit(&a, 1, seq, Outcome::default(), None));
     core.run(plan).unwrap();
     assert!(matches!(
-        core.engine.update_status("u1"),
+        core.engine.update_status(&session(), "u1"),
         Some(UpdateReply::Pending { .. })
     ));
     let answer = Outcome {
@@ -178,7 +451,7 @@ fn new_items_reach_the_owner_and_updates_are_answered_later() {
         .decide_commit(5, commit(&a, 2, seq, answer.clone(), None));
     core.run(plan).unwrap();
     assert!(matches!(
-        core.engine.update_status("u1"),
+        core.engine.update_status(&session(), "u1"),
         Some(UpdateReply::Done { .. })
     ));
     // An update answered twice is refused.
@@ -390,7 +663,7 @@ fn ending_fails_pending_updates_and_refuses_new_inputs() {
         .engine
         .decide_commit(2, commit(&a, 0, a.through_seq, end, Some(json!({}))));
     core.run(plan).unwrap();
-    match core.engine.update_status("u1") {
+    match core.engine.update_status(&session(), "u1") {
         Some(UpdateReply::Done {
             outcome: UpdateOutcome::Err { error },
             ..

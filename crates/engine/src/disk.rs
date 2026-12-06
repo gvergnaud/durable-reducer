@@ -27,6 +27,25 @@ pub trait Disk: Send {
     fn sync_dir(&mut self) -> io::Result<()>;
 }
 
+#[cfg(unix)]
+fn plain_fsync(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn fsync(fd: i32) -> i32;
+    }
+    // SAFETY: the descriptor is open for as long as `file` lives.
+    if unsafe { fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn plain_fsync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
 // ---------------------------------------------------------------------------
 // Real files
 // ---------------------------------------------------------------------------
@@ -34,6 +53,7 @@ pub trait Disk: Send {
 pub struct FsDisk {
     dir: PathBuf,
     open: BTreeMap<String, File>,
+    plain_sync: bool,
 }
 
 impl FsDisk {
@@ -43,7 +63,18 @@ impl FsDisk {
         Ok(Self {
             dir,
             open: BTreeMap::new(),
+            plain_sync: false,
         })
+    }
+
+    /// Sync with a plain `fsync(2)`, as SQLite and Postgres do by default:
+    /// on macOS it reaches the drive but not past its cache, so a power loss
+    /// can lose the last commits (a crash of the process or of the OS does
+    /// not). Elsewhere it is the same sync. For benchmarks against stores
+    /// that sync that way; the default stays the full sync.
+    pub fn with_plain_sync(mut self) -> Self {
+        self.plain_sync = true;
+        self
     }
 
     fn handle(&mut self, name: &str) -> io::Result<&mut File> {
@@ -82,7 +113,12 @@ impl Disk for FsDisk {
     fn sync(&mut self, name: &str) -> io::Result<()> {
         // On macOS, std's sync_all issues F_FULLFSYNC, which also flushes the
         // drive's cache; a plain fsync there does not survive a power loss.
-        self.handle(name)?.sync_all()
+        let plain = self.plain_sync;
+        let file = self.handle(name)?;
+        if plain {
+            return plain_fsync(file);
+        }
+        file.sync_all()
     }
 
     fn truncate(&mut self, name: &str, len: u64) -> io::Result<()> {

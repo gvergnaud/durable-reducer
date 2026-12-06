@@ -1,0 +1,38 @@
+[package]
+name = "durable-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+durable-engine = { path = "../crates/engine" }
+serde_json = "1"
+
+# Not a member of the main workspace: it builds on nightly with sanitizers.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "wal_recover"
+path = "fuzz_targets/wal_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "patch_apply"
+path = "fuzz_targets/patch_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hosted_commit"
+path = "fuzz_targets/hosted_commit.rs"
+test = false
+doc = false
+bench = false

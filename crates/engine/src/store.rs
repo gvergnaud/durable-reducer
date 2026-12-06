@@ -11,7 +11,8 @@
 //! `Epoch` record there), every append of the old node is refused, whatever
 //! the clocks say.
 
-use crate::model::{Durable, Record};
+use crate::engine::CheckpointImage;
+use crate::model::{Durable, Entity, EntityKey, Record, Timer, TimerPos};
 
 /// Log sequence number: the position of a record. The first record is 1;
 /// 0 means "before everything".
@@ -79,6 +80,77 @@ pub trait Store: Send {
     /// Store `image`, the fold of every record up to `lsn` (the last one
     /// appended), and drop the records it covers.
     fn checkpoint(&mut self, lsn: Lsn, image: &Durable) -> Result<(), StoreError>;
+
+    /// Whether this store keeps one row per entity, so that a checkpoint
+    /// writes only the entities changed since the last one
+    /// (`checkpoint_entities`) instead of the whole image.
+    fn checkpoints_by_entity(&self) -> bool {
+        false
+    }
+
+    /// Per-entity checkpoint at `lsn`: `meta` is the image without its
+    /// entities, `changed` the entities changed since the last checkpoint,
+    /// `deleted` those expired since (their rows go). Recovery reads `meta` with every row.
+    fn checkpoint_entities(
+        &mut self,
+        lsn: Lsn,
+        meta: &Durable,
+        changed: &[(EntityKey, Entity)],
+        deleted: &[EntityKey],
+    ) -> Result<(), StoreError> {
+        let _ = (lsn, meta, changed, deleted);
+        Err(StoreError::Io("this store does not checkpoint by entity".into()))
+    }
+
+    /// Per-entity checkpoints: the rows of `keys` as of the last checkpoint,
+    /// for entities memory dropped (`Config::evict_idle_ms`). A key with no
+    /// row is left out.
+    fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
+        let _ = keys;
+        Err(StoreError::Io("this store does not load entities".into()))
+    }
+
+    /// Entities on demand: recovery with only the entities it needs in the
+    /// image (live ones, those of pending effects, those the records after
+    /// the checkpoint name), and the keys of the others, all read in one
+    /// consistent snapshot. Default: everything in the image.
+    fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
+        Ok((self.recover()?, Vec::new()))
+    }
+
+    /// Write a checkpoint made by `Engine::checkpoint_image`.
+    fn write_checkpoint(&mut self, lsn: Lsn, image: &CheckpointImage) -> Result<(), StoreError> {
+        match image {
+            CheckpointImage::Full(d) => self.checkpoint(lsn, d),
+            CheckpointImage::ByEntity {
+                meta,
+                changed,
+                deleted,
+            } => {
+                self.checkpoint_entities(lsn, meta, changed, deleted)
+            }
+        }
+    }
+
+    /// Whether this store keeps every pending timer itself (applying each
+    /// appended record's `timer_changes` in the same write), so the engine
+    /// can keep only a window of them in memory (`Config::timer_window`).
+    fn pages_timers(&self) -> bool {
+        false
+    }
+
+    /// Paged timers: the pending timers at or after `from`, in firing order,
+    /// at most `limit`, as of the last append.
+    fn timers_from(&mut self, from: &TimerPos, limit: usize) -> Result<Vec<Timer>, StoreError> {
+        let _ = (from, limit);
+        Err(StoreError::Io("this store does not page timers".into()))
+    }
+
+    /// Paged timers: every pending timer of `entity`, as of the last append.
+    fn timers_of(&mut self, entity: &EntityKey) -> Result<Vec<Timer>, StoreError> {
+        let _ = entity;
+        Err(StoreError::Io("this store does not page timers".into()))
+    }
 }
 
 /// Leader election for nodes that share a store. Only liveness depends on
@@ -96,4 +168,9 @@ pub trait Leadership: Send {
 pub struct Leader {
     pub node: String,
     pub addr: String,
+    /// How many times the lease changed hands. A leader whose renewal comes
+    /// back with another term lost the lease meanwhile (another node may have
+    /// led and written), even if it holds it again: it must step down and
+    /// catch up, or it would serve reads from a stale core.
+    pub term: u64,
 }

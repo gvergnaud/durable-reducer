@@ -67,6 +67,32 @@ def test_actions_updates_effects_timers(client: Client, start: Callable[..., Run
     assert view is not None and view["inbox"] == [] and view["effects"] == []
 
 
+def test_an_entity_sleeping_on_a_timer_leaves_the_cache_and_wakes_from_its_snapshot(
+    server: DevServer, client: Client
+) -> None:
+    """Idle past ``cache_idle_ms``, an entity waiting on a timer holds no memory in the worker: its state goes to
+    the server as a snapshot. The timer still fires, and the entity wakes from that snapshot, replaying nothing."""
+    account = make_account()
+    running = Running(Worker(server.url, entities=[account], poll_wait_ms=100, cache_idle_ms=300))
+    try:
+        sleeper = client.entity(account, "sleeper")
+        sleeper.send("deposit", {"id": "d1", "amount": 5, "remind_in_ms": 2_000})
+        worker = running.worker
+        wait_until("the deposit to be cached", lambda: worker.cached_entities == ["account/sleeper"])
+        loaded = worker.stats.rehydrations
+        wait_until("the idle entity to leave the cache", lambda: worker.cached_entities == [], timeout_s=5)
+        # The state leaves the cache first, then goes to the server as a snapshot.
+        wait_until("its snapshot to be handed over", lambda: worker.stats.snapshots_sent == 1, timeout_s=5)
+        assert worker.stats.idle_evictions == 1
+        view = sleeper.inspect()
+        assert view is not None and len(view["timers"]) == 1, "the timer waits on the server, not in the worker"
+        wait_until("the timer to wake the entity", lambda: worker.cached_entities == ["account/sleeper"], timeout_s=10)
+        assert worker.stats.rehydrations == loaded + 1 and worker.stats.replayed_transitions == 0
+        assert sleeper.update("snapshot_state", {})["reminders"] == 1
+    finally:
+        running.stop(snapshot=False)
+
+
 @pytest.mark.parametrize("eager", [True, False], ids=["eager", "dispatched"])
 def test_effects_run_eagerly_on_the_committing_worker(server: DevServer, client: Client, eager: bool) -> None:
     """With eager on, the worker runs its own commits' effects and applies their results on the lease its

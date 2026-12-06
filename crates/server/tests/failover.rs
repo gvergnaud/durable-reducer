@@ -142,6 +142,18 @@ async fn time_to_write(client: &Client) -> Duration {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failover_under_load() {
+    // A stuck cluster or database fails the test instead of blocking it
+    // (the cluster kills its nodes when dropped).
+    let deadline = std::env::var("FAILOVER_DEADLINE_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    tokio::time::timeout(Duration::from_secs(deadline), failover_scenario())
+        .await
+        .unwrap_or_else(|_| panic!("failover test did not finish within {deadline} s"));
+}
+
+async fn failover_scenario() {
     let Ok(url) = std::env::var("DURABLE_PG_URL") else {
         eprintln!("DURABLE_PG_URL not set: skipped");
         return;

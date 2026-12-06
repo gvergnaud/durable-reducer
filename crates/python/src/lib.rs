@@ -9,7 +9,7 @@ use durable_engine::{
 };
 use durable_server::{Running, ServerConfig};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyValueError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
@@ -49,20 +49,40 @@ fn to_json<T: serde::Serialize>(v: &T) -> String {
 #[pyclass(module = "durable_reducer._native")]
 struct NativeClient {
     inner: Client,
+    /// Bumped by `abort_polls`: the inbox polls in flight drop their request.
+    aborts: tokio::sync::watch::Sender<u64>,
 }
 
 #[pymethods]
 impl NativeClient {
     #[new]
-    #[pyo3(signature = (url, retry_for_ms = 30_000))]
-    fn new(url: String, retry_for_ms: u64) -> Self {
+    #[pyo3(signature = (url, retry_for_ms = 30_000, deployment = None, build = None))]
+    fn new(url: String, retry_for_ms: u64, deployment: Option<String>, build: Option<String>) -> Self {
         Self {
-            inner: Client::new(url).with_retry_for(Duration::from_millis(retry_for_ms)),
+            inner: Client::new(url)
+                .with_retry_for(Duration::from_millis(retry_for_ms))
+                .with_deployment(deployment)
+                .with_build(build),
+            aborts: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Drop every inbox and activation poll in flight, and refuse later
+    /// ones, as a dying process does: the server sees the connections close,
+    /// releases the worker's leases at once, and grants none to this host.
+    fn abort_polls(&self) {
+        self.aborts.send_modify(|n| *n += 1);
     }
 
     fn health(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| runtime().block_on(self.inner.health()))
+            .map(|v| to_json(&v))
+            .map_err(err)
+    }
+
+    /// Returns `Liveness` JSON: whether workers of `deployment` poll.
+    fn deployment_liveness(&self, py: Python<'_>, deployment: String) -> PyResult<String> {
+        py.detach(|| runtime().block_on(self.inner.deployment_liveness(&deployment)))
             .map(|v| to_json(&v))
             .map_err(err)
     }
@@ -248,10 +268,21 @@ impl NativeClient {
         types: Vec<String>,
         wait_ms: u64,
     ) -> PyResult<Option<String>> {
+        // Aborted too: a dead host's poll must not take a lease nobody uses.
+        let mut aborted = self.aborts.subscribe();
+        if *aborted.borrow() > 0 {
+            return Err(PyRuntimeError::new_err(("aborted", "aborted: the host stopped")));
+        }
         let r = py
             .detach(|| {
-                runtime().block_on(self.inner.poll_hosted_activation(&worker, &types, wait_ms))
+                runtime().block_on(async {
+                    tokio::select! {
+                        r = self.inner.poll_hosted_activation(&worker, &types, wait_ms) => Some(r),
+                        _ = aborted.changed() => None,
+                    }
+                })
             })
+            .ok_or_else(|| PyRuntimeError::new_err(("aborted", "aborted: the host stopped")))?
             .map_err(err)?;
         Ok(r.map(|a| to_json(&a)))
     }
@@ -272,10 +303,54 @@ impl NativeClient {
             token,
             after_seq,
         };
+        let mut aborted = self.aborts.subscribe();
+        if *aborted.borrow() > 0 {
+            return Err(PyRuntimeError::new_err(("aborted", "aborted: the host stopped")));
+        }
         let r = py
-            .detach(|| runtime().block_on(self.inner.poll_inbox(&poll, wait_ms)))
+            .detach(|| {
+                runtime().block_on(async {
+                    tokio::select! {
+                        r = self.inner.poll_inbox(&poll, wait_ms) => Some(r),
+                        _ = aborted.changed() => None,
+                    }
+                })
+            })
+            .ok_or_else(|| PyRuntimeError::new_err(("aborted", "aborted: the host stopped")))?
             .map_err(err)?;
         Ok(to_json(&r))
+    }
+
+    /// The owner reports its activation failed: retried after a backoff,
+    /// paused once out of retries.
+    fn fail_activation(
+        &self,
+        py: Python<'_>,
+        ty: String,
+        id: String,
+        token: u64,
+        error: String,
+    ) -> PyResult<()> {
+        let key = EntityKey::new(ty, id);
+        py.detach(|| runtime().block_on(self.inner.fail_activation(&key, token, &error)))
+            .map_err(err)
+    }
+
+    /// Admin: run a paused entity again from its last commit.
+    /// `value` is JSON. Returns `SendReply` JSON.
+    fn resolve_promise(&self, py: Python<'_>, ty: String, id: String, promise: String, value: &str) -> PyResult<String> {
+        let value: serde_json::Value = parse("value", value)?;
+        let key = EntityKey::new(ty, id);
+        let r = py
+            .detach(|| runtime().block_on(self.inner.resolve_promise(&key, &promise, &value)))
+            .map_err(err)?;
+        Ok(to_json(&r))
+    }
+
+    fn resume(&self, py: Python<'_>, ty: String, id: String) -> PyResult<()> {
+        let key = EntityKey::new(ty, id);
+        py.detach(|| runtime().block_on(self.inner.resume(&key)))
+            .map_err(err)
     }
 
     fn release(&self, py: Python<'_>, ty: String, id: String, token: u64) -> PyResult<bool> {
@@ -422,10 +497,145 @@ impl NativeDevServer {
     }
 }
 
+/// One event of a [`NativeHost`], as a tuple: `(kind, key, id_or_now_ms, text_a, text_b, number)`.
+type HostEvent = (&'static str, Option<String>, Option<u64>, Option<String>, Option<String>, Option<u64>);
+
+/// A hosted worker's plumbing in Rust (`durable-host`): polls, lease renewals, commit queues, state
+/// patches and commit batching run on the Rust runtime; Python only queues commits and reads events. It
+/// writes a byte to `wake_fd` when events wait: Python's event loop watches that pipe.
+#[pyclass(module = "durable_reducer._native")]
+struct NativeHost {
+    inner: std::sync::Arc<durable_host::Host>,
+}
+
+#[pymethods]
+impl NativeHost {
+    #[new]
+    #[pyo3(signature = (url, types, name, wake_fd, deployment = None, build = None, poll_wait_ms = 2_000, renew_wait_ms = 3_000, retry_for_ms = 30_000, max_entities = 1_000, batch_commits = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        url: String,
+        types: Vec<String>,
+        name: String,
+        wake_fd: i32,
+        deployment: Option<String>,
+        build: Option<String>,
+        poll_wait_ms: u64,
+        renew_wait_ms: u64,
+        retry_for_ms: u64,
+        max_entities: usize,
+        batch_commits: bool,
+    ) -> Self {
+        let cfg = durable_host::HostConfig {
+            url,
+            types,
+            name,
+            deployment,
+            build,
+            poll_wait_ms,
+            renew_wait_ms,
+            retry_for_ms,
+            max_entities,
+            batch_commits,
+        };
+        let wake = Box::new(move || {
+            use std::io::Write;
+            use std::os::unix::io::FromRawFd;
+            // Borrowed, never closed here: Python owns the pipe. A full pipe already wakes the loop.
+            let mut pipe = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(wake_fd) });
+            let _ = pipe.write(&[1]);
+        });
+        Self { inner: durable_host::Host::new(cfg, runtime().handle().clone(), wake) }
+    }
+
+    fn start(&self) {
+        self.inner.start();
+    }
+
+    fn stop(&self, release: bool) {
+        self.inner.stop(release);
+    }
+
+    fn owned(&self) -> Vec<String> {
+        self.inner.owned()
+    }
+
+    /// Commits sent, and the requests that carried them.
+    fn counters(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (self.inner.commits_sent.load(Ordering::Relaxed), self.inner.commit_requests.load(Ordering::Relaxed))
+    }
+
+    /// Queue a commit (a JSON `Change`); a `landed` or `failed` event with `id` follows.
+    fn commit(&self, py: Python<'_>, key: &str, id: u64, change: &str) -> PyResult<()> {
+        let change: durable_host::Change =
+            py.detach(|| serde_json::from_str(change)).map_err(|e| PyValueError::new_err(format!("change: {e}")))?;
+        self.inner.commit(key, id, change);
+        Ok(())
+    }
+
+    fn publish(&self, py: Python<'_>, key: &str, id: u64, data: &str) -> PyResult<()> {
+        let data: serde_json::Value =
+            py.detach(|| serde_json::from_str(data)).map_err(|e| PyValueError::new_err(format!("data: {e}")))?;
+        self.inner.publish(key, id, data);
+        Ok(())
+    }
+
+    /// Queue, in order, what one entity's code committed (`kind` "c", a JSON `Change`) and published
+    /// ("e", JSON data) in one turn of its event loop: they group as one flush. A commit's fourth item, when
+    /// set, is its new state as JSON text, read here: the state never becomes a Python dict to dump.
+    fn queue_many(&self, py: Python<'_>, key: &str, items: Vec<(String, u64, String, Option<String>)>) -> PyResult<()> {
+        let pending = py
+            .detach(|| {
+                items
+                    .into_iter()
+                    .map(|(kind, id, json, state)| match kind.as_str() {
+                        "c" => {
+                            let mut change: durable_host::Change = serde_json::from_str(&json)?;
+                            if let Some(state) = state {
+                                change.state = serde_json::from_str(&state)?;
+                                change.has_state = true;
+                            }
+                            Ok(durable_host::Pending::Commit(id, change))
+                        }
+                        _ => serde_json::from_str(&json).map(|d| durable_host::Pending::Ephemeral(id, d)),
+                    })
+                    .collect::<Result<Vec<_>, serde_json::Error>>()
+            })
+            .map_err(|e| PyValueError::new_err(format!("queued item: {e}")))?;
+        self.inner.queue_many(key, pending);
+        Ok(())
+    }
+
+    #[pyo3(signature = (key, failure = None, release = true))]
+    fn finish(&self, key: &str, failure: Option<String>, release: bool) {
+        self.inner.finish(key, failure, release);
+    }
+
+    fn take_events(&self) -> Vec<HostEvent> {
+        use durable_host::Event;
+        self.inner
+            .take_events()
+            .into_iter()
+            .map(|e| match e {
+                Event::Owned { key, activation, state, schema } => {
+                    ("owned", Some(key), None, Some(activation), state, schema.map(u64::from))
+                }
+                Event::Items { key, items, move_to, now_ms } => ("items", Some(key), Some(now_ms), Some(items), move_to, None),
+                Event::Lost { key } => ("lost", Some(key), None, None, None, None),
+                Event::Landed { id, value } => ("landed", None, Some(id), None, None, Some(value)),
+                Event::Failed { id, code, message, lost } => ("failed", None, Some(id), Some(code), Some(message), Some(u64::from(lost))),
+                Event::Log { event, detail } => ("log", None, None, Some(event), Some(detail), None),
+            })
+            .collect()
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeClient>()?;
     m.add_class::<NativeDevServer>()?;
+    m.add_class::<NativeHost>()?;
     m.add_function(wrap_pyfunction!(hash, m)?)?;
     m.add("DurableError", m.py().get_type::<DurableError>())?;
     Ok(())

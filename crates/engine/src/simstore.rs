@@ -13,7 +13,7 @@
 //! The simulator owns the clock (`set_now`) and the faults; every node gets
 //! its own handle.
 
-use crate::model::{Durable, Millis, Record};
+use crate::model::{timer_changes, Durable, Entity, EntityKey, Millis, Record, Timer, TimerChange, TimerPos};
 use crate::store::{Leader, Leadership, Lsn, Recovered, Store, StoreError, Tail};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex};
 pub struct SimDbFaults {
     pub append_fail: f64,
     pub append_ambiguous: f64,
+    /// Mutation testing only: an append at a taken LSN overwrites the log
+    /// from there instead of failing `Fenced`, as a store without its fence
+    /// would. The simulation must catch it.
+    pub skip_fence: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -35,17 +39,31 @@ pub struct SimDbStats {
     pub unreachable: u64,
     pub checkpoints: u64,
     pub resets: u64,
+    /// Bytes written by checkpoints: images, and entity rows.
+    pub image_bytes: u64,
+    pub entity_bytes: u64,
+    /// Entity rows read back for entities memory dropped.
+    pub entity_loads: u64,
 }
 
 struct LeaderRow {
     node: String,
     addr: String,
     expires_at: Millis,
+    term: u64,
 }
 
 struct Db {
     log: BTreeMap<Lsn, Vec<u8>>,
+    /// Every pending timer, kept by each append (the Postgres `<p>_timers`
+    /// table): in firing order, and by (entity, key).
+    timers: BTreeMap<TimerPos, Timer>,
+    timer_at: BTreeMap<(EntityKey, String), TimerPos>,
     checkpoint: Option<(Lsn, Vec<u8>)>,
+    /// Per-entity checkpoints: one row per entity (the Postgres
+    /// `<p>_entities` table); `checkpoint` then holds the rest.
+    by_entity: bool,
+    entities: BTreeMap<EntityKey, Vec<u8>>,
     leader: Option<LeaderRow>,
     now: Millis,
     down_until: Millis,
@@ -66,7 +84,11 @@ impl SimDb {
         Self {
             db: Arc::new(Mutex::new(Db {
                 log: BTreeMap::new(),
+                timers: BTreeMap::new(),
+                timer_at: BTreeMap::new(),
                 checkpoint: None,
+                by_entity: false,
+                entities: BTreeMap::new(),
                 leader: None,
                 now: 0,
                 down_until: 0,
@@ -87,6 +109,14 @@ impl SimDb {
         }
     }
 
+    /// Checkpoint one row per entity, as the Postgres store does.
+    pub fn set_by_entity(&self, on: bool) {
+        self.db.lock().unwrap().by_entity = on;
+    }
+    /// Bytes of entity rows written by checkpoints so far.
+    pub fn entity_bytes_written(&self) -> u64 {
+        self.db.lock().unwrap().stats.entity_bytes
+    }
     pub fn set_now(&self, now: Millis) {
         self.db.lock().unwrap().now = now;
     }
@@ -114,6 +144,15 @@ impl SimDb {
     }
     pub fn stats(&self) -> SimDbStats {
         self.db.lock().unwrap().stats.clone()
+    }
+    /// How many pending timers the database holds (paged timers).
+    pub fn pending_timers(&self) -> usize {
+        self.db.lock().unwrap().pending_timers()
+    }
+
+    /// Whether the store holds a per-entity checkpoint row for `key`.
+    pub fn has_entity_row(&self, key: &EntityKey) -> bool {
+        self.db.lock().unwrap().entities.contains_key(key)
     }
     /// The node that holds an unexpired lease, if any.
     pub fn leader(&self) -> Option<String> {
@@ -146,6 +185,39 @@ fn corrupt(m: String) -> StoreError {
 }
 
 impl Db {
+    fn change_timer(&mut self, change: TimerChange) {
+        let (entity, key) = match &change {
+            TimerChange::Set(t) => (t.entity.clone(), t.key.clone()),
+            TimerChange::Remove { entity, key } => (entity.clone(), key.clone()),
+            TimerChange::RemoveAll { entity } => {
+                let keys: Vec<(EntityKey, String)> = self
+                    .timer_at
+                    .range((entity.clone(), String::new())..)
+                    .take_while(|((k, _), _)| k == entity)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in keys {
+                    if let Some(pos) = self.timer_at.remove(&k) {
+                        self.timers.remove(&pos);
+                    }
+                }
+                return;
+            }
+        };
+        if let Some(pos) = self.timer_at.remove(&(entity.clone(), key.clone())) {
+            self.timers.remove(&pos);
+        }
+        if let TimerChange::Set(t) = change {
+            self.timer_at.insert((entity, key), t.pos());
+            self.timers.insert(t.pos(), t);
+        }
+    }
+
+    /// How many pending timers the database holds.
+    fn pending_timers(&self) -> usize {
+        self.timers.len()
+    }
+
     fn reachable(&mut self, node: &str) -> Result<(), StoreError> {
         let cut = self.cut_until.get(node).is_some_and(|&u| self.now < u);
         if self.now < self.down_until || cut {
@@ -164,13 +236,18 @@ impl Db {
     }
 
     fn recovered(&self) -> Result<Recovered, StoreError> {
-        let (base, image) = match &self.checkpoint {
+        let (base, mut image): (Lsn, Durable) = match &self.checkpoint {
             Some((lsn, bytes)) => (
                 *lsn,
                 serde_json::from_slice(bytes).map_err(|e| corrupt(format!("checkpoint: {e}")))?,
             ),
             None => (0, Durable::default()),
         };
+        for (key, bytes) in &self.entities {
+            let e = serde_json::from_slice(bytes)
+                .map_err(|e| corrupt(format!("entity {key:?}: {e}")))?;
+            image.entities.insert(key.clone(), e);
+        }
         let records = self.records_after(base, usize::MAX)?;
         Ok(Recovered {
             base,
@@ -208,6 +285,10 @@ impl Store for SimStore {
         db.reachable(&self.node)?;
         db.stats.appends += 1;
         let cp = db.checkpoint.as_ref().map_or(0, |c| c.0);
+        if first > cp && db.log.contains_key(&first) && db.faults.skip_fence {
+            // The mutant: a stale leader's append replaces the new leader's.
+            db.log.split_off(&first);
+        }
         if first <= cp || db.log.contains_key(&first) {
             db.stats.fenced += 1;
             return Err(StoreError::Fenced(format!("lsn {first} is taken")));
@@ -226,6 +307,9 @@ impl Store for SimStore {
         for (i, r) in records.iter().enumerate() {
             let bytes = serde_json::to_vec(r).map_err(|e| StoreError::Io(e.to_string()))?;
             db.log.insert(first + i as Lsn, bytes);
+            for change in timer_changes(r) {
+                db.change_timer(change);
+            }
         }
         self.since_checkpoint += records.len() as u64;
         if ambiguous > 0.0 && db.rng.gen_bool(ambiguous) {
@@ -233,6 +317,24 @@ impl Store for SimStore {
             return Err(StoreError::Io("connection lost during COMMIT".into()));
         }
         Ok(())
+    }
+
+    fn pages_timers(&self) -> bool {
+        true
+    }
+
+    fn timers_from(&mut self, from: &TimerPos, limit: usize) -> Result<Vec<Timer>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        Ok(db.timers.range(from.clone()..).take(limit).map(|(_, t)| t.clone()).collect())
+    }
+
+    fn timers_of(&mut self, entity: &EntityKey) -> Result<Vec<Timer>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        let mut timers: Vec<Timer> = db.timers.values().filter(|t| &t.entity == entity).cloned().collect();
+        timers.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(timers)
     }
 
     fn read_after(&mut self, after: Lsn, max: usize) -> Result<Tail, StoreError> {
@@ -252,7 +354,78 @@ impl Store for SimStore {
     }
 
     fn checkpoint(&mut self, lsn: Lsn, image: &Durable) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(image).map_err(|e| StoreError::Io(e.to_string()))?;
+        self.write(lsn, image, None)
+    }
+
+    fn checkpoints_by_entity(&self) -> bool {
+        self.db.db.lock().unwrap().by_entity
+    }
+
+    fn checkpoint_entities(
+        &mut self,
+        lsn: Lsn,
+        meta: &Durable,
+        changed: &[(EntityKey, Entity)],
+        deleted: &[EntityKey],
+    ) -> Result<(), StoreError> {
+        self.write(lsn, meta, Some((changed, deleted)))
+    }
+
+    fn recover_live(&mut self) -> Result<(Recovered, Vec<EntityKey>), StoreError> {
+        let mut rec = self.recover()?;
+        let needed: std::collections::BTreeSet<EntityKey> = rec
+            .records
+            .iter()
+            .flat_map(|r| r.entity_keys())
+            .chain(rec.image.effects.values().map(|fx| &fx.entity))
+            .cloned()
+            .collect();
+        let evicted: Vec<EntityKey> = rec
+            .image
+            .entities
+            .iter()
+            .filter(|(k, e)| !e.live() && !needed.contains(*k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &evicted {
+            rec.image.entities.remove(k);
+        }
+        Ok((rec, evicted))
+    }
+
+    fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        db.stats.entity_loads += keys.len() as u64;
+        keys.iter()
+            .filter_map(|k| db.entities.get(k).map(|b| (k, b)))
+            .map(|(k, b)| {
+                serde_json::from_slice(b).map_err(|e| corrupt(format!("entity {k:?}: {e}")))
+            })
+            .collect()
+    }
+}
+
+impl SimStore {
+    /// One checkpoint, all or nothing: the image (or, by entity, the image
+    /// without its entities and the changed rows), then the log trimmed.
+    fn write(
+        &mut self,
+        lsn: Lsn,
+        image: &Durable,
+        changed: Option<(&[(EntityKey, Entity)], &[EntityKey])>,
+    ) -> Result<(), StoreError> {
+        let io = |e: serde_json::Error| StoreError::Io(e.to_string());
+        let (changed, deleted) = match changed {
+            Some((c, d)) => (Some(c), d),
+            None => (None, &[][..]),
+        };
+        let bytes = serde_json::to_vec(image).map_err(io)?;
+        let rows: Vec<(EntityKey, Vec<u8>)> = changed
+            .unwrap_or_default()
+            .iter()
+            .map(|(k, e)| Ok((k.clone(), serde_json::to_vec(e).map_err(io)?)))
+            .collect::<Result<_, StoreError>>()?;
         let mut db = self.db.db.lock().unwrap();
         db.reachable(&self.node)?;
         let prev = db.checkpoint.as_ref().map_or(0, |c| c.0);
@@ -264,7 +437,18 @@ impl Store for SimStore {
             db.log.contains_key(&lsn),
             "a checkpoint covers records that are in the log"
         );
+        db.stats.image_bytes += bytes.len() as u64;
         db.checkpoint = Some((lsn, bytes));
+        if changed.is_none() {
+            db.entities.clear();
+        }
+        for (k, body) in rows {
+            db.stats.entity_bytes += body.len() as u64;
+            db.entities.insert(k, body);
+        }
+        for k in deleted {
+            db.entities.remove(k);
+        }
         db.log = db.log.split_off(&(prev + 1));
         db.stats.checkpoints += 1;
         Ok(())
@@ -281,16 +465,23 @@ impl Leadership for SimStore {
             .as_ref()
             .is_none_or(|l| l.node == node || l.expires_at <= now);
         if free {
+            let term = match &db.leader {
+                Some(l) if l.node == node => l.term,
+                Some(l) => l.term + 1,
+                None => 1,
+            };
             db.leader = Some(LeaderRow {
                 node: node.into(),
                 addr: addr.into(),
                 expires_at: now + ttl_ms,
+                term,
             });
         }
         let l = db.leader.as_ref().unwrap();
         Ok(Leader {
             node: l.node.clone(),
             addr: l.addr.clone(),
+            term: l.term,
         })
     }
 
