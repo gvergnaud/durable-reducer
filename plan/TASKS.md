@@ -63,7 +63,7 @@ Taken first. That run predates R02's fix, T06 and T07: re-measure on the latest 
 
 
 ### R06b · burst: durable 2.2 s or 3.3 s per run
-- status: todo
+- status: doing · 6 Dec · cause named, a bench race (DASH 034508c7aae5): burst sent its 10 messages one after the other, so they spanned 10 × the send latency; past the turn's first 1 s model call the last ones land in the second call, which then needs a third (+1 s, same tools). The VM's 3.3 s runs had send p50 120-130 ms, its 2.2 s runs 90-100 ms; Mac with 80 vs 130 ms between sends: 2.11 vs 3.11 s. Fix: the 9 follow-ups go together once the first is in; the stub counts `model_calls`. Mac after the fix, workers 4, clients 2, 2 runs: D 2.11/2.11 vs T 2.20/2.21 s, 32 model calls on both. Left: 3 VM runs after L03d
 - goal: find the ~1 s step: on the VM durable burst turns take 2.2 s in some runs and 3.3 s in others (every turn of a run alike), Temporal 2.8 s. Suspects: the worker's inbox renew wait (`renew_wait_ms` 1 000 in the SDK's durable sessions; 500 in the bench workers), the controller's committed-event poll backoff (`committed_poll_max_interval_seconds` 1.0).
 - done when: burst within 10 % of Temporal in 3 runs, the cause named.
 ### T01 · G2 part 1: timer deadlines survive a rerun
