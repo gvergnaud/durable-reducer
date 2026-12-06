@@ -912,6 +912,16 @@ def front(gw: Gateway) -> Starlette:
         info = {"through_seq": lease["through_seq"], "build": lease["build"]} if ok else None
         return await gw.apply(key, {"kind": "commit", "req": b, "lease": info})
 
+    async def commits(b: dict[str, Any], r: Request) -> Any:
+        # The Rust host's batch (`/v1/commits`): each commit accepted or refused on its own, in order.
+        results: list[dict[str, Any]] = []
+        for req in b["commits"]:
+            try:
+                results.append({"ok": await commit(req, r)})
+            except Refused as e:
+                results.append({"err": {"status": Refused.STATUS.get(e.code, 400), "code": e.code, "message": e.message}})
+        return {"results": results}
+
     async def rehydrate(b: dict[str, Any], _r: Request) -> Any:
         key = key_of(b["entity"])
         got = await gw.call(key, "get", {"snap": True})
@@ -1054,6 +1064,7 @@ def front(gw: Gateway) -> Starlette:
             Route("/v1/update", endpoint(update), methods=post),
             Route("/v1/update/{id}", update_status),
             Route("/v1/commit", endpoint(commit), methods=post),
+            Route("/v1/commits", endpoint(commits), methods=post),
             Route("/v1/rehydrate", endpoint(rehydrate), methods=post),
             Route("/v1/entity", endpoint(view), methods=post),
             Route("/v1/status", endpoint(status), methods=post),
