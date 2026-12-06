@@ -60,6 +60,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - status: doing · 6 Dec
 - goal: the cleaned code (Rust host only, K3) on a Blokhus VM, same protocol as T28/T28b and L04: `loop full`, median of 3, backends of #93480 (Temporal SQLite and Postgres, Kairos, Restate, durable), plus S3 (longest session), the vibe.work load and sleepers.
 - done when: medians for every row; deltas vs the numbers before the cleanup.
+- VMs (8 vCPU/16 GB, forks of snap_c2c4, expire 7 Dec ~20:15 UTC, delete at the end): A sbx_ae952358f60449a6aa18ea4513a9bff9 `/work/p1a.sh` (the 11 rows of comparison.json's bench block, synth protocol, Temporal SQLite FULL vs durable, ×3); B sbx_5ffa2d3db4754d22ae720da08dd274b1 `/work/p1b.sh` (T28: temporal, durable, restate, 5 scenarios ×3); C sbx_dd79c724b7a64925945d4c5b89d90e08 `/work/p1c.sh` (T28b: Temporal SQLite FULL, Temporal PG, Kairos PG + durable, ×3); D sbx_7a257261b29c46ab89fb1b7d362c6840 `/work/p1d.sh` (loop full --runs 3); E sbx_51164ee0c82b48ff853d0280e1e1d872 `/work/p1e.sh` (vibe.work turnload, 3 nodes × 8 shards, DR bfc0b19 before vs 175206a after, ×3). Results under `/work/p1/<a-e>/`.
 
 ### P2 · comparison.json, #93480 tables, the Mistral app
 - status: todo
