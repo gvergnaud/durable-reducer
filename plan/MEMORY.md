@@ -164,6 +164,9 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Fact (R06): sniffio was missing from agents_controller: httpcore retried `import sniffio` on every lock, ~20 % of the bench process CPU (92 k failed imports, 57 of 291 s). Installed in the bench venvs (both backends); prod PR #94585 by sniffio-fix.
 - Bench (L03d): `BENCH_CLIENT_PROCESSES=N` runs the clients in N processes (`workloads/clients.py`, `client_proc.py`), a TCP coordinator lines them up after the warm-up and for lockstep turns; their CPU is `cpu_ms_per_turn.client_processes`.
 
+- Fact (R06, 6 Dec): with ONE controller process the bench's lockstep triggers pass up to 200 Sessions on both backends (VM, 8 vCPU); at 300+ both time out. At 200: durable 0 failures, p50 −2 %, CPU +22 %, stored −63 % vs Temporal.
+- Trap (L03d): an extra Temporal controller numbers relayed worker events from the first it sees: start it before any Session starts, or its event stream waits forever.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).
