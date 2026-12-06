@@ -157,6 +157,13 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - VM T28b: Kairos built at `/work/t28b/kairos/target/release/kairos` (protoc in `/work/t28b/protoc`); `temporalio/auto-setup:1.29.1` pulled; `/work/t28b/run.sh` (all three) and `run-pg.sh` (Postgres rows only). Kairos refuses a superuser DB role: `migrate --grant-to kairos` as superuser, serve as role `kairos`. Uploading a file to `/work/t28*` does not install it: copy it into `/work/dashboard` and check its md5 there, or the run silently uses the old bench (it happened: the first Postgres rows were SQLite runs). On the VM, `pkill -f <script>` also kills the sandbox_exec shell whose command line names it: kill by pid.
 - T28 Temporal-SQLite rows ran at `synchronous=NORMAL` (VM run.sh had no BENCH_TEMPORAL_ARGS); equal-durability Temporal rows are T28b's.
 
+- Fact (T20, 6 Dec): 3 nodes x 8 shards on separate VMs carry the projected vibe.work peak (32.7 turns/s, ~9 500 in flight) at 0 failures, commit p99 7.7 ms, ~13 % CPU per node; 1 shard holds it too but with p99 ~1.1-1.3 s on sends and commits. `crates/host/examples/turnload.rs` is the load.
+- Trap (T20): a `/v1/commits` batch holds entities of many shards; the server splits it by shard (DR bfc0b19). Without that, batched commits outside shard 0 fail `not_found`.
+- Trap (T20): shard placement: each node takes its preferred shards at once only if the nodes start within a lease of each other; Blokhus exec calls run one at a time, so start them back to back without sleeps and check `/v1/health` (leader per shard) before a run. Blokhus T20 VMs had no curl/wget/ps: python3 urllib, /proc.
+- Fact (R06, 6 Dec): the bench's controller ran with the tests' DB pool 5 + 5; prod is 20 + 20 (`POSTGRES_POOL_SIZE`, `POSTGRES_POOL_MAX_OVERFLOW`). With 10, triggers 200 durable (Mac) 1.37 turns/s, p50 93 s; with 40, 2.45 turns/s, p50 59 s. The bench now sets 20 + 20 (DASH f8502dc0544a).
+- Fact (R06): sniffio was missing from agents_controller: httpcore retried `import sniffio` on every lock, ~20 % of the bench process CPU (92 k failed imports, 57 of 291 s). Installed in the bench venvs (both backends); prod PR #94585 by sniffio-fix.
+- Bench (L03d): `BENCH_CLIENT_PROCESSES=N` runs the clients in N processes (`workloads/clients.py`, `client_proc.py`), a TCP coordinator lines them up after the warm-up and for lockstep turns; their CPU is `cpu_ms_per_turn.client_processes`.
+
 ## Where things are reported
 
 - #93480 body: the gap table (G1-G9), the guarantees table and the perf/cost tables. Update rows in place; give each number its kind (measured / extrapolated / estimated).
