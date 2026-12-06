@@ -17,7 +17,7 @@ Source of the plan: page `durable-arch-review` v5 (chunks 1 to 8, "borrowed from
 From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No new feature: delete dead code rather than stack on it. Each step ends with the 9 DASH suites, the simulations on 3 000 seeds, `cargo test --workspace` and the DR Python tests green. Ordered by gravity, then by what unblocks the rest (durable-arch: consolidate first: Rust host by default, pure reducer out of the hot path, hosted-entities merged into main). Tests 1-3 of the page (failover at 5-10 k Sessions, slow Postgres, snapshots across builds) are not asked for now.
 
 ### K1 · one worker host: Rust by default, the Python host deleted (moyenne)
-- status: todo
+- status: done (6 Dec) · DR 4fc120d, DASH c147b74a96cb. `Host`/`HostedContext` = the Rust host (`_host.py`, ex `_rhost.py`), no switch; `_hosted.py`, `_patch.py`, their 3 Python test files and the `apply_patches` example deleted (−1 000 lines). `commits_sent` counts a group once (test_hosted's burst test caught it). The queue's grouping rules: a Rust test over 10 000 random queues (the failure-drains-the-rest rule stays covered by the DASH suites). The messaging test is green on Rust (12/12). Green: cargo test --workspace, sims 3 000 seeds (11/11), 9 DASH suites, DR Python 30 passed ×3. Found: test_listen_mailbox_durable's crash hand-off test fails before K1 too (bfc0b19, both hosts) → K10
 - why: the same protocol written twice (Python `_hosted.py` + `_patch.py`, Rust `crates/host` + `patch.rs`), two state diffs; 1 messaging test red on Rust. Rust wins with several Sessions per process, the prod case (24 Sessions: −10 % worker CPU, −28 % p50).
 - done when: the messaging test green on Rust; `Host` is the Rust host with no switch (`DURABLE_RUST_HOST` gone); the Python host loop and its Python diff deleted; DASH `sessions.py` keeps one path; 9 suites + DR Python tests green.
 
@@ -30,6 +30,11 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - status: todo
 - why: `check_patch` clones the state, applies the patch and serializes it to measure its size, then apply does it again: O(state) per commit, ~7 per turn, on 0.5-2 MB states.
 - done when: the patch is applied once (checked on the copy that is kept) and the state size is kept up to date instead of serialized again; a test for a patch that would pass the size limit; `cargo test --workspace` and sims green.
+
+### K10 · a crashed listen-mailbox owner's successor times out (found in K1, pre-existing)
+- status: todo
+- found: `agents_sdk/tests/worker/test_listen_mailbox_durable.py::test_a_crashed_owner_hands_the_handled_events_and_the_state_to_the_next_one` fails on bfc0b19 with both hosts (Python 30 s, Rust 90 s) and after K1: a TimeoutError in the test, then `LeaseLost: stale_lease` when the new worker closes its local session. 6/7 of the file pass.
+- done when: cause named and fixed at the root; the file 7/7 three times.
 
 ### K4 · snapshots read across builds (moyenne à haute)
 - status: todo, waits on a decision: the page's fix is test 3, not asked for now. The hosted mode has no schema number or migration (reducer mode has).
