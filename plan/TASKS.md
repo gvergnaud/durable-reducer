@@ -52,7 +52,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - status: done (6 Dec) · DR 5062254: docs/design.md §9 says the agent loop's sleep is a server timer, a sleep in a tool, a hook or sandbox code keeps the Session loaded (a crash reruns the step); accepted.
 
 ### K9 · bench code (Restate and Kairos gateways) in #93480's branch (basse)
-- status: todo · not to merge: say it in #93480 and keep it out of any product PR.
+- status: done (6 Dec) · said in #93480's new section "Tech debt cleaned" (not to merge, keep out of any product PR).
 
 ## Already done (for the record)
 
