@@ -54,6 +54,17 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 ### K9 · bench code (Restate and Kairos gateways) in #93480's branch (basse)
 - status: done (6 Dec) · said in #93480's new section "Tech debt cleaned" (not to merge, keep out of any product PR).
 
+## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")
+
+### P1 · VM re-measure, same protocol as before
+- status: doing · 6 Dec
+- goal: the cleaned code (Rust host only, K3) on a Blokhus VM, same protocol as T28/T28b and L04: `loop full`, median of 3, backends of #93480 (Temporal SQLite and Postgres, Kairos, Restate, durable), plus S3 (longest session), the vibe.work load and sleepers.
+- done when: medians for every row; deltas vs the numbers before the cleanup.
+
+### P2 · comparison.json, #93480 tables, the Mistral app
+- status: todo
+- done when: comparison.json and #93480's tables carry the new numbers with the delta vs before (one writer at a time with durable-synthesis); durable-app redeployed the app and checked the live page; VM deleted; main has one line with the key numbers before and after.
+
 ## Already done (for the record)
 
 | what | commit | result |
