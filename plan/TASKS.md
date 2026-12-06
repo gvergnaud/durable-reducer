@@ -41,7 +41,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - status: todo, waits on test 7 (cost of a shard at S = 1, 16, 64), not asked for now: no code change, choose S before prod.
 
 ### K6 · hosted-entities merged into main (basse)
-- status: todo, after K1-K3 so main gets the cleaned code
+- status: done (6 Dec) · main 3e8f03b merges hosted-entities (48 commits since f00248d; main had only plan/ since, no conflict); the code on main = ae7b8b6, tested green in K2. hosted-entities fast-forwarded to main: both name the same commit; new DR work goes on main
 - done when: DR `main` = `hosted-entities` (fast-forward or merge), CI/tests green on main, MEMORY.md says main.
 
 ### K7 · one table of the settings in docs/design.md (basse)
