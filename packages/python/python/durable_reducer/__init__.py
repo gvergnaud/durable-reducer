@@ -52,11 +52,7 @@ from ._entity import (
     apply_batch,
     outcome_json,
 )
-from ._hosted import EndStatus, Host, HostedContext, InboxItem, LeaseLost
-
-if __import__("os").environ.get("DURABLE_RUST_HOST") == "1":
-    # The hosted plumbing in Rust (durable-host): same API, polls and commit queues off the Python loop.
-    from ._rhost import RustHost as Host  # noqa: F811
+from ._host import EndStatus, Host, HostedContext, InboxItem, LeaseLost
 from ._worker import NonDeterminismError, Worker, WorkerStats
 
 __all__ = [

@@ -1,5 +1,5 @@
-//! The change between two JSON states, as the server's `state_patch` operations: the Rust port of the
-//! Python package's `_patch.py`, so a host sends a commit's change without a Python round trip.
+//! The change between two JSON states, as the server's `state_patch` operations, so a host sends a commit's
+//! change without a Python round trip.
 //!
 //! A hosted owner commits after every step of a long-lived entity: sending the change instead of the whole
 //! state keeps a commit's bytes and the server's writes proportional to what changed.

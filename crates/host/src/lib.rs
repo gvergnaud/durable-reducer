@@ -143,9 +143,9 @@ pub struct Host {
     pub commits_sent: AtomicU64,
     pub commit_requests: AtomicU64,
     /// How long an entity's flusher waits after a commit lands before it takes the next group
-    /// (`DURABLE_FLUSH_LINGER_US`): the owner's next commits join it, as with the Python host, whose flusher
-    /// sees a landing only on its loop's next turn. 2 ms by default: on S3, 0 / 0.5 / 2 / 5 ms gave 146 / 119 /
-    /// 102 / 102 KB stored per turn and 1366 / 1171 / 1063 / 1063 commit requests for 150 turns.
+    /// (`DURABLE_FLUSH_LINGER_US`): the owner's next commits, queued on its loop's next turns, join it. 2 ms
+    /// by default: on S3, 0 / 0.5 / 2 / 5 ms gave 146 / 119 / 102 / 102 KB stored per turn and 1366 / 1171 /
+    /// 1063 / 1063 commit requests for 150 turns.
     flush_linger: Duration,
 }
 
@@ -655,5 +655,62 @@ async fn batch_loop(host: Arc<Host>, mut rx: mpsc::UnboundedReceiver<BatchItem>)
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(alone: bool) -> Change {
+        let json = if alone { serde_json::json!({ "active": true }) } else { serde_json::json!({ "events": [1] }) };
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// Over random queues of commits (alone or not) and ephemeral events: the groups come out in queue order,
+    /// each item once; an ephemeral event and a commit that must leave alone are groups of their own; the other
+    /// commits group with the ones right after them, up to the next one that cannot.
+    #[test]
+    fn groups_keep_the_queue_order_and_leave_alone_what_must() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..10_000 {
+            let len = (next() % 12) as u64;
+            let mut kinds = Vec::new();
+            let mut pending = VecDeque::new();
+            for id in 0..len {
+                let kind = next() % 3;
+                kinds.push(kind);
+                pending.push_back(match kind {
+                    0 => Pending::Ephemeral(id, Value::Null),
+                    1 => Pending::Commit(id, change(true)),
+                    _ => Pending::Commit(id, change(false)),
+                });
+            }
+            let mut seen = Vec::new();
+            while let Some(group) = take_group(&mut pending) {
+                match group {
+                    Group::Ephemeral(id, _) => seen.push(vec![id]),
+                    Group::Commits(changes) => seen.push(changes.iter().map(|(id, _)| *id).collect()),
+                }
+            }
+            let flat: Vec<u64> = seen.iter().flatten().copied().collect();
+            assert_eq!(flat, (0..len).collect::<Vec<_>>(), "each item once, in queue order");
+            for group in &seen {
+                let first = group[0] as usize;
+                if kinds[first] != 2 {
+                    assert_eq!(group.len(), 1, "an ephemeral event or a commit that must leave alone goes alone");
+                    continue;
+                }
+                assert!(group.iter().all(|id| kinds[*id as usize] == 2), "only groupable commits group");
+                let after = *group.last().unwrap() as usize + 1;
+                assert!(after == kinds.len() || kinds[after] != 2, "a group takes every groupable commit after it");
+            }
+        }
     }
 }

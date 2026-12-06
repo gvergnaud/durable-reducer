@@ -1,9 +1,27 @@
-"""The hosted entities' plumbing in Rust (``durable-host``): the same ``Host`` and ``HostedContext`` API as
-``_hosted.py``, with the polls, lease renewals, commit queues, state patches and commit batching running on
-the Rust runtime instead of Python tasks and executor threads.
+"""Hosted entities: a long-lived owner per entity instead of one reducer call per batch.
 
-Python only queues commits (``NativeHost.commit``) and reads what happened as events, woken by a byte on a
-pipe its event loop watches. Chosen with ``DURABLE_RUST_HOST=1`` (see ``__init__.py``).
+A worker that hosts an entity type gets each entity's lease *for good*: it keeps the entity in memory (for
+example a running agent session), receives its inbox as a stream, and commits by itself whenever its state
+changes. Each commit is fenced by the lease token and is durable when it returns. It may carry the new state,
+events for the entity's event log, update answers, timers and the entity's end.
+
+    async def run_session(ctx: HostedContext) -> None:
+        state = ctx.state or {"turns": 0}
+        async for item in ctx.items():
+            state = {"turns": state["turns"] + 1}
+            await ctx.commit(state=state, consume=item.seq, events=[{"turn": state["turns"]}])
+
+    host = Host(url, types=["session"], run_entity=run_session)
+    await host.run()
+
+When the owner is lost (crash, partition, missed renewals), another worker gets the entity once the lease
+expires, from the last commit: the inbox items not consumed yet are delivered again, and an entity committed
+``active=True`` is re-activated even with an empty inbox. A fenced-off owner's next call raises
+:class:`LeaseLost` and its task is cancelled.
+
+The plumbing runs in Rust (``durable-host``): polls, lease renewals, commit queues, state patches and commit
+batching across entities. Python only queues commits (``NativeHost.queue_many``) and reads what happened as
+events, woken by a byte on a pipe its event loop watches.
 """
 
 from __future__ import annotations
@@ -14,20 +32,45 @@ import json
 import os
 import time
 import uuid
-from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Mapping, Optional, Sequence
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Literal, Mapping, Optional, Sequence
 
-from ._hosted import EndStatus, InboxItem, LeaseLost, _item
 from ._native import DurableError, NativeHost
 
-__all__ = ["RustHost", "RustHostedContext"]
+__all__ = ["EndStatus", "Host", "HostedContext", "InboxItem", "LeaseLost"]
 
+EndStatus = Literal["completed", "failed"]
 _UNCHANGED: Any = object()
 
 
-class RustHostedContext:
-    """One owned entity, as its owner sees it (the ``HostedContext`` API)."""
+class LeaseLost(Exception):
+    """This worker no longer owns the entity: another one does, or it ended."""
 
-    def __init__(self, host: "RustHost", act: Mapping[str, Any], state: Any, schema: Optional[int]) -> None:
+
+@dataclass(frozen=True)
+class InboxItem:
+    seq: int
+    type: str
+    payload: Any
+    update_id: Optional[str]
+    source: Mapping[str, Any]
+
+
+def _item(raw: Mapping[str, Any]) -> InboxItem:
+    action = raw["action"]
+    return InboxItem(
+        seq=raw["seq"],
+        type=action["type"],
+        payload=action.get("payload"),
+        update_id=raw.get("update_id"),
+        source=raw.get("source", {}),
+    )
+
+
+class HostedContext:
+    """One owned entity, as its owner sees it."""
+
+    def __init__(self, host: "Host", act: Mapping[str, Any], state: Any, schema: Optional[int]) -> None:
         self._host = host
         self.type: str = act["entity"]["type"]
         self.id: str = act["entity"]["id"]
@@ -48,9 +91,7 @@ class RustHostedContext:
         self.commits_sent = 0
         self.move_to: Optional[str] = None
 
-    # The owner commits its state as JSON text (``state_json``): read back only when someone asks.
-    accepts_state_json = True
-
+    # The owner may commit its state as JSON text (``state_json``): read back only when someone asks.
     @property
     def state(self) -> Any:
         if isinstance(self._state, _JsonText):
@@ -97,7 +138,7 @@ class RustHostedContext:
         return items
 
     async def commit(self, **change: Any) -> int:
-        """See ``HostedContext.commit``: durable when it returns; grouped with the ones queued meanwhile."""
+        """Durable when it returns; grouped with the commits queued meanwhile (see ``commit_nowait``)."""
         return await asyncio.shield(self.commit_nowait(**change))
 
     def commit_nowait(
@@ -168,11 +209,11 @@ class _JsonText:
         self.text = text
 
 
-HostedRun = Callable[[RustHostedContext], Coroutine[Any, Any, None]]
+HostedRun = Callable[[HostedContext], Coroutine[Any, Any, None]]
 
 
-class RustHost:
-    """Owns entities of ``types``: one ``run_entity(ctx)`` task per entity (the ``Host`` API)."""
+class Host:
+    """Owns entities of ``types``: one ``run_entity(ctx)`` task per entity."""
 
     def __init__(
         self,
@@ -192,7 +233,7 @@ class RustHost:
         self.url = url
         self.types = list(types)
         self.run_entity = run_entity
-        self.name = name or f"py-host-{uuid.uuid4().hex[:8]}"
+        self.name = name or f"host-{uuid.uuid4().hex[:8]}"
         self.log = log
         self._read_fd, self._write_fd = os.pipe()
         os.set_blocking(self._read_fd, False)
@@ -210,7 +251,7 @@ class RustHost:
             max_entities,
             batch_commits,
         )
-        self._contexts: Dict[str, RustHostedContext] = {}
+        self._contexts: Dict[str, HostedContext] = {}
         self._owned: Dict[str, "asyncio.Task[None]"] = {}
         self._works: Dict[str, "asyncio.Task[None]"] = {}
         self._waiting: Dict[int, tuple] = {}
@@ -218,7 +259,7 @@ class RustHost:
         self._stopped: Optional[asyncio.Event] = None
         self._release_on_stop = True
         # Commits and publishes queued during one loop tick, per entity in order: shipped together,
-        # so the Rust flusher sees a whole tick's work at once (as the Python host's flusher does).
+        # so the Rust flusher sees a whole tick's work at once.
         self._outbox: Dict[str, List[tuple]] = {}
         self._ship_scheduled = False
 
@@ -247,7 +288,7 @@ class RustHost:
             self.log(event, {"host": self.name, **detail})
 
     def _expect(
-        self, ctx: RustHostedContext, consume: Optional[int], state: Any, schema: Optional[int], end: Any, ephemeral: bool = False
+        self, ctx: HostedContext, consume: Optional[int], state: Any, schema: Optional[int], end: Any, ephemeral: bool = False
     ) -> tuple[int, "asyncio.Future[int]"]:
         id = next(self._ids)
         landed: "asyncio.Future[int]" = asyncio.get_running_loop().create_future()
@@ -287,7 +328,7 @@ class RustHost:
                     ctx._queue.put_nowait(_item(raw))
             elif kind == "owned":
                 act = json.loads(a)
-                ctx = RustHostedContext(self, act, json.loads(b) if b is not None else None, value)
+                ctx = HostedContext(self, act, json.loads(b) if b is not None else None, value)
                 self._contexts[key] = ctx
                 self._log("owned", entity=key, version=ctx.version, items=len(act["items"]))
                 self._owned[key] = asyncio.create_task(self._own(ctx), name=f"own {key}")
@@ -304,7 +345,9 @@ class RustHost:
             return
         landed, ctx, consume, state, schema, end, ephemeral = waiting
         if not ephemeral:
-            ctx.commits_sent += 1
+            # A group's commits land with one version: count the group once.
+            if value != ctx.version:
+                ctx.commits_sent += 1
             ctx.version = value
             if consume is not None:
                 ctx.consumed = max(ctx.consumed, consume)
@@ -352,7 +395,7 @@ class RustHost:
         if owner is not None:
             await asyncio.gather(owner, return_exceptions=True)
 
-    async def _own(self, ctx: RustHostedContext) -> None:
+    async def _own(self, ctx: HostedContext) -> None:
         key = ctx.key
         work: "asyncio.Task[None]" = asyncio.create_task(self.run_entity(ctx))
         self._works[key] = work
