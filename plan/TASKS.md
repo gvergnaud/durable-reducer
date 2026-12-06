@@ -45,11 +45,11 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - done when: DR `main` = `hosted-entities` (fast-forward or merge), CI/tests green on main, MEMORY.md says main.
 
 ### K7 · one table of the settings in docs/design.md (basse)
-- status: todo
+- status: done (6 Dec) · DR 5062254: docs/design.md §5c, 28 settings with default, flag/field/env and effect (leases, renewals, polls, group wait, batching, unload, eviction, leadership lease, shards, checkpoints, limits, retentions, idempotency, timers window, pauses, fsync, auth)
 - done when: lease 10 s, renew 3 s, group wait 2 ms, unload 60 s, eviction, checkpoints, retention 30 d, idempotency 24 h... each with its flag/env and default, in one table.
 
 ### K8 · `agents.sleep` in sandbox user code stays in memory (basse)
-- status: todo · accept and document (docs/design.md, the Agents SDK durable doc).
+- status: done (6 Dec) · DR 5062254: docs/design.md §9 says the agent loop's sleep is a server timer, a sleep in a tool, a hook or sandbox code keeps the Session loaded (a crash reruns the step); accepted.
 
 ### K9 · bench code (Restate and Kairos gateways) in #93480's branch (basse)
 - status: todo · not to merge: say it in #93480 and keep it out of any product PR.
