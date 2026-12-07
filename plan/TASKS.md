@@ -57,14 +57,17 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 ## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")
 
 ### P1 · VM re-measure, same protocol as before
-- status: doing · 6 Dec
+- status: done (7 Dec) · all 5 VMs deleted. comparison.json `remeasure_p1` (DASH dbd1c4ec14f5), #93480 'Re-measure after the cleanup'. vibe.work load before → after (same VM): send p50 9.0 → 7.9 ms (−12 %), commit p50 8.1 → 7.0 (−14 %), p99s −5 to −8 %, node CPU −2 %. Bench rows and yardsticks: durable ÷ X improved in most cells (vibebot_day 0.99 → 0.81, s3 1.41 → 1.12, many_sessions vs Kairos 0.84 → 0.63), worse: s2 0.92 → 1.01, big_outputs vs Kairos 0.66 → 0.80, tool_storm vs Temporal PG 0.56 → 0.67. Fixed on the way: restate-gateway `/v1/commits` (DR 1956e4e), loop.py survives a run timeout (DASH 0ab46ac19f98). Open: routines durable 143/300 lost turns (Temporal 5) → P3.
 - goal: the cleaned code (Rust host only, K3) on a Blokhus VM, same protocol as T28/T28b and L04: `loop full`, median of 3, backends of #93480 (Temporal SQLite and Postgres, Kairos, Restate, durable), plus S3 (longest session), the vibe.work load and sleepers.
 - done when: medians for every row; deltas vs the numbers before the cleanup.
 - VMs (8 vCPU/16 GB, forks of snap_c2c4, expire 7 Dec ~20:15 UTC, delete at the end): A sbx_ae952358f60449a6aa18ea4513a9bff9 `/work/p1a.sh` (the 11 rows of comparison.json's bench block, synth protocol, Temporal SQLite FULL vs durable, ×3); B sbx_5ffa2d3db4754d22ae720da08dd274b1 `/work/p1b.sh` (T28: temporal, durable, restate, 5 scenarios ×3); C sbx_dd79c724b7a64925945d4c5b89d90e08 `/work/p1c.sh` (T28b: Temporal SQLite FULL, Temporal PG, Kairos PG + durable, ×3); D sbx_7a257261b29c46ab89fb1b7d362c6840 `/work/p1d.sh` (loop full --runs 3); E sbx_51164ee0c82b48ff853d0280e1e1d872 `/work/p1e.sh` (vibe.work turnload, 3 nodes × 8 shards, DR bfc0b19 before vs 175206a after, ×3). Results under `/work/p1/<a-e>/`.
 
 ### P2 · comparison.json, #93480 tables, the Mistral app
-- status: todo
+- status: doing · comparison.json and #93480 written; waits on durable-app's redeploy
 - done when: comparison.json and #93480's tables carry the new numbers with the delta vs before (one writer at a time with durable-synthesis); durable-app redeployed the app and checked the live page; VM deleted; main has one line with the key numbers before and after.
+
+### P3 · routines: durable loses 143 of 300 turns at loop full size
+- status: todo · found in P1 (5 Dec, one run: 0 lost). Local docker (OrbStack) is down: needs a VM or docker back.
 
 ## Already done (for the record)
 
