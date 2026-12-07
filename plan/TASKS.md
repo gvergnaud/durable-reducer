@@ -63,7 +63,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - VMs (8 vCPU/16 GB, forks of snap_c2c4, expire 7 Dec ~20:15 UTC, delete at the end): A sbx_ae952358f60449a6aa18ea4513a9bff9 `/work/p1a.sh` (the 11 rows of comparison.json's bench block, synth protocol, Temporal SQLite FULL vs durable, ×3); B sbx_5ffa2d3db4754d22ae720da08dd274b1 `/work/p1b.sh` (T28: temporal, durable, restate, 5 scenarios ×3); C sbx_dd79c724b7a64925945d4c5b89d90e08 `/work/p1c.sh` (T28b: Temporal SQLite FULL, Temporal PG, Kairos PG + durable, ×3); D sbx_7a257261b29c46ab89fb1b7d362c6840 `/work/p1d.sh` (loop full --runs 3); E sbx_51164ee0c82b48ff853d0280e1e1d872 `/work/p1e.sh` (vibe.work turnload, 3 nodes × 8 shards, DR bfc0b19 before vs 175206a after, ×3). Results under `/work/p1/<a-e>/`.
 
 ### P2 · comparison.json, #93480 tables, the Mistral app
-- status: doing · comparison.json f61d869137e6 and #93480 written; durable-app redeployed dbd1c4ec14f5 (live, checked), redeploying f61d869137e6
+- status: done (7 Dec) · comparison.json f61d869137e6, #93480 'Re-measure after the cleanup' (with the routines fix and the noise check); durable-app redeployed and checked the live page (#remeasure); all VMs deleted.
 - done when: comparison.json and #93480's tables carry the new numbers with the delta vs before (one writer at a time with durable-synthesis); durable-app redeployed the app and checked the live page; VM deleted; main has one line with the key numbers before and after.
 
 ### P3 · routines: durable loses 143 of 300 turns at loop full size
