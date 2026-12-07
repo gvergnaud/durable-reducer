@@ -311,6 +311,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-patch"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "durable-postgres"
 version = "0.1.0"
 dependencies = [

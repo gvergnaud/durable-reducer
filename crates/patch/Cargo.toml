@@ -1,0 +1,11 @@
+[package]
+name = "durable-patch"
+description = "The patch format of the dashboard's patch.ts (JSON Patch plus a text append), in Rust."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

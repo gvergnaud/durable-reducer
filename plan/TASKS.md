@@ -59,7 +59,7 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, compare.ts): JSON Patch (RFC 6902 add/remove/replace/test/copy/move, JSON Pointer paths, root = `{"op":"replace","path":"/"}`) plus `{"op":"append","path","value":<text>}`; `diff` = compare.ts (a port of fast-json-patch `_generate`: old keys last to first, then added keys; arrays from the end, removes, then adds) then a `replace` of a string that starts with the old one becomes `append`. Python: `agents_sdk/.../sessions_client/rendered_session_v1.apply_patch` (add/remove/replace/append; no move/copy/test) and harness `app_server/session/state_reducer.py` (`jsonpatch` + `JsonPatchAppendOperation`). durable-reducer today: its own `StatePatch {schema, ops: Set|Append(array)|Remove|Splice}` (engine model.rs, host patch.rs). The harness state keeps `core_checkpoint: str` (state.py:469).
 
 ### R2 · a Rust crate for the patch.ts format, cross-tested
-- status: todo
+- status: done (7 Dec) · `crates/patch` (durable-patch): `diff` gives the same ops as patch.ts byte for byte on 635 cases (29 hand, 600 random, 6 apply-only), `apply` the same state; patch.ts applies the Rust patches 635/635; the dashboard's Python appliers agree except their known gaps (SDK `apply_patch` 561/635: no root path, no move/copy/test; harness `_apply_json_patch` 600/635: no root path). Generator and checks in `tools/patch-fixtures`.
 - done when: `crates/patch` diffs and applies exactly patch.ts's format (same ops, same order, same paths, same append); the fixtures of patch.test.ts and compare.test.ts as JSON, checked in TS, Rust and Python both ways.
 
 ### R3 · durable-reducer speaks it end to end
