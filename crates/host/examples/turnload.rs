@@ -220,6 +220,7 @@ async fn main() {
                 retry_for_ms: 30_000,
                 max_entities: 1_000_000,
                 batch_commits: env("BATCH_COMMITS", 1u8) == 1,
+                json_text_fields: Vec::new(),
             },
             tokio::runtime::Handle::current(),
             Box::new(move || notify.notify_one()),

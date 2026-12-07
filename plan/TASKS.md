@@ -71,11 +71,11 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - done when: a criterion bench on real states (vibebot_day, S3, tool_storm) before and after; the tricks that pay kept (skip equal subtrees by pointer or hash, common prefix and suffix, O(1) append, no needless allocation, PyO3 without a JSON round trip).
 
 ### R5 · the state keeps no serialized copies
-- status: doing
+- status: done (7 Dec, DASH 2b4f2b68db09) · Checked: core_checkpoint is JSON text, 92-98 % of the state (vibebot_day 189 KB, tool_storm 549 KB; inside it `context.messages`, 121 and 832 messages); there is no model_input in the state, and pending_command is 1-5.5 KB (no conversation copy). Fix: the host's `json_text_fields` (JSON Pointers to strings holding JSON text) stores them parsed and gives them back as text (`fold`/`unfold`), the SDK passes the core_checkpoint pointer, and the harness reads a parsed checkpoint back as text (`RuntimeSessionState.checkpoint_as_text`, for readers that skip the host: CAN decode, tests). Patch per commit (Mac dumps): vibebot_day 204 → 9.9 KB, tool_storm 171 → 7.5 KB, long_session 201 → 24 KB (its two 20 KB tool outputs per turn). Python unchanged (parsing in Python would cost 0.5-3.6 ms per save). Green: cargo, sims 3 000, TS 15, Python 32, 9 suites, mailbox 7.
 - done when: checked whether core_checkpoint (a JSON string), model_input and pending_command copy the conversation each turn; if so, the checkpoint is structured JSON and what the restore recomputes is out of the state; a turn writes only its new messages.
 
 ### R6 · measure and publish
-- status: todo
+- status: doing
 - done when: bytes and CPU per turn before and after on vibebot_day, S3, tool_storm; at 10, 100, 1 000 turns: current state size, patches since the last checkpoint, total disk; comparison.json, #93480, durable-app redeploy.
 
 ## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")

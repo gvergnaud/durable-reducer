@@ -511,7 +511,7 @@ struct NativeHost {
 #[pymethods]
 impl NativeHost {
     #[new]
-    #[pyo3(signature = (url, types, name, wake_fd, deployment = None, build = None, poll_wait_ms = 2_000, renew_wait_ms = 3_000, retry_for_ms = 30_000, max_entities = 1_000, batch_commits = true))]
+    #[pyo3(signature = (url, types, name, wake_fd, deployment = None, build = None, poll_wait_ms = 2_000, renew_wait_ms = 3_000, retry_for_ms = 30_000, max_entities = 1_000, batch_commits = true, json_text_fields = Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         url: String,
@@ -525,6 +525,7 @@ impl NativeHost {
         retry_for_ms: u64,
         max_entities: usize,
         batch_commits: bool,
+        json_text_fields: Vec<String>,
     ) -> Self {
         let cfg = durable_host::HostConfig {
             url,
@@ -537,6 +538,7 @@ impl NativeHost {
             retry_for_ms,
             max_entities,
             batch_commits,
+            json_text_fields,
         };
         let wake = Box::new(move || {
             use std::io::Write;

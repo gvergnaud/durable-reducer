@@ -32,6 +32,34 @@ pub struct HostConfig {
     pub max_entities: usize,
     /// Send the commits of many entities that are ready at once in one request (`/v1/commits`).
     pub batch_commits: bool,
+    /// JSON Pointers to strings of the entity's state that hold JSON text (a serialized checkpoint):
+    /// stored parsed, so a commit's patch carries what changed inside them (new messages), not the
+    /// whole text again. The entity's code sends and gets them back as text.
+    pub json_text_fields: Vec<String>,
+}
+
+/// Parse the strings at `fields` that hold JSON text, in place.
+pub fn unfold(state: &mut Value, fields: &[String]) {
+    for field in fields {
+        if let Some(slot) = state.pointer_mut(field) {
+            if let Value::String(text) = slot {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    *slot = parsed;
+                }
+            }
+        }
+    }
+}
+
+/// [`unfold`] undone: the values at `fields` back to JSON text, in place.
+pub fn fold(state: &mut Value, fields: &[String]) {
+    for field in fields {
+        if let Some(slot) = state.pointer_mut(field) {
+            if !slot.is_string() {
+                *slot = Value::String(serde_json::to_string(slot).expect("serializable"));
+            }
+        }
+    }
 }
 
 /// What the host tells the binding, in order.
@@ -355,7 +383,10 @@ async fn own(host: Arc<Host>, act: durable_engine::Activation) {
     host.emit(Event::Owned {
         key: key.clone(),
         activation: serde_json::to_string(&act).expect("serializable"),
-        state: state.map(|s| serde_json::to_string(&s).expect("serializable")),
+        state: state.map(|mut s| {
+            fold(&mut s, &host.cfg.json_text_fields);
+            serde_json::to_string(&s).expect("serializable")
+        }),
         schema,
     });
     renew(host, entity).await;
@@ -547,7 +578,9 @@ async fn send(host: &Arc<Host>, entity: &Entity, changes: Vec<(u64, Change)>) ->
         outcome.sends.extend(change.sends);
         outcome.promises.extend(change.promises);
         if change.has_state {
-            new_state = Some((change.state, change.schema));
+            let mut state = change.state;
+            unfold(&mut state, &host.cfg.json_text_fields);
+            new_state = Some((state, change.schema));
         }
         // A group of one carries its own flags; a group of many has none (they leave alone).
         if i + 1 == count {
@@ -675,6 +708,28 @@ async fn batch_loop(host: Arc<Host>, mut rx: mpsc::UnboundedReceiver<BatchItem>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checkpoint held as JSON text is stored parsed, so a step that adds a message patches in that message
+    /// alone; folded back, the code gets text that parses to the same checkpoint.
+    #[test]
+    fn a_json_text_field_is_stored_parsed_and_given_back_as_text() {
+        let fields = vec!["/run/checkpoint".to_owned(), "/missing".to_owned(), "/run/plain".to_owned()];
+        let state = |messages: &[&str]| {
+            let checkpoint = serde_json::json!({"context": {"messages": messages}, "turn": 1});
+            serde_json::json!({"run": {"checkpoint": checkpoint.to_string(), "plain": "not json {", "n": 1}})
+        };
+        let (mut old, mut new) = (state(&["a"; 50]), state(&[&["a"; 50][..], &["b"]].concat()));
+        unfold(&mut old, &fields);
+        unfold(&mut new, &fields);
+        assert!(old["run"]["checkpoint"].is_object());
+        assert_eq!(old["run"]["plain"], "not json {", "text that is no JSON stays text");
+        let ops = durable_patch::diff(&old, &new);
+        assert_eq!(serde_json::to_value(&ops).unwrap(), serde_json::json!([{"op": "add", "path": "/run/checkpoint/context/messages/50", "value": "b"}]));
+        let mut folded = new.clone();
+        fold(&mut folded, &fields);
+        let text = folded["run"]["checkpoint"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), new["run"]["checkpoint"]);
+    }
 
     fn change(alone: bool) -> Change {
         let json = if alone { serde_json::json!({ "active": true }) } else { serde_json::json!({ "events": [1] }) };

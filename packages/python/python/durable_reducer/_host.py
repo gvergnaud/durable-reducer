@@ -229,7 +229,11 @@ class Host:
         deployment: Optional[str] = None,
         build: Optional[str] = None,
         batch_commits: bool = os.environ.get("DURABLE_BATCH_COMMITS", "1") == "1",
+        json_text_fields: Sequence[str] = (),
     ) -> None:
+        """``json_text_fields``: JSON Pointers to strings of the state that hold JSON text (a serialized
+        checkpoint). The server stores them parsed, so a commit sends what changed inside them; the entity's
+        code commits and gets them back as text."""
         self.url = url
         self.types = list(types)
         self.run_entity = run_entity
@@ -250,6 +254,7 @@ class Host:
             retry_for_ms,
             max_entities,
             batch_commits,
+            list(json_text_fields),
         )
         self._contexts: Dict[str, HostedContext] = {}
         self._owned: Dict[str, "asyncio.Task[None]"] = {}
