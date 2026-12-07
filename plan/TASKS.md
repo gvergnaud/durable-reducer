@@ -67,11 +67,11 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - done when: StatePatch is gone; engine, server, host, Python and Node bindings and the TS SDK commit and apply patch.ts patches; 9 suites, sims 3 000 seeds, all SDK tests green.
 
 ### R4 · as fast as possible
-- status: doing
+- status: done (7 Dec) · criterion bench `crates/patch/benches/patch.rs` on real states the host dumps (`DURABLE_DUMP_STATES`, Mac: vibebot_day 40 turns, tool_storm, long_session 60 turns = S3; 248-290 commits each, state 295-467 KB, patch 171-204 KB per commit). Per commit before: diff 45-70 µs, apply 15-22 µs, size check 163-180 µs, serialize 68-115 µs, parse 47-189 µs. Kept: `json_len` counted, not written (8 bytes at a time while nothing needs escaping): size check −61 to −70 % (−29 % tool_storm); `apply_owned` moves values in the server's record: apply −6 to −13 %. Dropped (no gain measured): a hand-written op parser (−6 % on one workload, noise on two). Not worth it: diff is already memcmp-bound (equal strings), simd-json (parsing is not where the bytes go). PyO3: the state already crosses as JSON text, never a Python dict. The cost that remains is bytes: ~200 KB per commit is core_checkpoint sent whole (no splice in patch.ts) → R5.
 - done when: a criterion bench on real states (vibebot_day, S3, tool_storm) before and after; the tricks that pay kept (skip equal subtrees by pointer or hash, common prefix and suffix, O(1) append, no needless allocation, PyO3 without a JSON round trip).
 
 ### R5 · the state keeps no serialized copies
-- status: todo
+- status: doing
 - done when: checked whether core_checkpoint (a JSON string), model_input and pending_command copy the conversation each turn; if so, the checkpoint is structured JSON and what the restore recomputes is out of the state; a turn writes only its new messages.
 
 ### R6 · measure and publish

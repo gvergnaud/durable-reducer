@@ -112,3 +112,19 @@ fn size_change_matches_the_applied_state_when_it_can_tell() {
     // A diff's patch reads only what it did not change, but for the mixed-root quirk.
     assert!(told * 10 > total * 8, "size told for {told} of {total}");
 }
+
+#[test]
+fn apply_owned_reaches_the_state_apply_reaches() {
+    let fixtures = fixtures();
+    for section in ["diff", "apply"] {
+        for case in fixtures[section].as_array().unwrap() {
+            let mut state = case["old"].clone();
+            durable_patch::apply_owned(&mut state, ops(&case["patch"])).unwrap();
+            assert_eq!(state, case["applied"], "{}", case["name"]);
+        }
+    }
+    let mut state = serde_json::json!({"a": [1]});
+    let error = durable_patch::apply_owned(&mut state, ops(&serde_json::json!([{"op": "replace", "path": "/a/5", "value": 1}])))
+        .unwrap_err();
+    assert_eq!((error.op, error.path.as_str()), ("replace", "/a/5"));
+}

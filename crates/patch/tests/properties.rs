@@ -101,3 +101,17 @@ fn a_diff_applies_and_its_size_change_is_exact() {
     }
     assert!(told * 100 > total * 99, "size told for {told} of {total}");
 }
+
+#[test]
+fn json_len_counts_what_serde_json_writes() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let all: String = (0u32..0x80).filter_map(char::from_u32).chain("é👋\u{2028}\u{7f}".chars()).collect();
+    for text in [all.as_str(), "", "\"\\", "plain text of more than eight bytes"] {
+        assert_eq!(durable_patch::json_len(&json!(text)), serde_json::to_vec(&json!(text)).unwrap().len(), "{text:?}");
+    }
+    for _ in 0..5_000 {
+        let v = value(&mut rng, 0);
+        let v = json!({"v": v, "f": 1.5e300, "n": -12, "k\"\u{1}": [0.1, true, null]});
+        assert_eq!(durable_patch::json_len(&v), serde_json::to_vec(&v).unwrap().len());
+    }
+}

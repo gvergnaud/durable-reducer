@@ -173,7 +173,22 @@ fn resolve<'a>(state: &'a Value, tokens: &[String]) -> Option<&'a Value> {
 }
 
 /// The length of `value` as compact JSON, as `serde_json::to_vec` writes it, without the buffer.
+/// Counted, not written: strings by a table of what serde_json escapes, numbers by their text.
 pub fn json_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => number_len(n),
+        Value::String(s) => escaped_len(s) + 2,
+        Value::Array(items) => 2 + items.len().saturating_sub(1) + items.iter().map(json_len).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map.len().saturating_sub(1) + map.iter().map(|(k, v)| escaped_len(k) + 3 + json_len(v)).sum::<usize>()
+        }
+    }
+}
+
+fn number_len(n: &serde_json::Number) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -185,8 +200,52 @@ pub fn json_len(value: &Value) -> usize {
         }
     }
     let mut count = Count(0);
-    serde_json::to_writer(&mut count, value).expect("a JSON value serializes");
+    serde_json::to_writer(&mut count, n).expect("a number serializes");
     count.0
+}
+
+/// The bytes serde_json adds to escape each byte: `"` and `\` take a backslash, the control
+/// characters with a short form (`\b \t \n \f \r`) one more byte, the others `\u00XX`.
+const EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0;
+    while b < 0x20 {
+        table[b] = match b {
+            0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 1,
+            _ => 5,
+        };
+        b += 1;
+    }
+    table[b'"' as usize] = 1;
+    table[b'\\' as usize] = 1;
+    table
+};
+
+/// A string's length as JSON writes it, without the quotes. Eight bytes at a time while none
+/// needs escaping (no byte below 0x20, no `"`, no `\`), the common case of text.
+fn escaped_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut extra = 0;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        if !needs_escape(word) {
+            continue;
+        }
+        extra += chunk.iter().map(|&b| EXTRA[b as usize] as usize).sum::<usize>();
+    }
+    extra += chunks.remainder().iter().map(|&b| EXTRA[b as usize] as usize).sum::<usize>();
+    bytes.len() + extra
+}
+
+/// Whether a byte of `word` is below 0x20, a `"` or a `\` (the SWAR zero-byte test).
+#[inline]
+fn needs_escape(word: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let has_zero = |w: u64| w.wrapping_sub(ONES) & !w & HIGH;
+    let below = word.wrapping_sub(ONES * 0x20) & !word & HIGH;
+    below | has_zero(word ^ (ONES * b'"' as u64)) | has_zero(word ^ (ONES * b'\\' as u64)) != 0
 }
 
 fn len(value: &Value) -> i64 {
@@ -196,19 +255,7 @@ fn len(value: &Value) -> i64 {
 /// A string's characters as JSON writes them (escaped), without the quotes. JSON escapes each
 /// character alone, so an appended text adds its own escaped length.
 fn text_len(text: &str) -> i64 {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, text).expect("a string serializes");
-    count.0 as i64 - 2
+    escaped_len(text) as i64
 }
 
 /// `"key":value` in an object.

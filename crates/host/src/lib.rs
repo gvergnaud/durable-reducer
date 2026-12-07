@@ -584,6 +584,7 @@ async fn send(host: &Arc<Host>, entity: &Entity, changes: Vec<(u64, Change)>) ->
             }
             _ => req.state = Some(StateBlob { schema: *schema, state: state.clone() }),
         }
+        dump_state(&entity.key, state);
     }
     let reply = commit(host, req).await?;
     host.commits_sent.fetch_add(count as u64, Ordering::Relaxed);
@@ -598,6 +599,21 @@ async fn send(host: &Arc<Host>, entity: &Entity, changes: Vec<(u64, Change)>) ->
         st.ended = true;
     }
     Ok(reply.version)
+}
+
+/// Bench only: with `DURABLE_DUMP_STATES=<file>`, each state an entity commits, as a JSON line
+/// `{"type","id","state"}`; the patch bench (`crates/patch/benches`) replays them.
+fn dump_state(key: &EntityKey, state: &Value) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("DURABLE_DUMP_STATES")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    });
+    if let Some(file) = file {
+        let line = serde_json::json!({"type": key.ty, "id": key.id, "state": state});
+        let _ = writeln!(file.lock().unwrap(), "{line}");
+    }
 }
 
 async fn commit(host: &Arc<Host>, req: CommitRequest) -> Result<CommitReply, ClientError> {

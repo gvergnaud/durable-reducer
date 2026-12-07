@@ -332,6 +332,31 @@ pub fn apply(state: &mut Value, ops: &[Op]) -> Result<(), PatchError> {
     Ok(())
 }
 
+/// [`apply`], moving the ops' values into `state` instead of copying them.
+pub fn apply_owned(state: &mut Value, ops: Vec<Op>) -> Result<(), PatchError> {
+    for (index, op) in ops.into_iter().enumerate() {
+        let error = |op: &Op, reason| PatchError { index, op: op.name(), path: op.path().to_owned(), reason };
+        let done = match op {
+            Op::Replace { path, value } if path.is_empty() || path == "/" => {
+                *state = value;
+                Ok(())
+            }
+            Op::Add { path, value } if path.is_empty() => {
+                *state = value;
+                Ok(())
+            }
+            Op::Replace { path, value } => set(state, &path, value, false)
+                .map_err(|reason| error(&Op::Replace { path, value: Value::Null }, reason)),
+            Op::Add { path, value } => {
+                set(state, &path, value, true).map_err(|reason| error(&Op::Add { path, value: Value::Null }, reason))
+            }
+            op => apply_op(state, &op).map_err(|reason| error(&op, reason)),
+        };
+        done?;
+    }
+    Ok(())
+}
+
 /// patch.ts's `apply` on a copy: the new state, or the error with `state` unchanged.
 pub fn applied(state: &Value, ops: &[Op]) -> Result<Value, PatchError> {
     let mut next = state.clone();

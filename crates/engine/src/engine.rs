@@ -2277,11 +2277,9 @@ impl Engine {
                 let change = patch.size_change(&s.state, len)?;
                 usize::try_from(len as i64 + change).ok()
             });
-            patch
-                .apply(&mut s.state)
-                .expect("a recorded state patch applies");
-            s.version = version;
             s.schema = patch.schema;
+            durable_patch::apply_owned(&mut s.state, patch.ops).expect("a recorded state patch applies");
+            s.version = version;
             bytes = Some(change.unwrap_or_else(|| json_len(&s.state)));
         } else if full_state {
             bytes = e.snapshot.as_ref().map(|s| json_len(&s.state));
