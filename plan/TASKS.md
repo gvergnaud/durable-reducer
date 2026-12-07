@@ -63,11 +63,11 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - done when: `crates/patch` diffs and applies exactly patch.ts's format (same ops, same order, same paths, same append); the fixtures of patch.test.ts and compare.test.ts as JSON, checked in TS, Rust and Python both ways.
 
 ### R3 · durable-reducer speaks it end to end
-- status: todo
+- status: done (7 Dec, DR 6b17155) · `StatePatch.ops` are `durable_patch::Op` (patch.ts format); the old Set/Append/Remove/Splice ops, the host's own diff (`crates/host/src/patch.rs`) and the engine's size code are gone; the size change of a patch is `durable_patch::size_change` (exact on 20 000 random diffs); Restate gateway applies the new format (635/635 fixtures). Green: cargo workspace, sims 3 000 seeds, TS SDK 15/15, Python SDK 32/32, 9 suites + mailbox 7/7. Cost until R5: patch.ts has no splice, so a long string changed in the middle (core_checkpoint) travels whole.
 - done when: StatePatch is gone; engine, server, host, Python and Node bindings and the TS SDK commit and apply patch.ts patches; 9 suites, sims 3 000 seeds, all SDK tests green.
 
 ### R4 · as fast as possible
-- status: todo
+- status: doing
 - done when: a criterion bench on real states (vibebot_day, S3, tool_storm) before and after; the tricks that pay kept (skip equal subtrees by pointer or hash, common prefix and suffix, O(1) append, no needless allocation, PyO3 without a JSON round trip).
 
 ### R5 · the state keeps no serialized copies
