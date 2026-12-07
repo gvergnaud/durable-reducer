@@ -277,6 +277,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "durable-engine",
+ "durable-patch",
  "rand 0.8.8",
  "rand_chacha",
  "serde",
@@ -290,6 +291,7 @@ version = "0.1.0"
 dependencies = [
  "durable-client",
  "durable-engine",
+ "durable-patch",
  "serde",
  "serde_json",
  "tokio",

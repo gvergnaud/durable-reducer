@@ -6,8 +6,6 @@
 //! queues commits and publishes with an id, and reads what happened as [`Event`]s, woken by `wake`
 //! (Python: a byte on a pipe its event loop watches). No call from the binding blocks on the network.
 
-pub mod patch;
-
 use durable_client::{Client, ClientError};
 use durable_engine::{
     CommitReply, CommitRequest, EndSpec, EndStatus, EntityKey, InboxPoll, Outcome, SendSpec, StateBlob,
@@ -579,7 +577,7 @@ async fn send(host: &Arc<Host>, entity: &Entity, changes: Vec<(u64, Change)>) ->
         match &old_state {
             Some(old @ Value::Object(_)) if state.is_object() => {
                 // The change only: what the server stores grows with it, not with the state.
-                let ops = patch::state_patch(old, state);
+                let ops = durable_patch::diff(old, state);
                 if !ops.is_empty() || Some(*schema) != old_schema {
                     req.state_patch = Some(StatePatch { schema: *schema, ops });
                 }

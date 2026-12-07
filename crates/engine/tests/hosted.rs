@@ -86,48 +86,38 @@ fn patched(act: &Activation, base: u64, ops: serde_json::Value) -> CommitRequest
 }
 
 #[test]
-fn a_splice_changes_part_of_a_long_string_by_characters() {
+fn an_append_grows_a_string_and_skips_what_is_no_string() {
     let (mut core, a) = start_core();
     let plan = core.engine.decide_commit(
         1,
-        commit(
-            &a,
-            0,
-            a.through_seq,
-            Outcome::default(),
-            Some(json!({"checkpoint": "{\"messages\":[\"héllo\"]}"})),
-        ),
+        commit(&a, 0, a.through_seq, Outcome::default(), Some(json!({"text": "héllo", "n": 1}))),
     );
     core.run(plan).unwrap();
-    // Insert before the closing `]}`, after a two-byte character: counted in characters.
+    // As patch.ts: the text travels, not the string again; an append to a number is skipped.
     let plan = core.engine.decide_commit(
         2,
         patched(
             &a,
             1,
-            json!([{"op": "splice", "path": ["checkpoint"], "at": 20, "delete": 0, "insert": ",\"wörld\""}]),
+            json!([
+                {"op": "append", "path": "/text", "value": " wörld"},
+                {"op": "append", "path": "/n", "value": "x"},
+            ]),
         ),
     );
     assert_eq!(core.run(plan).unwrap().version, 2);
-    let expected = json!({"checkpoint": "{\"messages\":[\"héllo\",\"wörld\"]}"});
+    let expected = json!({"text": "héllo wörld", "n": 1});
     let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
     assert_eq!(stored(&core).state, expected);
     assert_eq!(stored(&core.restart()).state, expected);
-    // A splice past the end is refused and records nothing.
-    let plan = core.engine.decide_commit(
-        3,
-        patched(
-            &a,
-            2,
-            json!([{"op": "splice", "path": ["checkpoint"], "at": 40, "delete": 1, "insert": ""}]),
-        ),
-    );
+    // A replace under a number is refused and records nothing.
+    let plan = core.engine.decide_commit(3, patched(&a, 2, json!([{"op": "replace", "path": "/n/x", "value": 2}])));
     assert!(core.run(plan).is_err());
     assert_eq!(stored(&core).state, expected);
 }
 
 #[test]
-fn a_splice_inserts_and_removes_items_anywhere_in_an_array() {
+fn items_are_added_and_removed_anywhere_in_an_array() {
     let (mut core, a) = start_core();
     let plan = core.engine.decide_commit(
         1,
@@ -141,8 +131,8 @@ fn a_splice_inserts_and_removes_items_anywhere_in_an_array() {
             &a,
             1,
             json!([
-                {"op": "splice", "path": ["pending"], "at": 0, "delete": 1, "insert": []},
-                {"op": "splice", "path": ["pending"], "at": 1, "delete": 0, "insert": [{"x": 1}]},
+                {"op": "remove", "path": "/pending/0"},
+                {"op": "add", "path": "/pending/1", "value": {"x": 1}},
             ]),
         ),
     );
@@ -151,10 +141,10 @@ fn a_splice_inserts_and_removes_items_anywhere_in_an_array() {
     let stored = |core: &Core| core.engine.entity_view(&session()).unwrap().snapshot.unwrap();
     assert_eq!(stored(&core).state, expected);
     assert_eq!(stored(&core.restart()).state, expected);
-    // Past the end, or items into a string, is refused and records nothing.
+    // A replace past the end, or an index that is no number, is refused and records nothing.
     for op in [
-        json!({"op": "splice", "path": ["pending"], "at": 2, "delete": 2, "insert": []}),
-        json!({"op": "splice", "path": ["pending"], "at": 0, "delete": 0, "insert": "text"}),
+        json!({"op": "replace", "path": "/pending/5", "value": 1}),
+        json!({"op": "add", "path": "/pending/x", "value": 1}),
     ] {
         let plan = core.engine.decide_commit(3, patched(&a, 2, json!([op])));
         assert!(core.run(plan).is_err());
@@ -183,9 +173,10 @@ fn a_state_patch_changes_the_stored_state_and_survives_a_restart() {
             &a,
             1,
             json!([
-                {"op": "append", "path": ["history"], "values": [2, 3]},
-                {"op": "set", "path": ["turn"], "value": "b"},
-                {"op": "remove", "path": ["gone"]},
+                {"op": "add", "path": "/history/-", "value": 2},
+                {"op": "add", "path": "/history/-", "value": 3},
+                {"op": "replace", "path": "/turn", "value": "b"},
+                {"op": "remove", "path": "/gone"},
             ]),
         ),
     );
@@ -206,7 +197,7 @@ fn a_state_patch_that_does_not_apply_is_refused_and_records_nothing() {
     let (mut core, a) = start_core();
     let plan = core.engine.decide_commit(
         1,
-        patched(&a, 0, json!([{"op": "set", "path": ["n"], "value": 1}])),
+        patched(&a, 0, json!([{"op": "replace", "path": "/n", "value": 1}])),
     );
     assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))), "no stored state yet");
     let plan = core.engine.decide_commit(
@@ -217,7 +208,7 @@ fn a_state_patch_that_does_not_apply_is_refused_and_records_nothing() {
     let records = core.records.len();
     let plan = core.engine.decide_commit(
         2,
-        patched(&a, 1, json!([{"op": "append", "path": ["n"], "values": [2]}])),
+        patched(&a, 1, json!([{"op": "add", "path": "/n/-", "value": 2}])),
     );
     assert!(matches!(core.run(plan), Err(EngineError::Invalid(_))), "n is no array");
     assert_eq!(core.records.len(), records);
@@ -243,22 +234,22 @@ fn a_patch_that_would_pass_the_state_limit_is_refused() {
     let mut version = 1;
     let item = json!("x".repeat(40));
     while stored(&core) + 43 <= limit {
-        let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "append", "path": ["log"], "values": [item]}])));
+        let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "add", "path": "/log/-", "value": item}])));
         version = core.run(plan).unwrap().version;
     }
     let records = core.records.len();
-    let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "append", "path": ["log"], "values": [item]}])));
+    let plan = core.engine.decide_commit(version + 1, patched(&a, version, json!([{"op": "add", "path": "/log/-", "value": item}])));
     assert!(matches!(core.run(plan), Err(EngineError::TooLarge(_))), "one more item passes the limit");
     // Set a key, then append to it: the second reaches what the first changed.
     let plan = core.engine.decide_commit(
         version + 1,
-        patched(&a, version, json!([{"op": "set", "path": ["log"], "value": []}, {"op": "append", "path": ["log"], "values": ["y".repeat(300)]}])),
+        patched(&a, version, json!([{"op": "replace", "path": "/log", "value": []}, {"op": "add", "path": "/log/-", "value": "y".repeat(300)}])),
     );
     assert!(matches!(core.run(plan), Err(EngineError::TooLarge(_))), "checked on a copy");
     assert_eq!(core.records.len(), records);
     let plan = core.engine.decide_commit(
         version + 1,
-        patched(&a, version, json!([{"op": "set", "path": ["log"], "value": []}, {"op": "append", "path": ["log"], "values": [1]}])),
+        patched(&a, version, json!([{"op": "replace", "path": "/log", "value": []}, {"op": "add", "path": "/log/-", "value": 1}])),
     );
     core.run(plan).unwrap();
     assert_eq!(core.engine.entity_view(&session()).unwrap().snapshot.unwrap().state, json!({"log": [1]}));

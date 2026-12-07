@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+durable-patch = { path = "../patch" }
 serde.workspace = true
 serde_json.workspace = true
 crc32fast.workspace = true

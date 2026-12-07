@@ -20,6 +20,9 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod size;
+pub use size::{json_len, size_change};
+
 /// One operation. Serialized as patch.ts writes it: `op` first, then `path` and `value`, or
 /// `from` and `path`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

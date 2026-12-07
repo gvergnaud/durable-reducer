@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import copy
 import hashlib
 import json
 import time
@@ -162,69 +163,109 @@ def end(meta: dict[str, Any], status: str, output: Any, at: int) -> None:
 
 
 def apply_patch(state: Any, ops: list[dict[str, Any]]) -> Any:
-    """``StatePatch::apply`` (model.rs): set, append, remove, splice; raises ValueError where Rust errs."""
+    """``durable_patch::apply`` (the dashboard's patch.ts format): add, remove, replace, append, test,
+    copy, move; raises ValueError where Rust errs."""
 
-    def walk(at: Any, path: list[Any]) -> Any:
-        for k in path:
-            if isinstance(at, dict) and isinstance(k, str):
-                if k not in at:
-                    raise ValueError(f"no key {k}")
-                at = at[k]
-            elif isinstance(at, list) and isinstance(k, int) and not isinstance(k, bool):
-                if not 0 <= k < len(at):
-                    raise ValueError(f"no item {k}")
-                at = at[k]
-            else:
-                raise ValueError(f"cannot step into {k}")
+    def tokens(path: str) -> list[str]:
+        if not path.startswith("/"):
+            raise ValueError(f"path {path!r} does not start with /")
+        return [t.replace("~1", "/").replace("~0", "~") for t in path[1:].split("/")]
+
+    def index(token: str) -> int:
+        if not token.isascii() or not token.isdigit():
+            raise ValueError(f"no array index {token!r}")
+        return int(token)
+
+    def own(at: Any, token: str) -> Any:
+        if isinstance(at, dict):
+            return at[token] if token in at else KeyError
+        if isinstance(at, list) and token.isdigit() and (token == "0" or not token.startswith("0")):
+            return at[int(token)] if int(token) < len(at) else KeyError
+        return KeyError
+
+    def find(at: Any, path: str) -> Any:
+        if path == "":
+            return at
+        for token in tokens(path):
+            at = own(at, token)
+            if at is KeyError:
+                return KeyError
         return at
+
+    def parent(at: Any, path: str) -> tuple[Any, str]:
+        *steps, last = tokens(path)
+        for token in steps:
+            at = own(at, token)
+            if at is KeyError:
+                raise ValueError(f"{path} does not resolve")
+        if not isinstance(at, dict | list):
+            raise ValueError(f"{path} does not resolve")
+        return at, last
+
+    def put(at: Any, path: str, value: Any, insert: bool, strict: bool = False) -> None:
+        holder, key = parent(at, path)
+        if isinstance(holder, dict):
+            holder[key] = value
+        elif insert and key == "-":
+            holder.append(value)
+        elif insert:
+            if strict and index(key) > len(holder):
+                raise ValueError(f"{path} is past the end")
+            holder.insert(index(key), value)
+        elif index(key) < len(holder):
+            holder[index(key)] = value
+        elif index(key) == len(holder):
+            holder.append(value)
+        else:
+            raise ValueError(f"{path} is past the end")
+
+    def take(at: Any, path: str) -> Any:
+        holder, key = parent(at, path)
+        if isinstance(holder, dict):
+            return holder.pop(key, KeyError)
+        i = index(key)
+        return holder.pop(i) if i < len(holder) else KeyError
 
     for op in ops:
         kind, path = op["op"], op["path"]
-        if kind == "set":
-            if not path:
-                state = op["value"]
+        if kind == "append":
+            # As patch.ts: "" and "/" are the root; no string there skips the op.
+            if path in ("", "/"):
+                if isinstance(state, str):
+                    state += op["value"]
                 continue
-            parent, last = walk(state, path[:-1]), path[-1]
-            if isinstance(parent, dict) and isinstance(last, str):
-                parent[last] = op["value"]
-            elif isinstance(parent, list) and isinstance(last, int) and 0 <= last < len(parent):
-                parent[last] = op["value"]
-            else:
-                raise ValueError(f"cannot set {last} here")
-        elif kind == "append":
-            target = walk(state, path)
-            if not isinstance(target, list):
-                raise ValueError("append needs an array")
-            target.extend(op["values"])
-        elif kind == "remove":
-            if not path or not isinstance(path[-1], str):
-                raise ValueError("remove needs an object key")
-            parent = walk(state, path[:-1])
-            if not isinstance(parent, dict):
-                raise ValueError("remove needs an object")
-            parent.pop(path[-1], None)
-        elif kind == "splice":
-            at_, delete, insert = op["at"], op["delete"], op["insert"]
-            if not path:
-                target = state
-            else:
-                parent = walk(state, path[:-1])
-                target = walk(state, path)
-            if isinstance(target, list) and isinstance(insert, list):
-                if at_ + delete > len(target):
-                    raise ValueError("splice deletes past the end")
-                target[at_ : at_ + delete] = insert
-            elif isinstance(target, str) and isinstance(insert, str):
-                if at_ > len(target) or at_ + delete > len(target):
-                    raise ValueError("splice deletes past the end")
-                new = target[:at_] + insert + target[at_ + delete :]
-                if not path:
-                    state = new
+            if not path.startswith("/"):
+                continue
+            *steps, last = tokens(path)
+            holder = find(state, "/" + "/".join(t.replace("~", "~0").replace("/", "~1") for t in steps)) if steps else state
+            if holder is not KeyError and isinstance(own(holder, last), str):
+                if isinstance(holder, dict):
+                    holder[last] += op["value"]
                 else:
-                    last = path[-1]
-                    parent[last] = new
+                    holder[int(last)] += op["value"]
+        elif (kind == "replace" and path in ("", "/")) or (kind == "add" and path == ""):
+            state = copy.deepcopy(op["value"])
+        elif kind in ("add", "replace"):
+            put(state, path, copy.deepcopy(op["value"]), insert=kind == "add")
+        elif kind == "remove":
+            take(state, path)
+        elif kind == "test":
+            found = find(state, path)
+            if found is KeyError or found != op["value"]:
+                raise ValueError(f"test {path} failed")
+        elif kind in ("copy", "move"):
+            found = find(state, op["from"])
+            if found is KeyError:
+                raise ValueError(f"from {op['from']} does not resolve")
+            if kind == "move":
+                if op["from"] == "":
+                    continue
+                found = take(state, op["from"])
+            value = copy.deepcopy(found)
+            if path == "":
+                state = value
             else:
-                raise ValueError("splice needs a string and text, or an array and items")
+                put(state, path, value, insert=True, strict=True)
         else:
             raise ValueError(f"unknown op {kind}")
     return state

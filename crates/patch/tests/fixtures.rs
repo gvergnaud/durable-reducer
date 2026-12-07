@@ -91,3 +91,24 @@ fn numbers_compare_as_javascript_numbers() {
     let test = ops(&serde_json::json!([{"op": "test", "path": "/b", "value": [2.0]}]));
     assert!(applied(&new, &test).is_ok());
 }
+
+#[test]
+fn size_change_matches_the_applied_state_when_it_can_tell() {
+    use durable_patch::{json_len, size_change};
+    let fixtures = fixtures();
+    let (mut told, mut total) = (0, 0);
+    for section in ["diff", "apply"] {
+        for case in fixtures[section].as_array().unwrap() {
+            total += 1;
+            let ops = ops(&case["patch"]);
+            let before = json_len(&case["old"]);
+            if let Some(change) = size_change(&case["old"], before, &ops) {
+                told += 1;
+                let after = json_len(&applied(&case["old"], &ops).unwrap());
+                assert_eq!(before as i64 + change, after as i64, "{}", case["name"]);
+            }
+        }
+    }
+    // A diff's patch reads only what it did not change, but for the mixed-root quirk.
+    assert!(told * 10 > total * 8, "size told for {told} of {total}");
+}

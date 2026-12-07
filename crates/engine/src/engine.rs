@@ -987,10 +987,11 @@ impl Engine {
             Some((version, bytes)) if *version == base.version => *bytes,
             _ => json_len(&base.state),
         };
-        let size = match patch.size_change(&base.state, base_bytes).map_err(invalid)? {
+        let size = match patch.size_change(&base.state, base_bytes) {
             Some(change) => usize::try_from(base_bytes as i64 + change).unwrap_or(usize::MAX),
             None => {
-                // An operation reaches what an earlier one changed: apply them to a copy.
+                // An operation reaches what an earlier one changed, or does not
+                // apply: apply them to a copy, which tells.
                 let mut state = base.state.clone();
                 patch.apply(&mut state).map_err(invalid)?;
                 json_len(&state)
@@ -2273,7 +2274,7 @@ impl Engine {
                 _ => None,
             };
             let change = known.and_then(|len| {
-                let change = patch.size_change(&s.state, len).ok().flatten()?;
+                let change = patch.size_change(&s.state, len)?;
                 usize::try_from(len as i64 + change).ok()
             });
             patch

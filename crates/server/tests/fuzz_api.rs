@@ -111,12 +111,25 @@ fn entity_json(rng: &mut ChaCha8Rng) -> Value {
 }
 
 fn patch_op(rng: &mut ChaCha8Rng) -> Value {
-    let path: Vec<Value> = (0..rng.gen_range(0..3)).map(|_| if rng.gen_bool(0.5) { json!("a") } else { number(rng) }).collect();
-    match rng.gen_range(0..4) {
-        0 => json!({ "op": "set", "path": path, "value": junk(rng, 2) }),
-        1 => json!({ "op": "append", "path": path, "values": [junk(rng, 2)] }),
-        2 => json!({ "op": "remove", "path": path }),
-        _ => json!({ "op": "splice", "path": path, "at": number(rng), "delete": number(rng), "insert": junk(rng, 1) }),
+    let pointer = |rng: &mut ChaCha8Rng| -> String {
+        (0..rng.gen_range(0..3))
+            .map(|_| match rng.gen_range(0..4) {
+                0 => "/a".to_owned(),
+                1 => "/-".to_owned(),
+                2 => "/~1x~0".to_owned(),
+                _ => format!("/{}", number(rng)),
+            })
+            .collect()
+    };
+    let path = pointer(rng);
+    match rng.gen_range(0..7) {
+        0 => json!({ "op": "add", "path": path, "value": junk(rng, 2) }),
+        1 => json!({ "op": "replace", "path": path, "value": junk(rng, 2) }),
+        2 => json!({ "op": "append", "path": path, "value": "text" }),
+        3 => json!({ "op": "remove", "path": path }),
+        4 => json!({ "op": "test", "path": path, "value": junk(rng, 1) }),
+        5 => json!({ "op": "copy", "from": pointer(rng), "path": path }),
+        _ => json!({ "op": "move", "from": pointer(rng), "path": path }),
     }
 }
 

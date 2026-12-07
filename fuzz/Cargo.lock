@@ -40,6 +40,7 @@ name = "durable-engine"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "durable-patch",
  "rand",
  "rand_chacha",
  "serde",
@@ -54,6 +55,15 @@ dependencies = [
  "durable-engine",
  "libfuzzer-sys",
  "serde_json",
+]
+
+[[package]]
+name = "durable-patch"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
