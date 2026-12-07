@@ -78,6 +78,23 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - status: doing
 - done when: bytes and CPU per turn before and after on vibebot_day, S3, tool_storm; at 10, 100, 1 000 turns: current state size, patches since the last checkpoint, total disk; comparison.json, #93480, durable-app redeploy.
 
+## Phase S: store only what is needed (7 Dec, main m_32580/m_32589, Gabriel: "on devrait pas stocker tous ces checkpoints [...] voir si stocker le state est pas plus logique")
+
+### S1 · plan with first numbers
+- status: done (7 Dec, main m_32587, OK m_32589) · Only one checkpoint is ever kept: the latest image, WAL segments before it deleted. The disk at one session is the WAL since that image. 100-turn diag (after, WAL decoded, `$TMPDIR/r6/walstat.py`): long_session 14 commits/turn, 320 KB patches + 64 KB events per turn, state 330 KB; vibebot_day 28 commits/turn, 209 KB + 73 KB, state 909 KB. A turn rewrites about one state in patches: long_session patch bytes = pending_actions/N/action 26 %, pending_command replaced whole 22 %, core_checkpoint/turn/phase 19 %, core_checkpoint/context/messages re-added whole 14 %, event_outbox (a copy of the events) 11 %. Pick: (b) per-session image + short tail, plus the root fix in the harness state.
+
+### S2 · per-session image + short tail
+- status: todo (after R6 frees the CPU)
+- done when: each session keeps its latest image and the patches since; a new image when the tail passes k x the state (k=1); older patches and images dropped; durable events dropped once the consumer trimmed them; all SDKs, the 9 suites and sims 3 000 green.
+
+### S3 · the root fix: a turn writes only its new messages
+- status: todo
+- done when: the short-lived bulk is out of the harness state (pending_actions payloads, turn.phase, pending_command, event_outbox, messages re-added whole), or diffed so that a turn adds only its new messages; the list of the harness changes that must go upstream (Harness / Agents SDK owners) for prod.
+
+### S4 · measure and publish
+- status: todo
+- done when: (a) full state overwritten at each commit vs (b) image + tail, measured at 100 and 1 000 turns on vibebot_day, long_session and tool_storm (tool_storm 300, main m_32514), 10k extrapolated: bytes stored, bytes written per commit and per turn, commit latency; Temporal with and without the harness fix (framework gain apart from harness gain); what each breaks (crash recovery, replay, forks, audit, followers); comparison.json, #93480, durable-app.
+
 ## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")
 
 ### P1 · VM re-measure, same protocol as before
