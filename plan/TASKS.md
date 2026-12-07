@@ -63,11 +63,11 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 - VMs (8 vCPU/16 GB, forks of snap_c2c4, expire 7 Dec ~20:15 UTC, delete at the end): A sbx_ae952358f60449a6aa18ea4513a9bff9 `/work/p1a.sh` (the 11 rows of comparison.json's bench block, synth protocol, Temporal SQLite FULL vs durable, ×3); B sbx_5ffa2d3db4754d22ae720da08dd274b1 `/work/p1b.sh` (T28: temporal, durable, restate, 5 scenarios ×3); C sbx_dd79c724b7a64925945d4c5b89d90e08 `/work/p1c.sh` (T28b: Temporal SQLite FULL, Temporal PG, Kairos PG + durable, ×3); D sbx_7a257261b29c46ab89fb1b7d362c6840 `/work/p1d.sh` (loop full --runs 3); E sbx_51164ee0c82b48ff853d0280e1e1d872 `/work/p1e.sh` (vibe.work turnload, 3 nodes × 8 shards, DR bfc0b19 before vs 175206a after, ×3). Results under `/work/p1/<a-e>/`.
 
 ### P2 · comparison.json, #93480 tables, the Mistral app
-- status: doing · comparison.json and #93480 written; waits on durable-app's redeploy
+- status: doing · comparison.json f61d869137e6 and #93480 written; durable-app redeployed dbd1c4ec14f5 (live, checked), redeploying f61d869137e6
 - done when: comparison.json and #93480's tables carry the new numbers with the delta vs before (one writer at a time with durable-synthesis); durable-app redeployed the app and checked the live page; VM deleted; main has one line with the key numbers before and after.
 
 ### P3 · routines: durable loses 143 of 300 turns at loop full size
-- status: todo · found in P1 (5 Dec, one run: 0 lost). Local docker (OrbStack) is down: needs a VM or docker back.
+- status: done (7 Dec) · DASH 61091122c2b7. Not from phase K: a timing race (today's code alone on a VM: 0, 0, 103 lost). Cause: an idle unload asked while a Turn ran a long step (`handlers_running` misses a driven Turn); the Runtime closed between two steps and `_end` committed it inactive with no timer for the next step. Fix: `sessions._wakes_itself` (inactive only between Turns or when every pending action is a committed wait, harness `suspended_on_waits`). Test `test_durable_unload_between_steps.py`: red without (30 s timeout), green ×3 (8.6 s). Routines with the fix 0/0/0 lost of 300; 9 suites, suspend tests, mailbox green (VM). The 3 cells against durable in P1: noise (durable ahead every run, spreads 20-40 %). comparison.json f61d869137e6, #93480 updated, VM deleted.
 
 ## Already done (for the record)
 
