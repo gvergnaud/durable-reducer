@@ -54,6 +54,30 @@ From the page `durable-reducer-architecture` v3 (durable-arch, DR bfc0b19). No n
 ### K9 · bench code (Restate and Kairos gateways) in #93480's branch (basse)
 - status: done (6 Dec) · said in #93480's new section "Tech debt cleaned" (not to merge, keep out of any product PR).
 
+## Phase R: the prod patch format, in Rust, as fast as possible (7 Dec, main m_31648, Gabriel: "implementer une version Rust de ça, et l'utiliser dans durable-reducer, et la render as fast as possible"; no backward compatibility)
+
+Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, compare.ts): JSON Patch (RFC 6902 add/remove/replace/test/copy/move, JSON Pointer paths, root = `{"op":"replace","path":"/"}`) plus `{"op":"append","path","value":<text>}`; `diff` = compare.ts (a port of fast-json-patch `_generate`: old keys last to first, then added keys; arrays from the end, removes, then adds) then a `replace` of a string that starts with the old one becomes `append`. Python: `agents_sdk/.../sessions_client/rendered_session_v1.apply_patch` (add/remove/replace/append; no move/copy/test) and harness `app_server/session/state_reducer.py` (`jsonpatch` + `JsonPatchAppendOperation`). durable-reducer today: its own `StatePatch {schema, ops: Set|Append(array)|Remove|Splice}` (engine model.rs, host patch.rs). The harness state keeps `core_checkpoint: str` (state.py:469).
+
+### R2 · a Rust crate for the patch.ts format, cross-tested
+- status: todo
+- done when: `crates/patch` diffs and applies exactly patch.ts's format (same ops, same order, same paths, same append); the fixtures of patch.test.ts and compare.test.ts as JSON, checked in TS, Rust and Python both ways.
+
+### R3 · durable-reducer speaks it end to end
+- status: todo
+- done when: StatePatch is gone; engine, server, host, Python and Node bindings and the TS SDK commit and apply patch.ts patches; 9 suites, sims 3 000 seeds, all SDK tests green.
+
+### R4 · as fast as possible
+- status: todo
+- done when: a criterion bench on real states (vibebot_day, S3, tool_storm) before and after; the tricks that pay kept (skip equal subtrees by pointer or hash, common prefix and suffix, O(1) append, no needless allocation, PyO3 without a JSON round trip).
+
+### R5 · the state keeps no serialized copies
+- status: todo
+- done when: checked whether core_checkpoint (a JSON string), model_input and pending_command copy the conversation each turn; if so, the checkpoint is structured JSON and what the restore recomputes is out of the state; a turn writes only its new messages.
+
+### R6 · measure and publish
+- status: todo
+- done when: bytes and CPU per turn before and after on vibebot_day, S3, tool_storm; at 10, 100, 1 000 turns: current state size, patches since the last checkpoint, total disk; comparison.json, #93480, durable-app redeploy.
+
 ## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")
 
 ### P1 · VM re-measure, same protocol as before
