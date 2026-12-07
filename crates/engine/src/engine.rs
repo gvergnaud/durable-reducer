@@ -2407,6 +2407,7 @@ impl Engine {
             inbox: e.inbox.iter().cloned().collect(),
             snapshot: e.snapshot.clone(),
             log_len: e.log.len(),
+            log_bytes: e.log_bytes,
             blocked: e.blocked.clone(),
             leased: self.leases.contains_key(key),
             effects: self
