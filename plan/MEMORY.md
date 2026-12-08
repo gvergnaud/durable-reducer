@@ -219,6 +219,6 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Killing a bash script's top pid does not stop its `( ... ) &` subshells: one ran the next phase (switched DASH to the before variant). Kill the whole tree.
 
 ## S4 storage (8 Dec)
-- Temporal tool_storm fails at turn 96 every run (alone too): session runtime_failed / internal_error (workflow returns a failed output; reconciler would say workflow_crashed if the workflow itself FAILED). Not the blob limit: max payloads 1.15 MB continue-as-new, 0.72 MB activity (warn 512 KB, error 2 MB). The workflow's exception is not in the bench logs (worker in its own process). Open.
+- Temporal tool_storm fails at turn 96 every run (alone too): session runtime_failed / internal_error (workflow returns a failed output; reconciler would say workflow_crashed if the workflow itself FAILED). Not the blob limit: max payloads 1.15 MB continue-as-new, 0.72 MB activity (warn 512 KB, error 2 MB). ROOT CAUSE (8 Dec 22:14): agents_sdk session_binding.py ContinuationTooLargeError: continue-as-new input > CONTINUATION_PAYLOAD_LIMIT_BYTES (2 MiB - 64 KB) -> session failed internal_error. Log: session_continuation_too_large encoded_bytes=2275581. To see worker logs run BENCH_WORKER_PROCESSES=0 with -s --log-cli-level=WARNING.
 - Do not claim 'failures come from 6 runs in parallel' without a single-run check.
 - s4k scripts: $TMPDIR/s4k/table.py, build_block.py (writes comparison storage_s), t100.py.
