@@ -84,19 +84,19 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - status: done (7 Dec, main m_32587, OK m_32589) · Only one checkpoint is ever kept: the latest image, WAL segments before it deleted. The disk at one session is the WAL since that image. 100-turn diag (after, WAL decoded, `$TMPDIR/r6/walstat.py`): long_session 14 commits/turn, 320 KB patches + 64 KB events per turn, state 330 KB; vibebot_day 28 commits/turn, 209 KB + 73 KB, state 909 KB. A turn rewrites about one state in patches: long_session patch bytes = pending_actions/N/action 26 %, pending_command replaced whole 22 %, core_checkpoint/turn/phase 19 %, core_checkpoint/context/messages re-added whole 14 %, event_outbox (a copy of the events) 11 %. Pick: (b) per-session image + short tail, plus the root fix in the harness state.
 
 ### S2 · per-session image + short tail
-- status: todo (after R6 frees the CPU)
+- status: done (8 Dec) · DR ae79f3e (new image when the tail reaches the image size, min 1 MiB; `--checkpoint-tail`), DR 330fb2d (write counters in /metrics), DASH ee0db7830883 (controller trims session events up to source_cursor). Kept at 1000 turns: long_session 121 → 1.9 MB, vibebot_day 2.0 MB, tool_storm 300 112 → 0.7 MB.
 - done when: each session keeps its latest image and the patches since; a new image when the tail passes k x the state (k=1); older patches and images dropped; durable events dropped once the consumer trimmed them; all SDKs, the 9 suites and sims 3 000 green.
 
 ### S3 · the root fix: a turn writes only its new messages
-- status: todo
+- status: done (8 Dec), partly · DASH 187d1b07ff0c: a pending LLM action no longer saves model_input (restore rebuilds it). Durable written/turn at 100 turns: 575 → 423 KB long_session, 434 → 364 vibebot_day, 1132 → 1024 tool_storm; Temporal unchanged (1289 → 1277). The rest is upstream work, listed in comparison.json `storage_s.upstream_harness_changes` and #93480 (Core projection copy, messages re-added after compaction, event_outbox, pending_command, core_checkpoint as string).
 - done when: the short-lived bulk is out of the harness state (pending_actions payloads, turn.phase, pending_command, event_outbox, messages re-added whole), or diffed so that a turn adds only its new messages; the list of the harness changes that must go upstream (Harness / Agents SDK owners) for prod.
 
 ### S4 · measure and publish
-- status: todo
+- status: done (8 Dec) · comparison.json `storage_s` (DASH f6e36b849d7f), #93480 section "Storage per session". (a) writes 8.6-64 MB/turn at 100 turns, 13-25 MB at 1000 (estimate); (b) 447-1086 KB/turn written, kept ≤ 2 MB at 1000; Temporal 0.6-1.2 GB kept, many failed turns (tool_storm at turn 96 every time, cause open, not the blob limit). 10k estimate: (b) ≤ 15 MB, Temporal ~14-19 GB.
 - done when: (a) full state overwritten at each commit vs (b) image + tail, measured at 100 and 1 000 turns on vibebot_day, long_session and tool_storm (tool_storm 300, main m_32514), 10k extrapolated: bytes stored, bytes written per commit and per turn, commit latency; Temporal with and without the harness fix (framework gain apart from harness gain); what each breaks (crash recovery, replay, forks, audit, followers); comparison.json, #93480, durable-app.
 
 ### S5 · realistic CPU/RAM vs Temporal (main m_32802/m_32805, Gabriel m_32801)
-- status: todo (after the 6 long S4 runs)
+- status: done (8 Dec) · comparison.json `s5_cpu_ram` (DASH a84e28e591ed), #93480 section. Worker CPU durable vs Temporal: −30 % in memory, −71 % sessions leaving memory, −91 % on 5×40-turn histories; burst of 100: 14.9 vs 48.1 s CPU; restore adds 80-110 MB RSS peak; save path ~18 ms/turn. Not measured: 2-core limit, Temporal with no cache, histories over 40 turns.
 - done when: (2) cold restore vs replay: durable sessions unloaded (BENCH_UNLOAD_IDLE_S) vs Temporal with its sticky cache off, worker CPU/RSS per process; (4) restart burst: 26 then 100 sessions restored at once by a worker on 2 cores (docker --cpus=2): time to first turn, CPU, peak RSS, Temporal tasks over 2 s; a worker-only profile prices the per-commit full-state serialization; comparison.json, #93480, main in French with the numbers.
 
 ## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")
