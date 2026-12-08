@@ -62,6 +62,14 @@ pub enum Tail {
     Reset(Recovered),
 }
 
+/// The bytes a store wrote since it opened: records appended, images written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BytesWritten {
+    pub log: u64,
+    pub images: u64,
+    pub image_count: u64,
+}
+
 pub trait Store: Send {
     /// The last checkpoint and every record after it.
     fn recover(&mut self) -> Result<Recovered, StoreError>;
@@ -76,6 +84,11 @@ pub trait Store: Send {
 
     /// True when enough was appended since the last checkpoint.
     fn wants_checkpoint(&self) -> bool;
+
+    /// What this store wrote since it opened: a measure, not a state.
+    fn bytes_written(&self) -> BytesWritten {
+        BytesWritten::default()
+    }
 
     /// Store `image`, the fold of every record up to `lsn` (the last one
     /// appended), and drop the records it covers.

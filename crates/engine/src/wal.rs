@@ -13,7 +13,7 @@
 
 use crate::disk::Disk;
 use crate::model::{Durable, Record};
-use crate::store::{Lsn, Recovered, Store, StoreError, Tail};
+use crate::store::{BytesWritten, Lsn, Recovered, Store, StoreError, Tail};
 use serde::{Deserialize, Serialize};
 use std::io;
 
@@ -64,6 +64,7 @@ pub struct Wal<D: Disk> {
     records_since_checkpoint: u64,
     /// The size of the last image written (or recovered).
     image_bytes: u64,
+    written: BytesWritten,
 }
 
 fn segment_name(n: u64) -> String {
@@ -121,6 +122,7 @@ impl<D: Disk> Wal<D> {
             bytes_since_checkpoint: 0,
             records_since_checkpoint: 0,
             image_bytes: 0,
+            written: BytesWritten::default(),
         }
     }
 
@@ -230,6 +232,7 @@ impl<D: Disk> Store for Wal<D> {
             self.segment_created = true;
         }
         self.last += records.len() as Lsn;
+        self.written.log += buf.len() as u64;
         self.bytes_since_checkpoint += buf.len() as u64;
         self.records_since_checkpoint += records.len() as u64;
         Ok(())
@@ -238,6 +241,10 @@ impl<D: Disk> Store for Wal<D> {
     /// One process owns a data dir: there are no followers.
     fn read_after(&mut self, _after: Lsn, _max: usize) -> Result<Tail, StoreError> {
         Err(StoreError::Io("a file WAL has no followers".into()))
+    }
+
+    fn bytes_written(&self) -> BytesWritten {
+        self.written
     }
 
     fn wants_checkpoint(&self) -> bool {
@@ -276,6 +283,8 @@ impl<D: Disk> Store for Wal<D> {
         self.bytes_since_checkpoint = 0;
         self.records_since_checkpoint = 0;
         self.image_bytes = image.len() as u64;
+        self.written.images += image.len() as u64;
+        self.written.image_count += 1;
         Ok(())
     }
 }

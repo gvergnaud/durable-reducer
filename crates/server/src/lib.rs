@@ -288,9 +288,19 @@ struct Metrics {
     /// Entities on demand: rows loaded back, and the time spent loading.
     entity_loads: AtomicU64,
     load_micros: AtomicU64,
+    /// What the store wrote since it opened: records, then images.
+    log_bytes_written: AtomicU64,
+    image_bytes_written: AtomicU64,
+    images_written: AtomicU64,
 }
 
 impl Metrics {
+    fn written(&self, w: durable_engine::store::BytesWritten) {
+        self.log_bytes_written.store(w.log, Ordering::Relaxed);
+        self.image_bytes_written.store(w.images, Ordering::Relaxed);
+        self.images_written.store(w.image_count, Ordering::Relaxed);
+    }
+
     fn loaded(&self, rows: usize, took: Duration) {
         self.entity_loads.fetch_add(rows as u64, Ordering::Relaxed);
         self.load_micros.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
@@ -333,6 +343,9 @@ async fn metrics(State(s): State<Arc<Shared>>) -> Response {
     metric("appends_total", "counter", "Store appends (one per group commit).", load(&m.appends).to_string());
     metric("appended_records_total", "counter", "Records appended; over appends_total: the group commit size.", load(&m.appended_records).to_string());
     metric("commits_total", "counter", "Entity commits made durable.", load(&m.commits).to_string());
+    metric("log_bytes_written_total", "counter", "Bytes of records the store wrote since it opened.", load(&m.log_bytes_written).to_string());
+    metric("image_bytes_written_total", "counter", "Bytes of checkpoint images the store wrote since it opened.", load(&m.image_bytes_written).to_string());
+    metric("images_written_total", "counter", "Checkpoint images the store wrote since it opened.", load(&m.images_written).to_string());
     metric("timers_fired_total", "counter", "Timers fired.", load(&m.timers_fired).to_string());
     metric("update_waiters", "gauge", "Update calls waiting for their answer.", load(&m.update_waiters).to_string());
     metric("dropped_releases_total", "counter", "Leases released when their owner's inbox poll dropped.", load(&m.dropped_releases).to_string());
@@ -722,6 +735,7 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
             let result = store.append(batch.first, &batch.records);
             if result.is_ok() {
                 shared.metrics.appended(&batch.records, started.elapsed());
+                shared.metrics.written(store.bytes_written());
             }
             let Some(mut t) = ours() else { return };
             match &result {
@@ -750,6 +764,7 @@ fn flush_loop(shared: &Shared, term_id: u64, mut store: Box<dyn Store>, kicked: 
                 Some((lsn, image)) => store.write_checkpoint(*lsn, image),
                 None => Ok(()),
             };
+            shared.metrics.written(store.bytes_written());
             let Some(mut t) = ours() else { return };
             match &result {
                 Ok(()) if image.is_some() => t.core.engine.checkpoint_written(),
