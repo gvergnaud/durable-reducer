@@ -95,6 +95,10 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - status: todo
 - done when: (a) full state overwritten at each commit vs (b) image + tail, measured at 100 and 1 000 turns on vibebot_day, long_session and tool_storm (tool_storm 300, main m_32514), 10k extrapolated: bytes stored, bytes written per commit and per turn, commit latency; Temporal with and without the harness fix (framework gain apart from harness gain); what each breaks (crash recovery, replay, forks, audit, followers); comparison.json, #93480, durable-app.
 
+### S5 · realistic CPU/RAM vs Temporal (main m_32802/m_32805, Gabriel m_32801)
+- status: todo (after the 6 long S4 runs)
+- done when: (2) cold restore vs replay: durable sessions unloaded (BENCH_UNLOAD_IDLE_S) vs Temporal with its sticky cache off, worker CPU/RSS per process; (4) restart burst: 26 then 100 sessions restored at once by a worker on 2 cores (docker --cpus=2): time to first turn, CPU, peak RSS, Temporal tasks over 2 s; a worker-only profile prices the per-commit full-state serialization; comparison.json, #93480, main in French with the numbers.
+
 ## Phase P: re-measure the cleaned code (6 Dec, main m_31476, Gabriel: "quand tout est fini on relance les tests de perf et on update l'app mistral")
 
 ### P1 · VM re-measure, same protocol as before
