@@ -75,7 +75,7 @@ Found (R1): the prod format is `ts/packages/common/src/utils/patch/` (patch.ts, 
 - done when: checked whether core_checkpoint (a JSON string), model_input and pending_command copy the conversation each turn; if so, the checkpoint is structured JSON and what the restore recomputes is out of the state; a turn writes only its new messages.
 
 ### R6 · measure and publish
-- status: doing
+- status: done (8 Dec, DASH 5bfaa3c9d17d, comparison.json rust_patch_r6, #93480 "The prod patch format in Rust") · Server CPU per turn (sequential 100-turn runs, Mac): long_session 11.3 → 6.2 ms, vibebot_day 21.3 → 11.4 ms, tool_storm 105 → 46 ms (−45 to −56 %). Bytes written per turn about equal (−1 to −9 %): the old format already spliced the checkpoint. 10/100/1000 turns on vibebot_day and long_session, tool_storm at 300 (main m_32514: 1000 would take > 10 h per variant, the controller + bench client cost per turn grows with history). The disk at 1000 = latest image + WAL since; its split depends on where 64 MiB fell. One session's image = 74-93 % durable events nobody trims → phase S. ca7a01a (dead EntityView.log_bytes) reverted in 16c16c6.
 - done when: bytes and CPU per turn before and after on vibebot_day, S3, tool_storm; at 10, 100, 1 000 turns: current state size, patches since the last checkpoint, total disk; comparison.json, #93480, durable-app redeploy.
 
 ## Phase S: store only what is needed (7 Dec, main m_32580/m_32589, Gabriel: "on devrait pas stocker tous ces checkpoints [...] voir si stocker le state est pas plus logique")

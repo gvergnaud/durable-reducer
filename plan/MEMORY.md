@@ -209,3 +209,11 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Cross checks: `cargo run -p durable-patch --example diff_fixtures -- <fixtures>` then `check.ts` (patch.ts) and `check_python.py sdk|harness` (run from DASH `agents/` with `agents_sdk/.venv/bin/python`; the harness venv lacks pydantic).
 - JS object keys: integer-like keys come first in JS; serde_json keeps insertion order. Only matters for byte-exact cross tests, which read the order from the JSON file.
 - `test_real_sdk_session_durable_faults.py` (and test_durable_suspend_pinned, test_durable_build_move) hard-code `~/projects/durable-reducer-hosted/target/release/durable-server`, whatever DURABLE_SERVER_BIN says: sync and build the hosted repo before running them.
+
+## Phase R / R6 facts (8 Dec)
+- `Entity.log` / `log_bytes` are dead: never pushed or incremented (so `snapshot_required` never fires). The patches live in the WAL Committed records. ca7a01a (EntityView.log_bytes) reverted.
+- The file WAL keeps only the latest image (`checkpoint`) plus the segments written since; the image is written every 50 000 records or 64 MiB (node-wide, fixed, no measurement behind it). Disk at one session = WAL until the first image.
+- One session's image is mostly durable events: event_retention 100 000 per entity, and nobody calls trim_events. The only reader is the controller (`DurableSessionWorkflowEventsClient`, cursor from the projector).
+- Bench: `BENCH_WORKER_PROCESSES=1 BENCH_CLIENT_PROCESSES=1` = −36 % wall time, same bytes. `BENCH_COUNT_COMMITS` only counts in-process commits (with worker processes it reads ~1/turn: wrong); decode the WAL instead (`$TMPDIR/r6/walstat.py`, frames = u32 len + u32 crc + JSON). A wrapper script as DURABLE_SERVER_BIN can add server flags (`--checkpoint-every 500`). `durable-server --help` starts a server (no help flag).
+- Long runs are slow because of the agents controller and the bench client (about 460 internal HTTP requests per turn, cost growing with history), not the durable server (~25 ms of commits per turn).
+- Killing a bash script's top pid does not stop its `( ... ) &` subshells: one ran the next phase (switched DASH to the before variant). Kill the whole tree.
