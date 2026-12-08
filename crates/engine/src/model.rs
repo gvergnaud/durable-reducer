@@ -1099,10 +1099,6 @@ pub struct EntityView {
     pub inbox: Vec<Item>,
     pub snapshot: Option<Snapshot>,
     pub log_len: usize,
-    /// The bytes of the patches stored since the last full state (the next one is due at
-    /// `Config::snapshot_max_log_bytes`).
-    #[serde(default)]
-    pub log_bytes: u64,
     pub blocked: Option<String>,
     pub leased: bool,
     pub effects: Vec<Effect>,
