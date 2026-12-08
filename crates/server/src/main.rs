@@ -1,7 +1,8 @@
 //! One node on a data dir:
 //!
 //! `durable-server --data-dir ./data --port 7233 [--snapshot-every 64]
-//!   [--lease-ttl-ms 10000] [--max-batch 64] [--checkpoint-every 50000]`
+//!   [--lease-ttl-ms 10000] [--max-batch 64] [--checkpoint-every 50000]
+//!   [--checkpoint-tail 1]`
 //!
 //! A node of a cluster on Postgres (run two or more, each with its own id):
 //!
@@ -113,6 +114,12 @@ async fn main() {
             engine,
             wal: WalConfig {
                 checkpoint_every_records: checkpoint_every,
+                // A new image once the WAL passes this many images (0: off).
+                checkpoint_tail_factor: num(
+                    &args,
+                    "--checkpoint-tail",
+                    WalConfig::default().checkpoint_tail_factor,
+                ),
                 ..WalConfig::default()
             },
             // Crash-only: a failed write or fsync ends the process; the next

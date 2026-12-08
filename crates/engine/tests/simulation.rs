@@ -505,6 +505,9 @@ impl WalBackend {
         let wal_cfg = WalConfig {
             checkpoint_every_records: rng.gen_range(20..400),
             checkpoint_every_bytes: 1 << 20,
+            // Some runs take an image whenever the WAL passes 1 or 2 images.
+            checkpoint_tail_factor: rng.gen_range(0..3),
+            checkpoint_tail_min_bytes: rng.gen_range(1 << 10..64 << 10),
         };
         let node = Some(
             Node::open(Wal::new(disk.clone(), wal_cfg.clone()), cfg.clone()).expect("first open"),

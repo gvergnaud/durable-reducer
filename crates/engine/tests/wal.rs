@@ -11,6 +11,8 @@ fn open(disk: &SimDisk, checkpoint_every: u64) -> SimNode {
     let wal = WalConfig {
         checkpoint_every_records: checkpoint_every,
         checkpoint_every_bytes: 1 << 30,
+        checkpoint_tail_factor: 0,
+        checkpoint_tail_min_bytes: 0,
     };
     Node::open(Wal::new(disk.clone(), wal), Config::default()).expect("open")
 }
@@ -135,6 +137,36 @@ fn recovery_from_a_checkpoint_plus_segments() {
     disk.crash();
     let mut node = open(&disk, 7);
     assert_eq!(inbox_len(&mut node), 50);
+}
+
+#[test]
+fn the_wal_after_an_image_stays_under_the_image_times_the_tail_factor() {
+    let disk = SimDisk::new(9);
+    let wal = WalConfig {
+        checkpoint_every_records: u64::MAX,
+        checkpoint_every_bytes: u64::MAX,
+        checkpoint_tail_factor: 1,
+        checkpoint_tail_min_bytes: 2_000,
+    };
+    let mut node = Node::open(Wal::new(disk.clone(), wal.clone()), Config::default()).unwrap();
+    let size = |name: &str| disk.read(name).map_or(0, |b| b.len());
+    let mut images = 0;
+    let mut last_image = 0;
+    for i in 0..400 {
+        node.send(1, &acct(), add(i), None).unwrap();
+        let image = size("checkpoint");
+        if image != last_image {
+            images += 1;
+            last_image = image;
+        }
+        let tail: usize = segments(&disk).iter().map(|s| size(s)).sum();
+        // One batch may pass the bound before the next image is taken.
+        assert!(tail <= image.max(2_000) + 200, "WAL {tail} B after a {image} B image");
+    }
+    assert!(images >= 3, "the inbox grows, so does each image: {images} images");
+    disk.crash();
+    let mut node = Node::open(Wal::new(disk.clone(), wal), Config::default()).unwrap();
+    assert_eq!(inbox_len(&mut node), 400);
 }
 
 fn commit_for(act: &Activation) -> CommitRequest {

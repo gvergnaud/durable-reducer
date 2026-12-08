@@ -24,6 +24,11 @@ const CHECKPOINT_TMP: &str = "checkpoint.tmp";
 pub struct WalConfig {
     pub checkpoint_every_records: u64,
     pub checkpoint_every_bytes: u64,
+    /// A new image once the WAL since the last one passes this many times
+    /// that image's size (and `checkpoint_tail_min_bytes`): the disk then
+    /// holds at most about (1 + factor) images. 0: only the two bounds above.
+    pub checkpoint_tail_factor: u64,
+    pub checkpoint_tail_min_bytes: u64,
 }
 
 impl Default for WalConfig {
@@ -31,6 +36,8 @@ impl Default for WalConfig {
         Self {
             checkpoint_every_records: 50_000,
             checkpoint_every_bytes: 64 << 20,
+            checkpoint_tail_factor: 1,
+            checkpoint_tail_min_bytes: 1 << 20,
         }
     }
 }
@@ -55,6 +62,8 @@ pub struct Wal<D: Disk> {
     recovered: bool,
     bytes_since_checkpoint: u64,
     records_since_checkpoint: u64,
+    /// The size of the last image written (or recovered).
+    image_bytes: u64,
 }
 
 fn segment_name(n: u64) -> String {
@@ -111,6 +120,7 @@ impl<D: Disk> Wal<D> {
             recovered: false,
             bytes_since_checkpoint: 0,
             records_since_checkpoint: 0,
+            image_bytes: 0,
         }
     }
 
@@ -127,6 +137,7 @@ impl<D: Disk> Wal<D> {
             }
             let cp: Checkpoint = serde_json::from_slice(frames[0])
                 .map_err(|e| StoreError::Corrupt(format!("checkpoint: {e}")))?;
+            self.image_bytes = buf.len() as u64;
             (cp.durable, cp.next_segment, cp.lsn)
         } else {
             (Durable::default(), 0, 0)
@@ -230,8 +241,13 @@ impl<D: Disk> Store for Wal<D> {
     }
 
     fn wants_checkpoint(&self) -> bool {
+        let tail_bound = (self.cfg.checkpoint_tail_factor > 0).then(|| {
+            (self.cfg.checkpoint_tail_factor.saturating_mul(self.image_bytes))
+                .max(self.cfg.checkpoint_tail_min_bytes)
+        });
         self.records_since_checkpoint >= self.cfg.checkpoint_every_records
             || self.bytes_since_checkpoint >= self.cfg.checkpoint_every_bytes
+            || tail_bound.is_some_and(|bound| self.bytes_since_checkpoint >= bound)
     }
 
     /// Write the durable image atomically (tmp, fsync, rename, fsync dir),
@@ -245,7 +261,8 @@ impl<D: Disk> Store for Wal<D> {
             durable: durable.clone(),
         };
         let json = serde_json::to_vec(&cp).map_err(|e| StoreError::Io(e.to_string()))?;
-        self.disk.write(CHECKPOINT_TMP, &frame(&json)).map_err(io)?;
+        let image = frame(&json);
+        self.disk.write(CHECKPOINT_TMP, &image).map_err(io)?;
         self.disk.sync(CHECKPOINT_TMP).map_err(io)?;
         self.disk.rename(CHECKPOINT_TMP, CHECKPOINT).map_err(io)?;
         self.disk.sync_dir().map_err(io)?;
@@ -258,6 +275,7 @@ impl<D: Disk> Store for Wal<D> {
         self.segment_created = false;
         self.bytes_since_checkpoint = 0;
         self.records_since_checkpoint = 0;
+        self.image_bytes = image.len() as u64;
         Ok(())
     }
 }
