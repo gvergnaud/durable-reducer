@@ -222,3 +222,12 @@ durable-reducer: 44 k acked sends/s on 3 nodes / 256 callers (Postgres in Docker
 - Temporal tool_storm fails at turn 96 every run (alone too): session runtime_failed / internal_error (workflow returns a failed output; reconciler would say workflow_crashed if the workflow itself FAILED). Not the blob limit: max payloads 1.15 MB continue-as-new, 0.72 MB activity (warn 512 KB, error 2 MB). ROOT CAUSE (8 Dec 22:14): agents_sdk session_binding.py ContinuationTooLargeError: continue-as-new input > CONTINUATION_PAYLOAD_LIMIT_BYTES (2 MiB - 64 KB) -> session failed internal_error. Log: session_continuation_too_large encoded_bytes=2275581. To see worker logs run BENCH_WORKER_PROCESSES=0 with -s --log-cli-level=WARNING.
 - Do not claim 'failures come from 6 runs in parallel' without a single-run check.
 - s4k scripts: $TMPDIR/s4k/table.py, build_block.py (writes comparison storage_s), t100.py.
+
+## K phase: 3-way re-measure Temporal / Kairos / durable (10-11 Dec)
+- Results: bise page durable-3way-metrics; table sent to durable-notion-draft ($TMPDIR/k/kairos-appendix.md, summary.json, cold-each.json). VM sbx_3d4cd91062334c8ab896fb1634423f5d deleted.
+- Kairos hangs when the worker runs in its own process (BENCH_WORKER_PROCESSES=1): only StartWorkflowExecution reaches it. Run it in-process (bench honors BENCH_TEMPORAL_MAX_CACHED in-process since DASH d4375805ecc9).
+- Kairos needs ?sslmode=disable on a plain Postgres; Temporal auto-setup's frontend must stay on 7233 (history owns 7234).
+- Temporal and Kairos stop at turn 870/1000 on long_session (continue-as-new payload > 2 MiB - 64 KB). 76/278 were before the harness fix.
+- Storage: compare Kairos with Temporal on Postgres (TOAST compresses): 261 vs 104 vs durable 6.2 KB/turn.
+- Cold wake (wake_late_ms_each, DASH 616a5ba3de4f): Temporal/Kairos replay 0.5 s at ~3 MB to 4.3 s at ~35 MB; durable flat 0.06 s.
+- Traps: pgrep -f '<pattern>' inside a sandbox_exec matches its own shell command line and kills it; editing a running bash script is unsafe, switch with a separate script.
