@@ -1,7 +1,9 @@
 /target
-node_modules
+node_modules/
 *.node
 /packages/*/dist
+/examples/*/dist
+dist/
+*.tsbuildinfo
 /data
 .durable-data
-/examples/*/dist

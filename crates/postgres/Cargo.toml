@@ -8,3 +8,4 @@ license.workspace = true
 durable-engine = { path = "../engine" }
 postgres = "0.19"
 serde_json.workspace = true
+ciborium.workspace = true

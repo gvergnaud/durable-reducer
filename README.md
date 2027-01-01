@@ -17,6 +17,7 @@ serialized only for snapshots. No event history that grows, no full replay, no
 continue-as-new, no 2 MB payload limit.
 
 Design, guarantees and trade-offs: [docs/design.md](docs/design.md).
+Partitioned Kernel v2 and dual TypeScript SDKs: [docs/v2-partitioned-kernel.md](docs/v2-partitioned-kernel.md).
 
 ## The TypeScript API
 
@@ -132,6 +133,22 @@ workers of one language (outcome hashes are per language).
 More in [examples/vibebot](examples/vibebot/src/bot.ts): a Vibebot-like bot
 (LLM and tool calls as effects, approvals as updates, routines as timers).
 
+## Partitioned Kernel v2 & Dual TypeScript SDKs
+
+Kernel v2 splits entity state into three planes so multi-megabyte sessions wake in O(1) and stream without stalling commits:
+
+- **Hot state** (`hot_cbor` + `HotOp[]` deltas): small control state kept under ~1 KB.
+- **Named append logs** (`entity_logs` + `trim_before`): indexed streams with prefix compaction.
+- **Content-addressed blobs** (`blobs`): immutable SHA-256 payloads for large tool outputs and attachments.
+- **Multiplexed WebSocket worker stream** (`/v2/worker/stream`): instant lease revocation on worker disconnect, `cancelScope` generation fencing, `pinned_build` rolling-upgrade routing, and a decoupled lock-free token stream plane.
+
+Two TypeScript frontends share `@durable-reducer/kernel-client`:
+
+- **Reducer 2.0 (`packages/durable-reducer-v2`)**: explicit transitions, zero replay, compile-time `onErr` and serializability checks.
+- **Turn Micro-Journal (`packages/durable-reducer-actor`)**: `async/await` handlers with `ctx.step()` and `ctx.waitPromise()`, turn-scoped journal trimmed to zero after each turn.
+
+Against PostgreSQL 17 (`synchronous_commit = on`), v2 cuts 20 MB cold-wake p50 from 346.7 ms to 2.3 ms (151x), non-blob WAL writes from 172.4 KB/turn to 2.84 KB/turn (60.6x), and worker-crash failover from a 30 s lease timeout to 0.80 ms at the kernel (59-89 ms across OS `SIGKILL`). Full details and benchmarks: [docs/v2-partitioned-kernel.md](docs/v2-partitioned-kernel.md).
+
 ## Layout
 
 | path | what |
@@ -144,6 +161,10 @@ More in [examples/vibebot](examples/vibebot/src/bot.ts): a Vibebot-like bot
 | `crates/python` + `packages/python` | the PyO3 binding and the Python SDK: entities, worker, client (sync and asyncio), embedded dev server |
 | `packages/durable-reducer` | the TypeScript SDK |
 | `examples/vibebot` | the bot, a worker process, a demo that kills the worker and the server |
+| `packages/kernel-client` | shared v2 wire types, `InMemoryKernel`, and `RemoteKernelClient` (HTTP + WS) |
+| `packages/durable-reducer-v2` | Reducer 2.0 TypeScript frontend (`defineAgent`, zero replay) |
+| `packages/durable-reducer-actor` | Turn Micro-Journal TypeScript frontend (`defineActor`, `async/await` + `ctx.step()`) |
+| `examples/vibe-agent` | parity Vibe-style agent implemented on both v2 frontends with E2E + chaos tests |
 
 ## Run it
 

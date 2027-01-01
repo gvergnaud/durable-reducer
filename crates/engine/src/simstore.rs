@@ -13,7 +13,11 @@
 //! The simulator owns the clock (`set_now`) and the faults; every node gets
 //! its own handle.
 
-use crate::model::{timer_changes, Durable, Entity, EntityKey, Millis, Record, Timer, TimerChange, TimerPos};
+use crate::model::{
+    log_changes, timer_changes, Durable, Entity, EntityKey, Millis, Record, Timer, TimerChange,
+    TimerPos,
+};
+use crate::partitioned::{decode_cbor, encode_cbor, sha256_hex, EntityLogEntry, EntityLogPage, LogChange};
 use crate::store::{Leader, Leadership, Lsn, Recovered, Store, StoreError, Tail};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -64,6 +68,8 @@ struct Db {
     /// `<p>_entities` table); `checkpoint` then holds the rest.
     by_entity: bool,
     entities: BTreeMap<EntityKey, Vec<u8>>,
+    entity_logs: BTreeMap<(EntityKey, String), BTreeMap<u64, Vec<u8>>>,
+    blobs: BTreeMap<String, Vec<u8>>,
     leader: Option<LeaderRow>,
     now: Millis,
     down_until: Millis,
@@ -89,6 +95,8 @@ impl SimDb {
                 checkpoint: None,
                 by_entity: false,
                 entities: BTreeMap::new(),
+                entity_logs: BTreeMap::new(),
+                blobs: BTreeMap::new(),
                 leader: None,
                 now: 0,
                 down_until: 0,
@@ -185,6 +193,36 @@ fn corrupt(m: String) -> StoreError {
 }
 
 impl Db {
+    fn change_log(&mut self, change: LogChange) {
+        match change {
+            LogChange::Append {
+                entity,
+                log,
+                first_seq,
+                entries,
+            } => {
+                let map = self.entity_logs.entry((entity, log)).or_default();
+                for (i, entry) in entries.iter().enumerate() {
+                    if let Ok(bytes) = encode_cbor(entry) {
+                        map.insert(first_seq + i as u64, bytes);
+                    }
+                }
+            }
+            LogChange::TrimBefore {
+                entity,
+                log,
+                before_seq,
+            } => {
+                if let Some(map) = self.entity_logs.get_mut(&(entity, log)) {
+                    *map = map.split_off(&before_seq);
+                }
+            }
+            LogChange::RemoveAll { entity } => {
+                self.entity_logs.retain(|(k, _), _| k != &entity);
+            }
+        }
+    }
+
     fn change_timer(&mut self, change: TimerChange) {
         let (entity, key) = match &change {
             TimerChange::Set(t) => (t.entity.clone(), t.key.clone()),
@@ -310,6 +348,9 @@ impl Store for SimStore {
             for change in timer_changes(r) {
                 db.change_timer(change);
             }
+            for change in log_changes(r) {
+                db.change_log(change);
+            }
         }
         self.since_checkpoint += records.len() as u64;
         if ambiguous > 0.0 && db.rng.gen_bool(ambiguous) {
@@ -404,6 +445,47 @@ impl Store for SimStore {
             })
             .collect()
     }
+    fn read_entity_log(
+        &mut self,
+        entity: &EntityKey,
+        log: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<EntityLogPage, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        let Some(map) = db.entity_logs.get(&(entity.clone(), log.to_string())) else {
+            return Ok(EntityLogPage::default());
+        };
+        let first_seq = map.keys().next().copied().unwrap_or(0);
+        let next_seq = map.keys().next_back().map_or(first_seq, |k| k + 1);
+        let limit = limit.clamp(1, 10_000);
+        let mut entries = Vec::new();
+        for (&seq, bytes) in map.range(from_seq..).take(limit) {
+            let payload = decode_cbor(bytes).map_err(StoreError::Corrupt)?;
+            entries.push(EntityLogEntry { seq, payload });
+        }
+        Ok(EntityLogPage {
+            first_seq,
+            next_seq,
+            entries,
+        })
+    }
+
+    fn put_blob(&mut self, bytes: &[u8]) -> Result<(String, usize), StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        let sha = sha256_hex(bytes);
+        db.blobs.entry(sha.clone()).or_insert_with(|| bytes.to_vec());
+        Ok((sha, bytes.len()))
+    }
+
+    fn get_blob(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut db = self.db.db.lock().unwrap();
+        db.reachable(&self.node)?;
+        Ok(db.blobs.get(sha256).cloned())
+    }
+
 }
 
 impl SimStore {

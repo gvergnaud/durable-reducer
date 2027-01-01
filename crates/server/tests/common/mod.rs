@@ -46,7 +46,9 @@ pub fn reduce(state: &Acct, items: &[Item]) -> (Acct, Outcome) {
                             max_backoff_ms: 200,
                         },
                         timeout_ms: 2_000,
-                    });
+                                        scope: None,
+                    idempotency_key: None,
+                });
                 }
             }
             "notified" => st.notified.push(p["tag"].as_str().unwrap().to_string()),

@@ -12,7 +12,9 @@
 //! are at the next LSNs, in segment order.
 
 use crate::disk::Disk;
-use crate::model::{Durable, Record};
+use crate::model::{log_changes, Durable, EntityKey, Record};
+use crate::partitioned::{decode_cbor, encode_cbor, sha256_hex, EntityLogEntry, EntityLogPage, LogChange};
+use std::collections::BTreeMap;
 use crate::store::{BytesWritten, Lsn, Recovered, Store, StoreError, Tail};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -50,6 +52,8 @@ struct Checkpoint {
     #[serde(default)]
     lsn: Lsn,
     durable: Durable,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    entity_logs: Vec<(EntityKey, String, Vec<(u64, Vec<u8>)>)>,
 }
 
 pub struct Wal<D: Disk> {
@@ -65,6 +69,7 @@ pub struct Wal<D: Disk> {
     /// The size of the last image written (or recovered).
     image_bytes: u64,
     written: BytesWritten,
+    entity_logs: BTreeMap<(EntityKey, String), BTreeMap<u64, Vec<u8>>>,
 }
 
 fn segment_name(n: u64) -> String {
@@ -123,6 +128,37 @@ impl<D: Disk> Wal<D> {
             records_since_checkpoint: 0,
             image_bytes: 0,
             written: BytesWritten::default(),
+            entity_logs: BTreeMap::new(),
+        }
+    }
+
+    fn apply_log_change(&mut self, change: LogChange) {
+        match change {
+            LogChange::Append {
+                entity,
+                log,
+                first_seq,
+                entries,
+            } => {
+                let map = self.entity_logs.entry((entity, log)).or_default();
+                for (i, entry) in entries.iter().enumerate() {
+                    if let Ok(bytes) = encode_cbor(entry) {
+                        map.insert(first_seq + i as u64, bytes);
+                    }
+                }
+            }
+            LogChange::TrimBefore {
+                entity,
+                log,
+                before_seq,
+            } => {
+                if let Some(map) = self.entity_logs.get_mut(&(entity, log)) {
+                    *map = map.split_off(&before_seq);
+                }
+            }
+            LogChange::RemoveAll { entity } => {
+                self.entity_logs.retain(|(k, _), _| k != &entity);
+            }
         }
     }
 
@@ -140,8 +176,14 @@ impl<D: Disk> Wal<D> {
             let cp: Checkpoint = serde_json::from_slice(frames[0])
                 .map_err(|e| StoreError::Corrupt(format!("checkpoint: {e}")))?;
             self.image_bytes = buf.len() as u64;
+            self.entity_logs.clear();
+            for (entity, log, entries) in cp.entity_logs {
+                self.entity_logs
+                    .insert((entity, log), entries.into_iter().collect());
+            }
             (cp.durable, cp.next_segment, cp.lsn)
         } else {
+            self.entity_logs.clear();
             (Durable::default(), 0, 0)
         };
 
@@ -187,6 +229,11 @@ impl<D: Disk> Wal<D> {
         self.segment_created = false;
         self.bytes_since_checkpoint = 0;
         self.records_since_checkpoint = records.len() as u64;
+        for r in &records {
+            for change in log_changes(r) {
+                self.apply_log_change(change);
+            }
+        }
         let rec = Recovered {
             base,
             image: durable,
@@ -231,6 +278,11 @@ impl<D: Disk> Store for Wal<D> {
             self.disk.sync_dir().map_err(io)?;
             self.segment_created = true;
         }
+        for r in records {
+            for change in log_changes(r) {
+                self.apply_log_change(change);
+            }
+        }
         self.last += records.len() as Lsn;
         self.written.log += buf.len() as u64;
         self.bytes_since_checkpoint += buf.len() as u64;
@@ -262,10 +314,22 @@ impl<D: Disk> Store for Wal<D> {
     fn checkpoint(&mut self, lsn: Lsn, durable: &Durable) -> Result<(), StoreError> {
         assert_eq!(lsn, self.last, "a checkpoint covers every record written");
         let next_segment = self.segment + 1;
+        let entity_logs = self
+            .entity_logs
+            .iter()
+            .map(|((e, l), m)| {
+                (
+                    e.clone(),
+                    l.clone(),
+                    m.iter().map(|(&seq, b)| (seq, b.clone())).collect(),
+                )
+            })
+            .collect();
         let cp = Checkpoint {
             next_segment,
             lsn,
             durable: durable.clone(),
+            entity_logs,
         };
         let json = serde_json::to_vec(&cp).map_err(|e| StoreError::Io(e.to_string()))?;
         let image = frame(&json);
@@ -286,5 +350,56 @@ impl<D: Disk> Store for Wal<D> {
         self.written.images += image.len() as u64;
         self.written.image_count += 1;
         Ok(())
+    }
+
+    fn read_entity_log(
+        &mut self,
+        entity: &EntityKey,
+        log: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<EntityLogPage, StoreError> {
+        let Some(map) = self.entity_logs.get(&(entity.clone(), log.to_string())) else {
+            return Ok(EntityLogPage::default());
+        };
+        let first_seq = map.keys().next().copied().unwrap_or(0);
+        let next_seq = map.keys().next_back().map_or(first_seq, |k| k + 1);
+        let limit = limit.clamp(1, 10_000);
+        let mut entries = Vec::new();
+        for (&seq, bytes) in map.range(from_seq..).take(limit) {
+            let payload = decode_cbor(bytes).map_err(StoreError::Corrupt)?;
+            entries.push(EntityLogEntry { seq, payload });
+        }
+        Ok(EntityLogPage {
+            first_seq,
+            next_seq,
+            entries,
+        })
+    }
+
+    fn put_blob(&mut self, bytes: &[u8]) -> Result<(String, usize), StoreError> {
+        let sha = sha256_hex(bytes);
+        let name = format!("blob-{sha}.bin");
+        let existing = self.disk.list().map_err(io)?;
+        if !existing.iter().any(|n| n == &name) {
+            let tmp = format!("{name}.tmp");
+            self.disk.write(&tmp, bytes).map_err(io)?;
+            self.disk.sync(&tmp).map_err(io)?;
+            self.disk.rename(&tmp, &name).map_err(io)?;
+            self.disk.sync_dir().map_err(io)?;
+        }
+        Ok((sha, bytes.len()))
+    }
+
+    fn get_blob(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        if !sha256.bytes().all(|b| b.is_ascii_hexdigit()) || sha256.len() != 64 {
+            return Ok(None);
+        }
+        let name = format!("blob-{sha256}.bin");
+        match self.disk.read(&name) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(e)),
+        }
     }
 }

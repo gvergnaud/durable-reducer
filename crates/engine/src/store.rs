@@ -13,6 +13,7 @@
 
 use crate::engine::CheckpointImage;
 use crate::model::{Durable, Entity, EntityKey, Record, Timer, TimerPos};
+use crate::partitioned::EntityLogPage;
 
 /// Log sequence number: the position of a record. The first record is 1;
 /// 0 means "before everything".
@@ -163,6 +164,30 @@ pub trait Store: Send {
     fn timers_of(&mut self, entity: &EntityKey) -> Result<Vec<Timer>, StoreError> {
         let _ = entity;
         Err(StoreError::Io("this store does not page timers".into()))
+    }
+
+    /// Track 0: indexed range read over a named append log for `entity`.
+    fn read_entity_log(
+        &mut self,
+        entity: &EntityKey,
+        log: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<EntityLogPage, StoreError> {
+        let _ = (entity, log, from_seq, limit);
+        Err(StoreError::Io("this store does not support entity logs".into()))
+    }
+
+    /// Track 0: content-addressed blob write (deduplicated by sha256).
+    fn put_blob(&mut self, bytes: &[u8]) -> Result<(String, usize), StoreError> {
+        let _ = bytes;
+        Err(StoreError::Io("this store does not support blobs".into()))
+    }
+
+    /// Track 0: content-addressed blob read by sha256.
+    fn get_blob(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let _ = sha256;
+        Err(StoreError::Io("this store does not support blobs".into()))
     }
 }
 

@@ -46,6 +46,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Notify};
 
 mod shards;
+pub mod stream_plane;
+pub(crate) mod v2;
 
 pub use durable_postgres;
 
@@ -172,6 +174,8 @@ fn required_role(path: &str) -> Option<AuthRole> {
         "/v1/unblock" | "/v1/journal" | "/v1/delete" | "/v1/resume" | "/v1/pause" | "/v1/builds" => {
             AuthRole::Admin
         }
+        "/v2/worker/stream" => AuthRole::Worker,
+        p if p.starts_with("/v2/") => AuthRole::Client,
         _ => AuthRole::Worker,
     })
 }
@@ -505,9 +509,16 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
         return Err("evict_idle_ms needs a store that checkpoints by entity (Postgres)".into());
     }
     let engine = cfg.engine;
+    let local_aux = Arc::new(v2::LocalAux::new(cfg.data_dir.clone()));
+    let aux_for_rec = local_aux.clone();
     let (core, store, recovered_records, truncated_bytes) =
         tokio::task::spawn_blocking(move || {
             let rec = store.recover().map_err(|e| format!("recovery: {e}"))?;
+            for r in &rec.records {
+                for change in log_changes(r) {
+                    aux_for_rec.apply_log_change(change);
+                }
+            }
             let (n, torn) = (rec.records.len(), rec.truncated_bytes);
             let mut core = Core::recover(rec, engine);
             core.lead();
@@ -516,9 +527,17 @@ pub async fn start(cfg: ServerConfig) -> Result<Running, String> {
         })
         .await
         .map_err(|e| e.to_string())??;
-    let shared = new_shared(core, cfg.on_down, cfg.auth, None, None);
+    let wake = Arc::new(Notify::new());
+    let shared = new_shared(core, cfg.on_down, cfg.auth, None, Some(wake.clone()));
     let flusher = spawn_flusher(&shared, store)?;
-    let app = router(shared.clone());
+    let v2_state = Arc::new(v2::V2State {
+        shards: vec![shared.clone()],
+        wake,
+        stream_plane: Arc::new(stream_plane::StreamPlane::new()),
+        workers: Arc::new(v2::WorkerRegistry::new()),
+        aux: v2::AuxStore::Local(local_aux),
+    });
+    let app = router(shared.clone()).merge(v2::router(v2_state));
     let mut running = serve(app, vec![shared], cfg.addr, vec![flusher]).await?;
     running.recovered_records = recovered_records;
     running.truncated_bytes = truncated_bytes;
@@ -532,8 +551,17 @@ pub async fn start_cluster(cfg: ClusterConfig) -> Result<Running, String> {
         return start_sharded(cfg).await;
     }
     let addr = cfg.addr;
-    let (shared, roles, recovered) = start_shard(Arc::new(cfg), 0, true, None).await?;
-    let app = router(shared.clone());
+    let pg_aux = durable_postgres::PgAux::new(cfg.pg.url.clone(), cfg.pg.prefix.clone());
+    let wake = Arc::new(Notify::new());
+    let (shared, roles, recovered) = start_shard(Arc::new(cfg), 0, true, Some(wake.clone())).await?;
+    let v2_state = Arc::new(v2::V2State {
+        shards: vec![shared.clone()],
+        wake,
+        stream_plane: Arc::new(stream_plane::StreamPlane::new()),
+        workers: Arc::new(v2::WorkerRegistry::new()),
+        aux: v2::AuxStore::Pg(vec![pg_aux]),
+    });
+    let app = router(shared.clone()).merge(v2::router(v2_state));
     let mut running = serve(app, vec![shared], addr, vec![roles]).await?;
     running.recovered_records = recovered;
     Ok(running)
@@ -560,7 +588,17 @@ async fn start_sharded(cfg: ClusterConfig) -> Result<Running, String> {
         threads.push(roles);
         recovered += n;
     }
-    let app = shards::router(shards.clone(), advertise, wake);
+    let pg_auxs: Vec<_> = (0..cfg.shards)
+        .map(|k| durable_postgres::PgAux::new(cfg.pg.url.clone(), format!("{}_s{k}", cfg.pg.prefix)))
+        .collect();
+    let v2_state = Arc::new(v2::V2State {
+        shards: shards.clone(),
+        wake: wake.clone(),
+        stream_plane: Arc::new(stream_plane::StreamPlane::new()),
+        workers: Arc::new(v2::WorkerRegistry::new()),
+        aux: v2::AuxStore::Pg(pg_auxs),
+    });
+    let app = shards::router(shards.clone(), advertise, wake).merge(v2::router(v2_state));
     let mut running = serve(app, shards, addr, threads).await?;
     running.recovered_records = recovered;
     Ok(running)
@@ -654,6 +692,10 @@ async fn serve(
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tickers: Vec<_> = shards.iter().map(|s| tokio::spawn(tick_loop(s.clone()))).collect();
     let task = tokio::spawn(async move {
+        use axum::serve::ListenerExt;
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = rx.await;
@@ -1397,6 +1439,15 @@ async fn wait_update(
     })
     .await?;
     Ok(done.or_else(|| last.lock().unwrap().clone()))
+}
+
+pub(crate) async fn wait_update_pub(
+    s: &Arc<Shared>,
+    entity: EntityKey,
+    id: String,
+    wait_ms: u64,
+) -> Result<Option<UpdateReply>, ApiError> {
+    wait_update(s, entity, id, wait_ms).await
 }
 
 #[derive(Deserialize)]
