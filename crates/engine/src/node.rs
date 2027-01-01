@@ -18,6 +18,8 @@
 //! writer: it queues an `Epoch` record, and every reply after that waits for
 //! the epoch to be durable. If that append is fenced, another node leads.
 
+use crate::engine::V2Activation;
+use crate::partitioned::{EntityLogPage, HotView, V2CommitReply, V2CommitRequest};
 use crate::engine::{Config, Engine, EngineError, Plan, UpdateReply};
 use crate::model::*;
 use crate::store::{Lsn, Recovered, Store, StoreError};
@@ -578,6 +580,62 @@ fn flatten<T>(gated: Gated<Result<T, EngineError>>) -> Gated<T> {
 /// that brings the next page in (true when it did; append it next). Call it
 /// right after an append, with nothing pending: only then does the store hold
 /// every pending timer the window does not.
+
+impl Core {
+    pub fn hot_view(&mut self, entity: &EntityKey) -> Gated<Option<HotView>> {
+        self.read_on(entity, |e| e.hot_view(entity))
+    }
+
+    pub fn promise_entity(&self, promise_id: &str) -> Option<(EntityKey, String)> {
+        self.engine.promise_entity(promise_id)
+    }
+
+    pub fn resolve_promise_by_id(
+        &mut self,
+        now: Millis,
+        promise_id: &str,
+        value: Json,
+    ) -> Gated<SendReply> {
+        if let Some((entity, _)) = self.engine.promise_entity(promise_id) {
+            let missing = self.engine.evicted_among([&entity]);
+            if !missing.is_empty() {
+                return Gated::now(Err(NodeError::NotLoaded(missing)));
+            }
+        }
+        self.run(|e| e.decide_resolve_promise_by_id(now, promise_id, value))
+    }
+
+    pub fn poll_v2_activation(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        build: Option<&str>,
+    ) -> Gated<Option<V2Activation>> {
+        self.read(|e| e.poll_v2_activation(now, worker, types, build))
+    }
+
+    pub fn drain_worker_inboxes(
+        &mut self,
+        now: Millis,
+        worker: &str,
+    ) -> Gated<Vec<(EntityKey, u64, Vec<Item>)>> {
+        self.read(|e| e.drain_worker_inboxes(now, worker))
+    }
+
+    pub fn release_worker(&mut self, now: Millis, worker: &str) -> Gated<Vec<EntityKey>> {
+        self.read(|e| e.release_worker(now, worker))
+    }
+
+    pub fn commit_v2(&mut self, now: Millis, req: V2CommitRequest) -> Gated<V2CommitReply> {
+        let mut g = self.run(|e| e.decide_commit_v2(now, req));
+        if let Ok(ref mut reply) = g.result {
+            reply.lsn = g.lsn;
+        }
+        g
+    }
+}
+
 pub fn page_timers<S: Store + ?Sized>(core: &mut Core, store: &mut S) -> bool {
     if core.down.is_some() || core.role != Role::Leader || !core.pending.is_empty() {
         return false;
@@ -962,5 +1020,71 @@ impl<S: Store> Node<S> {
     pub fn status(&mut self, entity: &EntityKey) -> Result<Option<EntityStatus>, NodeError> {
         self.ensure([entity])?;
         self.exec(|c| c.status(entity))
+    }
+}
+
+impl<S: Store> Node<S> {
+    pub fn hot_view(&mut self, entity: &EntityKey) -> Result<Option<HotView>, NodeError> {
+        self.ensure([entity])?;
+        self.exec(|c| c.hot_view(entity))
+    }
+
+    pub fn resolve_promise_by_id(
+        &mut self,
+        now: Millis,
+        promise_id: &str,
+        value: Json,
+    ) -> Result<SendReply, NodeError> {
+        if let Some((entity, _)) = self.core.promise_entity(promise_id) {
+            self.ensure([&entity])?;
+        }
+        self.exec(|c| c.resolve_promise_by_id(now, promise_id, value))
+    }
+
+    pub fn poll_v2_activation(
+        &mut self,
+        now: Millis,
+        worker: &str,
+        types: &[String],
+        build: Option<&str>,
+    ) -> Result<Option<V2Activation>, NodeError> {
+        self.exec(|c| c.poll_v2_activation(now, worker, types, build))
+    }
+
+    pub fn drain_worker_inboxes(
+        &mut self,
+        now: Millis,
+        worker: &str,
+    ) -> Result<Vec<(EntityKey, u64, Vec<Item>)>, NodeError> {
+        self.exec(|c| c.drain_worker_inboxes(now, worker))
+    }
+
+    pub fn release_worker(&mut self, now: Millis, worker: &str) -> Result<Vec<EntityKey>, NodeError> {
+        self.exec(|c| c.release_worker(now, worker))
+    }
+
+    pub fn commit_v2(&mut self, now: Millis, req: V2CommitRequest) -> Result<V2CommitReply, NodeError> {
+        self.ensure([&req.entity])?;
+        self.exec(|c| c.commit_v2(now, req))
+    }
+
+    pub fn read_entity_log(
+        &mut self,
+        entity: &EntityKey,
+        log: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<EntityLogPage, NodeError> {
+        self.store
+            .read_entity_log(entity, log, from_seq, limit)
+            .map_err(|e| NodeError::Down(e.to_string()))
+    }
+
+    pub fn put_blob(&mut self, bytes: &[u8]) -> Result<(String, usize), NodeError> {
+        self.store.put_blob(bytes).map_err(|e| NodeError::Down(e.to_string()))
+    }
+
+    pub fn get_blob(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, NodeError> {
+        self.store.get_blob(sha256).map_err(|e| NodeError::Down(e.to_string()))
     }
 }

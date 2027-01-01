@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use crate::partitioned::{HotOp, LogChange, LogCursor, ResolvedLogOp};
 
 pub type Millis = u64;
 
@@ -63,6 +64,7 @@ pub enum Source {
     Timer { key: String },
     Effect { effect_id: String },
     Entity { from: EntityKey },
+    Promise { promise_id: String, #[serde(default)] timed_out: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,10 +78,17 @@ pub struct Item {
     pub source: Source,
 }
 
+fn default_max_attempts() -> u32 { 5 }
+fn default_initial_backoff() -> Millis { 200 }
+fn default_max_backoff() -> Millis { 30_000 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetryPolicy {
+    #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    #[serde(default = "default_initial_backoff", alias = "backoff_ms")]
     pub initial_backoff_ms: Millis,
+    #[serde(default = "default_max_backoff")]
     pub max_backoff_ms: Millis,
 }
 
@@ -123,6 +132,12 @@ pub struct EffectSpec {
     pub retry: RetryPolicy,
     #[serde(default = "default_timeout")]
     pub timeout_ms: Millis,
+    /// Track 0: optional cancellation scope (e.g. turn_id). Late results from cancelled scopes are dropped at the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Track 0: deterministic idempotency key passed to effect executors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -338,6 +353,17 @@ pub struct Entity {
     /// the value, which a second resolve answers again).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub promises: BTreeMap<String, Promise>,
+    /// Track 0: Partitioned Hot State (compact map, mutated directly via HotOp[]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_state: Option<Json>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub schema_version: u32,
+    /// Track 0: Tail metadata for named append logs (entries live in `<p>_entity_logs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub log_cursors: BTreeMap<String, LogCursor>,
+    /// Track 0: Cancelled effect scopes; late EffectResults from these scopes are dropped.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cancelled_scopes: BTreeSet<String>,
 }
 
 /// A promise of a hosted entity (`Outcome::promises`).
@@ -346,6 +372,14 @@ pub struct Promise {
     pub opened_at: Millis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<PromiseResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promise_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_resolve: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -413,6 +447,10 @@ impl Entity {
             paused: None,
             pinned_build: None,
             promises: BTreeMap::new(),
+            hot_state: None,
+            schema_version: 0,
+            log_cursors: BTreeMap::new(),
+            cancelled_scopes: BTreeSet::new(),
         }
     }
 }
@@ -454,6 +492,33 @@ pub struct TimerPos {
     pub key: String,
 }
 
+
+/// Track 0: The changes `record` makes to `<p>_entity_logs`, applied atomically in `Store::append`.
+pub fn log_changes(record: &Record) -> Vec<LogChange> {
+    match record {
+        Record::CommittedV2 { entity, log_writes, .. } => {
+            log_writes
+                .iter()
+                .map(|op| match op {
+                    ResolvedLogOp::Append { log, first_seq, entries } => LogChange::Append {
+                        entity: entity.clone(),
+                        log: log.clone(),
+                        first_seq: *first_seq,
+                        entries: entries.clone(),
+                    },
+                    ResolvedLogOp::TrimBefore { log, before_seq } => LogChange::TrimBefore {
+                        entity: entity.clone(),
+                        log: log.clone(),
+                        before_seq: *before_seq,
+                    },
+                })
+                .collect()
+        }
+        Record::Expired { entity, .. } => vec![LogChange::RemoveAll { entity: entity.clone() }],
+        _ => Vec::new(),
+    }
+}
+
 /// How a record changes the set of pending timers, for a store that keeps
 /// them itself (paged timers): the engine applies the same changes.
 #[derive(Clone, Debug, PartialEq)]
@@ -485,6 +550,13 @@ pub fn expire_timer(entity: &EntityKey, fire_at: Millis) -> Timer {
 pub fn timer_changes(record: &Record) -> Vec<TimerChange> {
     match record {
         Record::Committed {
+            entity,
+            at,
+            outcome,
+            expire_at,
+            ..
+        }
+        | Record::CommittedV2 {
             entity,
             at,
             outcome,
@@ -664,6 +736,9 @@ pub struct Durable {
     /// recorded (at most once a minute each, `Record::WorkersSeen`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deployments: BTreeMap<String, Millis>,
+    /// Track 0: Global promise_id -> (entity, promise_name) for `POST /v2/promises/:promise_id/resolve`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub promise_index: BTreeMap<String, (EntityKey, String)>,
 }
 
 /// Whether workers of a deployment poll, as the reaper asks.
@@ -752,6 +827,32 @@ pub enum Record {
         /// pins to).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<String>,
+    },
+    /// Track 0: Atomic partitioned commit applying HotOp[] + ResolvedLogOp[] + cancel_scopes + outputs.
+    CommittedV2 {
+        entity: EntityKey,
+        at: Millis,
+        token: u64,
+        version: u64,
+        through_seq: u64,
+        schema_version: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hot_ops: Vec<HotOp>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        log_writes: Vec<ResolvedLogOp>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cancel_scopes: Vec<String>,
+        /// Registered (promise_id, promise_name) pairs opened by this commit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        promise_ids: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        promise_meta: Vec<crate::partitioned::V2PromiseMeta>,
+        outcome: Outcome,
+        /// `None`: unchanged; `Some(None)`: unpin; `Some(Some(b))`: pin to `b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned_build: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expire_at: Option<Millis>,
     },
     /// Ended from outside: pending updates fail, the owner loses its lease.
     Terminated {
@@ -878,6 +979,9 @@ impl Record {
             | Record::Blocked { entity, .. }
             | Record::Unblocked { entity, .. } => vec![entity],
             Record::Committed {
+                entity, outcome, ..
+            }
+            | Record::CommittedV2 {
                 entity, outcome, ..
             } => std::iter::once(entity)
                 .chain(outcome.sends.iter().map(|s| &s.to))
@@ -1077,6 +1181,10 @@ pub struct EffectTask {
     pub input: Json,
     pub attempt: u32,
     pub deadline: Millis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

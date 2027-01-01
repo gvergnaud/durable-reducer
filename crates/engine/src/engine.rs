@@ -16,6 +16,8 @@ use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod reducer;
+mod v2;
+pub use v2::V2Activation;
 
 /// Mutation testing only (feature `mutants`): guarantees broken on purpose,
 /// per thread, so one simulation run can prove its oracle catches them.
@@ -516,10 +518,20 @@ impl Engine {
             return Ok(Plan::reply(SendReply { seq: r.seq, duplicate: true }));
         }
         self.refuse_ended(entity)?;
-        let action = Action { ty: PROMISE_ACTION.into(), payload: json!({ "promise": name, "value": value }) };
+        if let Some(scope) = &promise.scope {
+            if self.d.entities.get(entity).is_some_and(|e| e.cancelled_scopes.contains(scope)) {
+                return Ok(Plan::reply(SendReply { seq: 0, duplicate: true }));
+            }
+        }
+        let (action, source) = if let Some(ty) = &promise.on_resolve {
+            let pid = promise.promise_id.clone().unwrap_or_else(|| format!("{entity}:{name}"));
+            (Action { ty: ty.clone(), payload: value }, Source::Promise { promise_id: pid, timed_out: false })
+        } else {
+            (Action { ty: PROMISE_ACTION.into(), payload: json!({ "promise": name, "value": value }) }, Source::Client)
+        };
         validate_action(&action)?;
         let seq = self.next_seq(entity);
-        let item = Item { seq, action, update_id: None, source: Source::Client };
+        let item = Item { seq, action, update_id: None, source };
         Ok(Plan::with(
             vec![Record::PromiseResolved { entity: entity.clone(), at: now, name: name.to_string(), item }],
             SendReply { seq, duplicate: false },
@@ -1638,6 +1650,7 @@ impl Engine {
             outbox: self.d.outbox.clone(),
             builds: self.d.builds.clone(),
             deployments: self.d.deployments.clone(),
+            promise_index: self.d.promise_index.clone(),
         };
         let deleted = std::mem::take(&mut self.deleted).into_iter().collect();
         CheckpointImage::ByEntity {
@@ -1812,6 +1825,11 @@ impl Engine {
             } => std::iter::once(entity.clone())
                 .chain(outcome.sends.iter().map(|s| s.to.clone()).filter(|to| self.is_local(to)))
                 .collect(),
+            Record::CommittedV2 {
+                entity, outcome, ..
+            } => std::iter::once(entity.clone())
+                .chain(outcome.sends.iter().map(|s| s.to.clone()).filter(|to| self.is_local(to)))
+                .collect(),
             Record::EffectCompleted { effect_id, .. } | Record::EffectFailed { effect_id, .. } => {
                 self.d.effects.get(effect_id).map(|fx| fx.entity.clone()).into_iter().collect()
             }
@@ -1895,14 +1913,20 @@ impl Engine {
                 self.mark_ready(&entity);
             }
             Record::PromiseResolved { entity, at, name, item } => {
-                let e = self.d.entities.get_mut(&entity).expect("known entity");
-                assert_eq!(item.seq, e.next_seq, "enqueued seq must be the next one");
-                e.next_seq += 1;
-                if let Some(p) = e.promises.get_mut(&name) {
-                    p.resolved = Some(PromiseResolution { at, seq: item.seq });
+                let mut tk: Option<String> = None;
+                let seq = item.seq;
+                {
+                    let e = self.d.entities.get_mut(&entity).expect("known entity");
+                    assert_eq!(item.seq, e.next_seq, "enqueued seq must be the next one");
+                    e.next_seq += 1;
+                    if let Some(p) = e.promises.get_mut(&name) {
+                        p.resolved = Some(PromiseResolution { at, seq: item.seq });
+                        if let Some(pid) = &p.promise_id { tk = Some(format!("__pt:{pid}")); }
+                    }
+                    e.inbox.push_back(item);
                 }
-                let detail = json!({ "seq": item.seq, "promise": name });
-                e.inbox.push_back(item);
+                if let Some(k) = tk { self.remove_timer(&entity, &k); }
+                let detail = json!({ "seq": seq, "promise": name });
                 self.journal(&entity, at, "promise_resolved", detail);
                 self.mark_ready(&entity);
             }
@@ -2066,15 +2090,23 @@ impl Engine {
                     "effect_ok",
                     json!({ "effect_id": effect_id }),
                 );
-                if let Some(ty) = fx.spec.on_ok {
-                    self.push_item(
-                        &fx.entity,
-                        Action {
-                            ty,
-                            payload: output,
-                        },
-                        Source::Effect { effect_id },
-                    );
+                let cancelled = fx.spec.scope.as_deref().is_some_and(|s| {
+                    self.d
+                        .entities
+                        .get(&fx.entity)
+                        .is_some_and(|e| e.cancelled_scopes.contains(s))
+                });
+                if !cancelled {
+                    if let Some(ty) = fx.spec.on_ok {
+                        self.push_item(
+                            &fx.entity,
+                            Action {
+                                ty,
+                                payload: output,
+                            },
+                            Source::Effect { effect_id },
+                        );
+                    }
                 }
             }
             Record::EffectFailed {
@@ -2112,17 +2144,25 @@ impl Engine {
                             "effect_failed",
                             json!({ "effect_id": effect_id, "error": error, "failures": fx.failures }),
                         );
-                        if let Some(ty) = fx.spec.on_err {
-                            let payload = json!({
-                                "error": error,
-                                "attempts": fx.failures,
-                                "input": fx.spec.input,
-                            });
-                            self.push_item(
-                                &entity,
-                                Action { ty, payload },
-                                Source::Effect { effect_id },
-                            );
+                        let cancelled = fx.spec.scope.as_deref().is_some_and(|s| {
+                            self.d
+                                .entities
+                                .get(&entity)
+                                .is_some_and(|e| e.cancelled_scopes.contains(s))
+                        });
+                        if !cancelled {
+                            if let Some(ty) = fx.spec.on_err {
+                                let payload = json!({
+                                    "error": error,
+                                    "attempts": fx.failures,
+                                    "input": fx.spec.input,
+                                });
+                                self.push_item(
+                                    &entity,
+                                    Action { ty, payload },
+                                    Source::Effect { effect_id },
+                                );
+                            }
                         }
                     }
                 }
@@ -2138,6 +2178,22 @@ impl Engine {
                         e.retry_wait = false;
                     }
                     self.mark_ready(&entity);
+                } else if let Some(pid) = key.strip_prefix("__pt:") {
+                    let pname = self.d.promise_index.get(pid).map(|(_, n)| n.clone());
+                    let deliver = if let Some(ref name) = pname {
+                        self.d.entities.get_mut(&entity).is_some_and(|e| {
+                            let cancelled = e.promises.get(name).and_then(|p| p.scope.as_ref()).is_some_and(|s| e.cancelled_scopes.contains(s));
+                            let done = e.promises.get(name).is_some_and(|p| p.resolved.is_some());
+                            if !cancelled && !done {
+                                let seq = e.next_seq;
+                                if let Some(p) = e.promises.get_mut(name) { p.resolved = Some(PromiseResolution { at, seq }); }
+                                true
+                            } else { false }
+                        })
+                    } else { true };
+                    if deliver {
+                        self.push_item(&entity, t.action, Source::Promise { promise_id: pid.to_string(), timed_out: true });
+                    }
                 } else {
                     self.push_item(&entity, t.action, Source::Timer { key });
                 }
@@ -2194,6 +2250,28 @@ impl Engine {
                 self.d.entities.get_mut(&entity).unwrap().blocked = None;
                 self.journal(&entity, at, "unblocked", Json::Null);
                 self.mark_ready(&entity);
+            }
+            Record::CommittedV2 {
+                entity,
+                at,
+                token,
+                version,
+                through_seq,
+                schema_version,
+                hot_ops,
+                log_writes,
+                cancel_scopes,
+                promise_ids,
+                promise_meta,
+                outcome,
+                pinned_build,
+                expire_at,
+            } => {
+                self.apply_commit_v2(
+                    entity, at, token, version, through_seq, schema_version,
+                    hot_ops, log_writes, cancel_scopes, promise_ids, promise_meta,
+                    outcome, pinned_build, expire_at,
+                );
             }
         }
     }
@@ -2306,7 +2384,7 @@ impl Engine {
             None => {}
         }
         for name in &outcome.promises {
-            e.promises.entry(name.clone()).or_insert(Promise { opened_at: at, resolved: None });
+            e.promises.entry(name.clone()).or_insert(Promise { opened_at: at, resolved: None, promise_id: None, on_resolve: None, on_timeout: None, scope: None });
         }
         if !outcome.events.is_empty() {
             // Ephemeral events before the new durable ones are superseded.

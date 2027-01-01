@@ -290,6 +290,8 @@ impl Engine {
             input: fx.spec.input.clone(),
             attempt,
             deadline,
+            scope: fx.spec.scope.clone(),
+            idempotency_key: fx.spec.idempotency_key.clone(),
         }
     }
 
@@ -365,6 +367,16 @@ impl Engine {
         let Some(fx) = self.d.effects.get(effect_id) else {
             return Plan::reply(false);
         };
+        if let Some(scope) = fx.spec.scope.as_deref() {
+            if self
+                .d
+                .entities
+                .get(&fx.entity)
+                .is_some_and(|e| e.cancelled_scopes.contains(scope))
+            {
+                return Plan::reply(false);
+            }
+        }
         match result {
             EffectResult::Ok { output } => Plan::with(
                 vec![Record::EffectCompleted {

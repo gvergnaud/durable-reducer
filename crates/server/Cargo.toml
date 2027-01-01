@@ -29,8 +29,13 @@ reqwest.workspace = true
 tower = { version = "0.5", features = ["util"] }
 # Shards: a commit batch fans out to its entities' shards at once.
 futures-util = "0.3"
+ciborium.workspace = true
+sha2.workspace = true
+dashmap.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
+postgres = "0.19"
 durable-client = { path = "../client" }
 durable-cli = { path = "../cli" }
 rand.workspace = true

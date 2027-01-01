@@ -116,6 +116,8 @@ fn handle(state: &Acct, item: &Item, out: &mut Outcome) -> Result<(Acct, Option<
                         max_backoff_ms: 400,
                     },
                     timeout_ms: 300,
+                                    scope: None,
+                    idempotency_key: None,
                 });
             }
             if let Some(ms) = p["timer_ms"].as_u64() {

@@ -27,8 +27,9 @@
 //! and recovers from the database.
 
 use durable_engine::{
-    timer_changes, Durable, Entity, EntityKey, Leader, Leadership, Lsn, Record, Recovered, Store,
-    StoreError, Tail, Timer, TimerChange, TimerPos,
+    decode_cbor, encode_cbor, log_changes, sha256_hex, timer_changes, store::BytesWritten, Durable,
+    Entity, EntityKey, EntityLogEntry, EntityLogPage, Leader, Leadership, LogChange, Lsn, Record,
+    Recovered, Store, StoreError, Tail, Timer, TimerChange, TimerPos,
 };
 use std::collections::BTreeMap;
 use postgres::error::SqlState;
@@ -66,11 +67,36 @@ pub struct PgStore {
     records_since_checkpoint: u64,
     bytes_since_checkpoint: u64,
     checkpoint_bytes: u64,
+    written: BytesWritten,
     t_log: String,
     t_checkpoint: String,
     t_leader: String,
     t_timers: String,
     t_entities: String,
+    t_entity_logs: String,
+    t_blobs: String,
+}
+
+fn encode_entity_row(e: &Entity) -> Result<(Vec<u8>, Option<Vec<u8>>), StoreError> {
+    if let Some(hot) = &e.hot_state {
+        let mut stripped = e.clone();
+        stripped.hot_state = None;
+        let body = serde_json::to_vec(&stripped).map_err(io)?;
+        let hot_cbor = encode_cbor(hot).map_err(io)?;
+        Ok((body, Some(hot_cbor)))
+    } else {
+        let body = serde_json::to_vec(e).map_err(io)?;
+        Ok((body, None))
+    }
+}
+
+fn decode_entity_row(body: &[u8], hot_cbor: Option<&[u8]>) -> Result<Entity, StoreError> {
+    let mut e: Entity =
+        serde_json::from_slice(body).map_err(|err| corrupt(format!("entity row: {err}")))?;
+    if let Some(cbor) = hot_cbor {
+        e.hot_state = Some(decode_cbor(cbor).map_err(|err| corrupt(format!("hot_cbor: {err}")))?);
+    }
+    Ok(e)
 }
 
 fn io(e: impl std::fmt::Display) -> StoreError {
@@ -103,11 +129,14 @@ impl PgStore {
             records_since_checkpoint: 0,
             bytes_since_checkpoint: 0,
             checkpoint_bytes: 0,
+            written: BytesWritten::default(),
             t_log: format!("{p}_log"),
             t_checkpoint: format!("{p}_checkpoint"),
             t_leader: format!("{p}_leader"),
             t_timers: format!("{p}_timers"),
             t_entities: format!("{p}_entities"),
+            t_entity_logs: format!("{p}_entity_logs"),
+            t_blobs: format!("{p}_blobs"),
         })
     }
 
@@ -150,6 +179,17 @@ impl PgStore {
                      body BYTEA NOT NULL,
                      PRIMARY KEY (entity_type, entity_id));
                  ALTER TABLE {entities} ADD COLUMN IF NOT EXISTS live BOOLEAN NOT NULL DEFAULT TRUE;
+                 ALTER TABLE {entities} ADD COLUMN IF NOT EXISTS hot_cbor BYTEA;
+                 CREATE TABLE IF NOT EXISTS {entity_logs} (
+                     entity_type TEXT COLLATE \"C\" NOT NULL,
+                     entity_id TEXT COLLATE \"C\" NOT NULL,
+                     log_name TEXT COLLATE \"C\" NOT NULL,
+                     seq BIGINT NOT NULL,
+                     payload_cbor BYTEA NOT NULL,
+                     PRIMARY KEY (entity_type, entity_id, log_name, seq));
+                 CREATE TABLE IF NOT EXISTS {blobs} (
+                     sha256 TEXT PRIMARY KEY,
+                     bytes BYTEA NOT NULL);
                  {views}",
                 views = views(&self.cfg.prefix, &self.t_entities, &self.t_timers),
                 log = self.t_log,
@@ -157,6 +197,8 @@ impl PgStore {
                 leader = self.t_leader,
                 timers = self.t_timers,
                 entities = self.t_entities,
+                entity_logs = self.t_entity_logs,
+                blobs = self.t_blobs,
             );
             let mut tx = c.transaction().map_err(io)?;
             tx.batch_execute(&ddl).map_err(io)?;
@@ -202,12 +244,12 @@ impl PgStore {
         let wants_image = after.is_none_or(|a| a < cp_lsn);
         let entities = if cp.is_some() && wants_image {
             tx.query(
-                &format!("SELECT body FROM {t_entities} ORDER BY entity_type, entity_id"),
+                &format!("SELECT body, hot_cbor FROM {t_entities} ORDER BY entity_type, entity_id"),
                 &[],
             )
             .map_err(io)?
             .into_iter()
-            .map(|r| r.get::<_, Vec<u8>>(0))
+            .map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, Option<Vec<u8>>>(1)))
             .collect()
         } else {
             Vec::new()
@@ -257,15 +299,14 @@ impl PgStore {
                 .map_err(|e| corrupt(format!("checkpoint {lsn}: {e}")))?,
             None => Durable::default(),
         };
-        let entity = |body: Vec<u8>| -> Result<Entity, StoreError> {
-            serde_json::from_slice(&body).map_err(|e| corrupt(format!("entity row: {e}")))
-        };
         if cp.is_some() {
             for r in tx
-                .query(&format!("SELECT body FROM {t_entities} WHERE live"), &[])
+                .query(&format!("SELECT body, hot_cbor FROM {t_entities} WHERE live"), &[])
                 .map_err(io)?
             {
-                let e = entity(r.get(0))?;
+                let body: Vec<u8> = r.get(0);
+                let hc: Option<Vec<u8>> = r.get(1);
+                let e = decode_entity_row(&body, hc.as_deref())?;
                 image.entities.insert(e.key.clone(), e);
             }
         }
@@ -293,7 +334,7 @@ impl PgStore {
             for r in tx
                 .query(
                     &format!(
-                        "SELECT e.body FROM {t_entities} e
+                        "SELECT e.body, e.hot_cbor FROM {t_entities} e
                          JOIN UNNEST($1::text[], $2::text[]) AS k(ty, id)
                            ON e.entity_type = k.ty AND e.entity_id = k.id"
                     ),
@@ -301,7 +342,9 @@ impl PgStore {
                 )
                 .map_err(io)?
             {
-                let e = entity(r.get(0))?;
+                let body: Vec<u8> = r.get(0);
+                let hc: Option<Vec<u8>> = r.get(1);
+                let e = decode_entity_row(&body, hc.as_deref())?;
                 image.entities.insert(e.key.clone(), e);
             }
             needed.clear();
@@ -394,8 +437,8 @@ impl PgStore {
     pub fn reset(&mut self) -> Result<(), StoreError> {
         let sql = format!(
             // CASCADE: the read-only views (`<p>_v_*`) depend on the tables.
-            "DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE;",
-            self.t_log, self.t_checkpoint, self.t_leader, self.t_timers, self.t_entities
+            "DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE; DROP TABLE IF EXISTS {} CASCADE;",
+            self.t_log, self.t_checkpoint, self.t_leader, self.t_timers, self.t_entities, self.t_entity_logs, self.t_blobs
         ) + &format!(" DROP TABLE IF EXISTS {}_shards;", self.cfg.prefix);
         self.client = None;
         let mut c = Client::connect(&self.cfg.url, NoTls).map_err(io)?;
@@ -474,16 +517,15 @@ fn parse(first: Lsn, rows: Vec<(Lsn, Vec<u8>)>) -> Result<Vec<Record>, StoreErro
 struct Checkpoint {
     lsn: Lsn,
     image: Vec<u8>,
-    entities: Vec<Vec<u8>>,
+    entities: Vec<(Vec<u8>, Option<Vec<u8>>)>,
 }
 
 fn image(cp: &Checkpoint) -> Result<Durable, StoreError> {
     let lsn = cp.lsn;
     let mut d: Durable = serde_json::from_slice(&cp.image)
         .map_err(|e| corrupt(format!("checkpoint {lsn}: {e}")))?;
-    for body in &cp.entities {
-        let e: Entity =
-            serde_json::from_slice(body).map_err(|e| corrupt(format!("entity row: {e}")))?;
+    for (body, hc) in &cp.entities {
+        let e = decode_entity_row(body, hc.as_deref())?;
         d.entities.insert(e.key.clone(), e);
     }
     Ok(d)
@@ -544,7 +586,7 @@ impl Store for PgStore {
             }
         }
         self.run(|s| {
-            let (t_log, t_timers) = (s.t_log.clone(), s.t_timers.clone());
+            let (t_log, t_timers, t_entity_logs) = (s.t_log.clone(), s.t_timers.clone(), s.t_entity_logs.clone());
             let c = s.client()?;
             // One transaction: the timers table moves with the log.
             let mut tx = c.transaction().map_err(io)?;
@@ -607,9 +649,73 @@ impl Store for PgStore {
                     .map_err(io)?;
                 }
             }
+            let mut log_bytes_written = 0u64;
+                        for r in records {
+                for change in log_changes(r) {
+                    match change {
+                        LogChange::Append {
+                            entity,
+                            log,
+                            first_seq,
+                            entries,
+                        } => {
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            let mut l_types = Vec::with_capacity(entries.len());
+                            let mut l_ids = Vec::with_capacity(entries.len());
+                            let mut l_names = Vec::with_capacity(entries.len());
+                            let mut l_seqs = Vec::with_capacity(entries.len());
+                            let mut l_cbor = Vec::with_capacity(entries.len());
+                            for (idx, entry) in entries.iter().enumerate() {
+                                let encoded = encode_cbor(entry).map_err(io)?;
+                                log_bytes_written += encoded.len() as u64;
+                                l_types.push(entity.ty.as_str());
+                                l_ids.push(entity.id.as_str());
+                                l_names.push(log.as_str());
+                                l_seqs.push((first_seq + idx as u64) as i64);
+                                l_cbor.push(encoded);
+                            }
+                            tx.execute(
+                                &format!(
+                                    "INSERT INTO {t_entity_logs} (entity_type, entity_id, log_name, seq, payload_cbor)
+                                     SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::int8[], $5::bytea[])
+                                     ON CONFLICT (entity_type, entity_id, log_name, seq) DO NOTHING"
+                                ),
+                                &[&l_types, &l_ids, &l_names, &l_seqs, &l_cbor],
+                            )
+                            .map_err(io)?;
+                        }
+                        LogChange::TrimBefore {
+                            entity,
+                            log,
+                            before_seq,
+                        } => {
+                            tx.execute(
+                                &format!(
+                                    "DELETE FROM {t_entity_logs}
+                                     WHERE entity_type = $1 AND entity_id = $2 AND log_name = $3 AND seq < $4"
+                                ),
+                                &[&entity.ty, &entity.id, &log, &(before_seq as i64)],
+                            )
+                            .map_err(io)?;
+                        }
+                        LogChange::RemoveAll { entity } => {
+                            tx.execute(
+                                &format!(
+                                    "DELETE FROM {t_entity_logs} WHERE entity_type = $1 AND entity_id = $2"
+                                ),
+                                &[&entity.ty, &entity.id],
+                            )
+                            .map_err(io)?;
+                        }
+                    }
+                }
+            }
             tx.commit().map_err(io)?;
             s.records_since_checkpoint += records.len() as u64;
             s.bytes_since_checkpoint += bytes;
+            s.written.log += bytes + log_bytes_written;
             Ok(())
         })
     }
@@ -714,6 +820,10 @@ impl Store for PgStore {
         })
     }
 
+    fn bytes_written(&self) -> BytesWritten {
+        self.written
+    }
+
     fn load_entities(&mut self, keys: &[EntityKey]) -> Result<Vec<Entity>, StoreError> {
         let types: Vec<&str> = keys.iter().map(|k| k.ty.as_str()).collect();
         let ids: Vec<&str> = keys.iter().map(|k| k.id.as_str()).collect();
@@ -723,7 +833,7 @@ impl Store for PgStore {
                 .client()?
                 .query(
                     &format!(
-                        "SELECT e.body FROM {t_entities} e
+                        "SELECT e.body, e.hot_cbor FROM {t_entities} e
                          JOIN UNNEST($1::text[], $2::text[]) AS k(ty, id)
                            ON e.entity_type = k.ty AND e.entity_id = k.id"
                     ),
@@ -732,10 +842,91 @@ impl Store for PgStore {
                 .map_err(io)?;
             rows.iter()
                 .map(|r| {
-                    serde_json::from_slice(&r.get::<_, Vec<u8>>(0))
-                        .map_err(|e| corrupt(format!("entity row: {e}")))
+                    let body: Vec<u8> = r.get(0);
+                    let hc: Option<Vec<u8>> = r.get(1);
+                    decode_entity_row(&body, hc.as_deref())
                 })
                 .collect()
+        })
+    }
+
+    fn read_entity_log(
+        &mut self,
+        entity: &EntityKey,
+        log: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<EntityLogPage, StoreError> {
+        let limit = limit.clamp(1, 10_000) as i64;
+        self.run(|s| {
+            let t = s.t_entity_logs.clone();
+            let c = s.client()?;
+            let bounds = c
+                .query_one(
+                    &format!(
+                        "SELECT MIN(seq), MAX(seq) FROM {t}
+                         WHERE entity_type = $1 AND entity_id = $2 AND log_name = $3"
+                    ),
+                    &[&entity.ty, &entity.id, &log],
+                )
+                .map_err(io)?;
+            let min_seq: Option<i64> = bounds.get(0);
+            let max_seq: Option<i64> = bounds.get(1);
+            let (first_seq, next_seq) = match (min_seq, max_seq) {
+                (Some(mn), Some(mx)) => (mn as u64, (mx as u64) + 1),
+                _ => (0, 0),
+            };
+            let rows = c
+                .query(
+                    &format!(
+                        "SELECT seq, payload_cbor FROM {t}
+                         WHERE entity_type = $1 AND entity_id = $2 AND log_name = $3 AND seq >= $4
+                         ORDER BY seq ASC LIMIT $5"
+                    ),
+                    &[&entity.ty, &entity.id, &log, &(from_seq as i64), &limit],
+                )
+                .map_err(io)?;
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in rows {
+                let seq = row.get::<_, i64>(0) as u64;
+                let bytes: Vec<u8> = row.get(1);
+                let payload = decode_cbor(&bytes).map_err(corrupt)?;
+                entries.push(EntityLogEntry { seq, payload });
+            }
+            Ok(EntityLogPage {
+                first_seq,
+                next_seq,
+                entries,
+            })
+        })
+    }
+
+    fn put_blob(&mut self, bytes: &[u8]) -> Result<(String, usize), StoreError> {
+        let sha = sha256_hex(bytes);
+        let len = bytes.len();
+        self.run(|s| {
+            let t = s.t_blobs.clone();
+            let c = s.client()?;
+            c.execute(
+                &format!(
+                    "INSERT INTO {t} (sha256, bytes) VALUES ($1, $2)
+                     ON CONFLICT (sha256) DO NOTHING"
+                ),
+                &[&sha, &bytes],
+            )
+            .map_err(io)?;
+            Ok((sha, len))
+        })
+    }
+
+    fn get_blob(&mut self, sha256: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.run(|s| {
+            let t = s.t_blobs.clone();
+            let c = s.client()?;
+            let row = c
+                .query_opt(&format!("SELECT bytes FROM {t} WHERE sha256 = $1"), &[&sha256])
+                .map_err(io)?;
+            Ok(row.map(|r| r.get(0)))
         })
     }
 }
@@ -757,13 +948,15 @@ impl PgStore {
         let d_types: Vec<&str> = deleted.iter().map(|k| k.ty.as_str()).collect();
         let d_ids: Vec<&str> = deleted.iter().map(|k| k.id.as_str()).collect();
         let body = serde_json::to_vec(durable).map_err(io)?;
-        let (mut types, mut ids, mut bodies, mut live) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut types, mut ids, mut bodies, mut live, mut hot_cbors) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (k, e) in changed.unwrap_or_default() {
+            let (b, hc) = encode_entity_row(e)?;
             types.push(k.ty.clone());
             ids.push(k.id.clone());
-            bodies.push(serde_json::to_vec(e).map_err(io)?);
+            bodies.push(b);
             live.push(e.live());
+            hot_cbors.push(hc);
         }
         self.run(|s| {
             let (t_log, t_cp) = (s.t_log.clone(), s.t_checkpoint.clone());
@@ -796,15 +989,15 @@ impl PgStore {
             if !types.is_empty() {
                 tx.execute(
                     &format!(
-                        "INSERT INTO {t_entities} (entity_type, entity_id, ckpt_lsn, body, live)
-                         SELECT d.ty, d.id, $4, d.body, d.live
-                         FROM UNNEST($1::text[], $2::text[], $3::bytea[], $5::bool[])
-                           AS d(ty, id, body, live)
+                        "INSERT INTO {t_entities} (entity_type, entity_id, ckpt_lsn, body, live, hot_cbor)
+                         SELECT d.ty, d.id, $4, d.body, d.live, d.hot_cbor
+                         FROM UNNEST($1::text[], $2::text[], $3::bytea[], $5::bool[], $6::bytea[])
+                           AS d(ty, id, body, live, hot_cbor)
                          ON CONFLICT (entity_type, entity_id)
                          DO UPDATE SET ckpt_lsn = EXCLUDED.ckpt_lsn, body = EXCLUDED.body,
-                                       live = EXCLUDED.live"
+                                       live = EXCLUDED.live, hot_cbor = EXCLUDED.hot_cbor"
                     ),
-                    &[&types, &ids, &bodies, &(lsn as i64), &live],
+                    &[&types, &ids, &bodies, &(lsn as i64), &live, &hot_cbors],
                 )
                 .map_err(io)?;
             }
@@ -823,7 +1016,13 @@ impl PgStore {
             tx.commit().map_err(io)?;
             s.records_since_checkpoint = 0;
             s.bytes_since_checkpoint = 0;
-            s.checkpoint_bytes += (body.len() + bodies.iter().map(Vec::len).sum::<usize>()) as u64;
+            let img_bytes = (body.len()
+                + bodies.iter().map(Vec::len).sum::<usize>()
+                + hot_cbors.iter().filter_map(|o| o.as_ref()).map(Vec::len).sum::<usize>())
+                as u64;
+            s.checkpoint_bytes += img_bytes;
+            s.written.images += img_bytes;
+            s.written.image_count += 1;
             Ok(())
         })
     }
@@ -871,5 +1070,79 @@ impl Leadership for PgStore {
             .map_err(io)?;
             Ok(())
         })
+    }
+}
+
+/// Standalone Postgres handle for lock-free Track 0 blob & named-log endpoints
+/// (runs outside the shard mutex so 20 MB blob downloads or log range reads
+/// never contend with entity transitions or commits).
+struct PgAuxPool(Vec<std::sync::Mutex<Option<PgStore>>>);
+
+impl Drop for PgAuxPool {
+    fn drop(&mut self) {
+        let stores: Vec<PgStore> = self
+            .0
+            .iter()
+            .filter_map(|m| m.lock().ok().and_then(|mut g| g.take()))
+            .collect();
+        if !stores.is_empty() {
+            // Sync postgres::Client panics if dropped on a Tokio runtime thread.
+            let _ = std::thread::Builder::new()
+                .name("pg-aux-drop".into())
+                .spawn(move || drop(stores));
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PgAux {
+    pool: std::sync::Arc<PgAuxPool>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PgAux {
+    pub fn new(url: impl Into<String>, prefix: impl Into<String>) -> Self {
+        let mut cfg = PgConfig::new(url);
+        cfg.prefix = prefix.into();
+        let mut conns = Vec::with_capacity(4);
+        for _ in 0..4 {
+            conns.push(std::sync::Mutex::new(Some(
+                PgStore::new(cfg.clone()).expect("valid pg prefix"),
+            )));
+        }
+        Self {
+            pool: std::sync::Arc::new(PgAuxPool(conns)),
+            next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn with_slot<T>(&self, f: impl FnOnce(&mut PgStore) -> Result<T, StoreError>) -> Result<T, StoreError> {
+        let i = self
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % self.pool.0.len();
+        let mut g = self.pool.0[i].lock().unwrap();
+        let store = g
+            .as_mut()
+            .ok_or_else(|| StoreError::Io("pg aux pool closed".into()))?;
+        f(store)
+    }
+
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<(String, usize), StoreError> {
+        self.with_slot(|s| s.put_blob(bytes))
+    }
+
+    pub fn get_blob(&self, sha256: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.with_slot(|s| s.get_blob(sha256))
+    }
+
+    pub fn read_entity_log(
+        &self,
+        entity: &EntityKey,
+        log: &str,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<EntityLogPage, StoreError> {
+        self.with_slot(|s| s.read_entity_log(entity, log, from_seq, limit))
     }
 }

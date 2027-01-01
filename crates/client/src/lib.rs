@@ -12,6 +12,9 @@
 //! with no entity (polls), and any call while the map is stale, go to the
 //! current endpoint, which forwards them.
 
+pub mod v2;
+pub use v2::{BlobRef, V2Client, V2WorkerStream};
+
 use durable_engine::*;
 use rand::Rng;
 use serde::de::DeserializeOwned;

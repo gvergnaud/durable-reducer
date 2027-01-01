@@ -71,6 +71,7 @@ async fn main() {
         snapshot_every: num(&args, "--snapshot-every", defaults.snapshot_every),
         // Paged timers (Postgres only): keep this many pending timers in memory.
         timer_window: arg(&args, "--timer-window").map(|_| num(&args, "--timer-window", 0)),
+        evict_idle_ms: arg(&args, "--evict-idle-ms").map(|_| num(&args, "--evict-idle-ms", 0)),
         ..defaults
     };
     let checkpoint_every = num(
