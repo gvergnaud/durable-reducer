@@ -1,0 +1,25 @@
+{
+  "name": "durable-reducer-ts-frontends",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:kernel": "node dist/tests/kernel.test.js",
+    "test:e2e": "node dist/examples/vibe-agent/test-e2e.js",
+    "test:bugs": "node dist/tests/bug-injection/run-bug-tests.js",
+    "test:live": "node dist/tests/live-track0-e2e.js",
+    "test:chaos": "node dist/benchmarks/run-live-deploy-chaos.js",
+    "bench": "node dist/benchmarks/run-benchmarks.js",
+    "test": "npm run build && npm run test:kernel && npm run test:e2e && npm run test:bugs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "5.8.3"
+  }
+}
